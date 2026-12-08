@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-literature-mapping"
+version = "0.1.0"
+description = "Agent-operated literature mapping: one evidence-checked dataset per literature project, rendered as graph, inventory and slide overview."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "Rino M. Albertin" }]
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "basedpyright",
+  "mypy",
+  "pytest",
+  "pytest-xdist",
+  "ruff==0.15.11",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src", "src.*"]
+namespaces = false
+
+# One project-wide lint policy; the formatter owns whitespace and trailing commas.
+[tool.ruff]
+line-length = 150
+target-version = "py312"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "COM812",  # Trailing commas are owned by Ruff's formatter.
+  "D203",  # Use D211 for consistent class docstring spacing.
+  "D212", "D213",  # Module summaries start on the opening line; the module-header validator owns module structure.
+  "CPY001",  # No per-file copyright notices.
+  "T201",  # CLIs intentionally report to stdout.
+]
+fixable = ["ALL"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test assertions and descriptive test names are the pytest interface.
+"tests/**/*.py" = ["S101", "D103", "PLR2004", "INP001", "SLF001"]
+# Executable helpers are scripts, not importable namespace packages.
+"scripts/*.py" = ["INP001"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.ruff.lint.pylint]
+max-branches = 20
+max-statements = 100
+max-returns = 10
+
+[tool.basedpyright]
+include = ["src"]
+extraPaths = ["."]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_configs = true
+strict_optional = true

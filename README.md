@@ -1,0 +1,46 @@
+# LLM Literature Mapping
+
+### *Research tooling – MSE Data Science, 2026*
+
+**Program:** MSE Data Science  
+**Institution:** OST – Eastern Switzerland University of Applied Sciences  
+**Period:** since December 2026  
+**Author:** Rino M. Albertin
+
+---
+
+## 📌 Project Overview
+
+Literature reviews for research projects need more than a citation graph: they need to show which methods answer which question, how each work implements them, and where in the paper the evidence stands. Earlier literature packages kept a graph, an Excel inventory and a slide deck side by side, maintained by hand and drifting apart.
+
+This project builds an agent-operated pipeline in which an AI agent searches scholarly APIs, obtains open-access PDFs, records each work against a structured taxonomy
+
+> guiding question → method group → building block → implementation → work
+
+with page, place and a verified supporting quote for every statement, and renders one dataset into three views: an interactive literature network (HTML), a literature inventory (xlsx) and a literature overview (pptx). Automated checks carry the review: quotes are verified against the PDF text, unverified content is marked in every output, and each build writes a short check report.
+
+**Status:** setup. Nothing of the pipeline is implemented yet; the goal, the binding requirements, the proposed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
+
+## ⚙️ Setup
+
+The project runs on the OST ICE cluster with sibling folders outside the checkout: `../storage` for durable files (PDFs, handed-over packages, built outputs) and `../runtime` for the Python environment, caches, logs and API keys.
+
+The Python 3.12 environment `../runtime/venvs/native` is built from `pyproject.toml` and `uv.lock` with the command below. It requires the sibling folder `../runtime` to exist already and runs only inside a Slurm job on a compute node, from a batch script or as an srun step (2 CPUs and 4 GB suffice); the script refuses to run outside a Slurm job and in an `salloc` shell on the login node.
+
+```bash
+scripts/provision_native.sh
+```
+
+After a change of the dependencies in `pyproject.toml`, add `--lock` to re-resolve `uv.lock` first.
+
+## 📂 Repository Structure
+
+```text
+.
+├── .github/workflows/quality.yml   # CI: refuses PDF, xlsx, pptx, env and secrets paths in the history; lint, format, type checks
+├── docs/PLAN.md                    # goal, binding requirements, proposed concept, phases, open questions
+├── scripts/provision_native.sh     # builds the locked environment inside Slurm
+├── src/                            # importable package (pipeline code follows)
+├── pyproject.toml                  # dependencies and tool configuration
+└── uv.lock                         # locked dependency versions
+```

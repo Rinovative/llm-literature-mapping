@@ -1,0 +1,61 @@
+# ================================
+# Local agent and project-view files
+# ================================
+# Codex reviewer instructions and the human project views stay local.
+/AGENTS.md
+/.project/
+/.claude/
+/.codex/
+
+# ================================
+# Never versioned: literature PDFs, built outputs, secrets
+# ================================
+# PDFs, built xlsx/pptx/html outputs and API keys live outside the checkout
+# (../storage, ../runtime); CI refuses PDF, xlsx, pptx, env and secrets/ paths
+# anywhere in the Git history. All patterns are case-insensitive, like the CI check.
+*.[pP][dD][fF]
+*.[xX][lL][sS][xX]
+*.[pP][pP][tT][xX]
+.[eE][nN][vV]
+.[eE][nN][vV].*
+*.[eE][nN][vV]
+[sS][eE][cC][rR][eE][tT][sS]/
+
+# ================================
+# Sibling data and runtime folders
+# ================================
+/storage/
+/runtime/
+
+# ================================
+# Python bytecode, caches and reports
+# ================================
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# ================================
+# Environments and build artifacts
+# ================================
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# ================================
+# Editors, logs and system files
+# ================================
+.idea/
+.vscode/
+*.log
+slurm-*.out
+slurm-*.err
+.DS_Store
+Thumbs.db
