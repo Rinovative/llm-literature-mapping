@@ -1,0 +1,356 @@
+"""Tests of the project records: each validator branch with one accepted and one refused representative.
+
+Responsibilities:
+  - Check locator completeness (blank place and quote included), closed vocabularies, required fields, key,
+    implementation-id and OpenAlex-id patterns, field paths and their resolution on the owning record (`resolve_field` included), PDF
+    names, matrix code lists, the column labels and cell locators of a work, edge-type weights and the schema version
+  - Check that no model coerces types, accepts unknown fields or holds a non-finite number
+
+Design principles:
+  - Small dictionaries that differ from a minimal valid record in exactly the property under test
+
+This module does NOT:
+  - Read project folders or check references between records (test_project_store owns that)
+"""
+
+from collections.abc import Callable
+from typing import Any, get_args
+
+import pytest
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+from src.project import project_schema as schema
+
+WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
+KEY = "2020_Alpha_Network"
+
+
+def locator_data(status: str = "unverified", **fields: object) -> dict[str, Any]:
+    return {"status": status, "source": {"artifact": "graph", "ref": "ideas/B023"}, **fields}
+
+
+def settings_data() -> dict[str, Any]:
+    return {"schema_version": 1, "name": "demo", "title": "Demo", "language": "en", "search_allowed": False, "edge_type_weights": dict(WEIGHTS)}
+
+
+def work_data() -> dict[str, Any]:
+    relation = {"role": "extends", "target": "2021_Beta_Method", "detail": "d", "citing": locator_data()}
+    implementation = {"legacy_id": "I1", "name": "N", "question": "Q", "task": "T", "how": {"text": "h", "locator": locator_data()}}
+    return {
+        "key": KEY,
+        "legacy_id": "W1",
+        "metadata": {"title": "T", "citation_label": "Alpha (2020)"},
+        "classification": {"core": True},
+        "display": {"title": "T"},
+        "matrix": {"cells": {"mass": None}},
+        "implementations": [implementation],
+        "relations": [relation],
+    }
+
+
+def resource_data() -> dict[str, Any]:
+    return {"key": "demo-dataset", "kind": "dataset", "name": "Demo", "description": "D"}
+
+
+def product_data(amount: float) -> dict[str, Any]:
+    return {"category": "c", "configuration": "c", "model": "m", "price": {"text": "t", "amount": amount}}
+
+
+def alternative_data(field: str, value: object = None) -> dict[str, Any]:
+    return {"field": field, "value": {"any": [1, None]} if value is None else value, "source": {"artifact": "workbook", "ref": "row 17"}}
+
+
+def with_value(make: Callable[[], dict[str, Any]], path: tuple[str | int, ...], value: object) -> dict[str, Any]:
+    data = make()
+    node: Any = data
+    for step in path[:-1]:
+        node = node[step]
+    node[path[-1]] = value
+    return data
+
+
+def without(make: Callable[[], dict[str, Any]], path: tuple[str | int, ...]) -> dict[str, Any]:
+    data = make()
+    node: Any = data
+    for step in path[:-1]:
+        node = node[step]
+    del node[path[-1]]
+    return data
+
+
+def test_minimal_records_are_valid() -> None:
+    assert schema.ProjectSettings.model_validate(settings_data()).matrix is None
+    assert schema.Work.model_validate(work_data()).claims.result is None
+    assert schema.Resource.model_validate(resource_data()).work_links == []
+
+
+@pytest.mark.parametrize(
+    ("status", "fields"),
+    [
+        ("verified", {"page": 3, "place": "Section 2", "quote": "q"}),
+        ("verified_normalized", {"page": 3, "place": "Section 2", "quote": "q"}),
+        ("needs_review", {"quote": "q"}),
+        ("unverified", {}),
+        ("no_text", {}),
+    ],
+)
+def test_locator_accepts_what_its_status_needs(status: str, fields: dict[str, Any]) -> None:
+    assert schema.Locator.model_validate(locator_data(status, **fields)).status == status
+
+
+@pytest.mark.parametrize(
+    ("status", "fields"),
+    [
+        ("verified", {"page": 3, "place": "Section 2"}),
+        ("verified", {"page": 3, "quote": "q"}),
+        ("verified_normalized", {"place": "Section 2", "quote": "q"}),
+        ("needs_review", {"page": 3, "place": "Section 2"}),
+        ("verified", {"page": 1, "place": " ", "quote": "q"}),
+        ("verified_normalized", {"page": 1, "place": "Section 2", "quote": "\n"}),
+        ("needs_review", {"quote": " \t"}),
+        ("unverified", {"page": 0}),
+        ("unverified", {"page": -2}),
+    ],
+)
+def test_locator_refuses_a_claim_its_fields_do_not_hold(status: str, fields: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        schema.Locator.model_validate(locator_data(status, **fields))
+
+
+def test_locator_keeps_its_strings_as_given() -> None:
+    locator = schema.Locator.model_validate(locator_data("verified", page=3, place=" Section 2 ", quote="\tq\n"))
+    assert (locator.place, locator.quote) == (" Section 2 ", "\tq\n")
+
+
+@pytest.mark.parametrize(
+    ("model", "make", "path", "bad"),
+    [
+        (schema.Locator, locator_data, ("status",), "maybe"),
+        (schema.Locator, locator_data, ("source", "artifact"), "scan"),
+        (schema.ProjectSettings, settings_data, ("language",), "fr"),
+        (schema.ProjectSettings, settings_data, ("outputs",), ["docx"]),
+        (schema.Work, work_data, ("relations", 0, "role"), "cited"),
+        (schema.Work, work_data, ("relations", 0, "legacy"), {"kind": "dump"}),
+        (schema.Resource, resource_data, ("kind",), "model"),
+        (schema.Resource, resource_data, ("work_links",), [{"work": "w", "role": "cites", "reason": "", "locator": locator_data()}]),
+    ],
+)
+def test_closed_vocabularies_refuse_other_values(
+    model: type[BaseModel], make: Callable[[], dict[str, Any]], path: tuple[str | int, ...], bad: object
+) -> None:
+    model.model_validate(make())
+    with pytest.raises(ValidationError):
+        model.model_validate(with_value(make, path, bad))
+
+
+@pytest.mark.parametrize(
+    ("model", "make", "path"),
+    [
+        (schema.Resource, resource_data, ("description",)),
+        (schema.Work, work_data, ("implementations", 0, "task")),
+        (schema.Work, work_data, ("implementations", 0, "question")),
+    ],
+)
+def test_required_fields_must_be_present(model: type[BaseModel], make: Callable[[], dict[str, Any]], path: tuple[str | int, ...]) -> None:
+    with pytest.raises(ValidationError, match="Field required"):
+        model.model_validate(without(make, path))
+
+
+@pytest.mark.parametrize(
+    ("model", "make", "path", "bad"),
+    [
+        (schema.Work, work_data, ("metadata", "year"), "2020"),
+        (schema.Work, work_data, ("classification", "core"), "true"),
+        (schema.Work, work_data, ("classification", "core"), 1),
+        (schema.Work, work_data, ("display", "date_rank"), 2.5),
+        (schema.ProjectSettings, settings_data, ("search_allowed",), "no"),
+        (schema.ProjectSettings, settings_data, ("edge_type_weights", "cites"), "1"),
+        (schema.ProjectSettings, settings_data, ("schema_version",), True),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 1.0),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 2),
+        (schema.Resource, resource_data, ("year",), True),
+        (schema.Work, work_data, ("surprise",), 1),
+        (schema.Locator, locator_data, ("source", "surprise"), 1),
+    ],
+)
+def test_no_coercion_and_no_unknown_fields(
+    model: type[BaseModel], make: Callable[[], dict[str, Any]], path: tuple[str | int, ...], bad: object
+) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(with_value(make, path, bad))
+
+
+@pytest.mark.parametrize(
+    ("model", "make", "path", "finite", "non_finite"),
+    [
+        (schema.ProjectSettings, settings_data, ("edge_type_weights", "cites"), 1.5, float("nan")),
+        (schema.Resource, resource_data, ("product",), product_data(99.5), product_data(float("inf"))),
+        (
+            schema.Work,
+            work_data,
+            ("alternatives",),
+            [alternative_data("metadata", {"a": [1, 2.5]})],
+            [alternative_data("metadata", {"a": [1, float("nan")]})],
+        ),
+    ],
+)
+def test_non_finite_numbers_are_refused(
+    model: type[BaseModel], make: Callable[[], dict[str, Any]], path: tuple[str | int, ...], finite: object, non_finite: object
+) -> None:
+    model.model_validate(with_value(make, path, finite))
+    with pytest.raises(ValidationError, match="finite number"):
+        model.model_validate(with_value(make, path, non_finite))
+
+
+def test_every_model_is_frozen_and_forbids_extras() -> None:
+    models = [value for value in vars(schema).values() if isinstance(value, type) and issubclass(value, BaseModel) and value is not BaseModel]
+    assert len(models) > 20
+    assert all(model.model_config["extra"] == "forbid" and model.model_config["frozen"] and model.model_config["strict"] for model in models)
+
+
+@pytest.mark.parametrize("key", ["2020_Smith_Foo", "nd_Smith_Jones_etal_Foo_Bar", "2020ab_Mueller_Network", "2020_" + "A" * 71])
+def test_work_key_accepts_d6_keys(key: str) -> None:
+    assert TypeAdapter(schema.WorkKey).validate_python(key) == key
+
+
+@pytest.mark.parametrize(
+    "key", ["2020A_Smith_Foo", "20_Smith_Foo", "2020_Smith__Foo", "2020_Smith-Foo", "2020_Müller_Foo", "2020Smith", "2020_" + "A" * 72]
+)
+def test_work_key_refuses_other_keys(key: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(schema.WorkKey).validate_python(key)
+
+
+@pytest.mark.parametrize("key", ["demo", "demo-dataset-2", "a" * 60])
+def test_resource_key_accepts_slugs(key: str) -> None:
+    assert TypeAdapter(schema.ResourceKey).validate_python(key) == key
+
+
+@pytest.mark.parametrize("key", ["Demo", "demo--set", "-demo", "demo-", "demo_set", "a" * 61])
+def test_resource_key_refuses_other_slugs(key: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(schema.ResourceKey).validate_python(key)
+
+
+@pytest.mark.parametrize("name", [f"{KEY}.pdf", f"{KEY}_Deep_Operator_2.pdf", f"{KEY}_{'x' * 57}.pdf"])
+def test_pdf_name_accepts_the_work_key_with_further_words(name: str) -> None:
+    pdf = schema.Work.model_validate(with_value(work_data, ("metadata", "pdf"), {"name": name})).metadata.pdf
+    assert pdf is not None
+    assert pdf.name == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../other.pdf", "2021_Beta_Method.pdf", f"{KEY}X.pdf", f"{KEY}.PDF", f"{KEY}__x.pdf", f"{KEY}_ä.pdf", f"sub/{KEY}.pdf", f"{KEY}_{'x' * 58}.pdf"],
+)
+def test_pdf_name_refuses_other_names(name: str) -> None:
+    with pytest.raises(ValidationError, match=r"metadata\.pdf\.name"):
+        schema.Work.model_validate(with_value(work_data, ("metadata", "pdf"), {"name": name}))
+
+
+def alternative(field: str) -> schema.Alternative:
+    return schema.Alternative.model_validate(alternative_data(field))
+
+
+@pytest.mark.parametrize("field", ["how", "metadata.title", "implementations[B023].how", "implementations[B-23_a].how.text", "claims.deck_use"])
+def test_alternative_accepts_dotted_snake_case_paths(field: str) -> None:
+    assert alternative(field).field == field
+
+
+@pytest.mark.parametrize("field", ["", "How", "a..b", "a.", "1a", "a[ ]", "a[B 1]", "a[B1]b", "a[B1", "a-b"])
+def test_alternative_refuses_other_paths(field: str) -> None:
+    with pytest.raises(ValidationError):
+        alternative(field)
+
+
+def test_openalex_id_is_a_w_with_digits() -> None:
+    assert schema.Work.model_validate(with_value(work_data, ("metadata", "openalex_id"), "W2741809807")).metadata.openalex_id == "W2741809807"
+    with pytest.raises(ValidationError, match=r"metadata\.openalex_id"):
+        schema.Work.model_validate(with_value(work_data, ("metadata", "openalex_id"), "https://openalex.org/W2741809807"))
+
+
+def test_implementation_id_refuses_what_a_field_path_cannot_select() -> None:
+    with pytest.raises(ValidationError, match=r"implementations\.0\.legacy_id"):
+        schema.Work.model_validate(with_value(work_data, ("implementations", 0, "legacy_id"), "B.1"))
+
+
+def test_alternative_paths_must_resolve_on_their_work() -> None:
+    resolving = ["metadata.title", "implementations[I1].how.locator.page", "matrix.cells.mass", "relations", "claims.result"]
+    unresolved = ["metadata.titel", "metadata.title[x]", "implementations[I9].how", "relations[x]", "matrix.cells.volume", "claims.result.text"]
+    data = work_data() | {"alternatives": [alternative_data(field) for field in resolving]}
+    assert len(schema.Work.model_validate(data).alternatives) == len(resolving)
+    with pytest.raises(ValidationError) as caught:
+        schema.Work.model_validate(data | {"alternatives": [alternative_data(field) for field in resolving + unresolved]})
+    found = caught.value.errors()
+    assert [error["loc"] for error in found] == [("alternatives", index, "field") for index in range(len(resolving), len(resolving + unresolved))]
+    assert all(error["msg"].startswith(f"{field!r} does not resolve: ") for error, field in zip(found, unresolved, strict=True))
+
+
+def test_resolve_field_returns_the_value_or_says_why_the_path_names_nothing() -> None:
+    work = schema.Work.model_validate(work_data())
+    assert schema.resolve_field(work, "implementations[I1].how.text") == "h"
+    assert schema.resolve_field(work, "matrix.cells.mass") is None
+    with pytest.raises(LookupError, match=r"^'implementations' holds no item with legacy_id 'I9'$"):
+        schema.resolve_field(work, "implementations[I9].how")
+
+
+def test_alternative_paths_must_resolve_on_their_resource() -> None:
+    assert schema.Resource.model_validate(resource_data() | {"alternatives": [alternative_data("description")]}).alternatives
+    for field in ("product.price", "links[x]"):
+        with pytest.raises(ValidationError, match="does not resolve"):
+            schema.Resource.model_validate(resource_data() | {"alternatives": [alternative_data(field)]})
+
+
+def test_work_matrix_labels_hold_a_text_per_column_key() -> None:
+    labels = {"mass": "Masse des Fluids"}
+    assert schema.Work.model_validate(with_value(work_data, ("matrix", "labels"), labels)).matrix.labels == labels
+    with pytest.raises(ValidationError):
+        schema.Work.model_validate(with_value(work_data, ("matrix", "labels"), {"mass": None}))
+
+
+def test_work_matrix_locators_hold_a_complete_locator_per_column_key() -> None:
+    located = locator_data("verified", page=2, place="Table 1", quote="q")
+    work = schema.Work.model_validate(with_value(work_data, ("matrix", "locators"), {"mass": located}))
+    assert work.matrix.locators["mass"].page == 2
+    with pytest.raises(ValidationError, match="needs page"):
+        schema.Work.model_validate(with_value(work_data, ("matrix", "locators"), {"mass": locator_data("verified")}))
+
+
+def matrix_data(**changes: object) -> dict[str, Any]:
+    return {
+        "key": "cq",
+        "label": "Quantities",
+        "columns": [{"key": "mass", "label": "Mass"}],
+        "codes": [{"code": "R", "meaning": "r"}, {"code": "?", "meaning": "n"}],
+    } | changes
+
+
+def test_matrix_accepts_a_code_list_and_refuses_unusable_codes_and_column_keys() -> None:
+    assert len(schema.MatrixSpec.model_validate(matrix_data()).codes) == 2
+    unusable = [{"code": "B+M", "meaning": "x"}], [{"code": "", "meaning": "x"}]
+    for bad in (*(matrix_data(codes=codes) for codes in unusable), matrix_data(columns=[{"key": "RGB", "label": "RGB"}])):
+        with pytest.raises(ValidationError):
+            schema.MatrixSpec.model_validate(bad)
+
+
+def test_edge_type_weights_need_exactly_the_eight_keys_in_range() -> None:
+    assert schema.EdgeTypeWeights.model_validate({**WEIGHTS, "cites": 0.001, "refers": 1000}).refers == 1000.0
+    for bad in (
+        {key: value for key, value in WEIGHTS.items() if key != "block"},
+        {**WEIGHTS, "adopts": 2},
+        {**WEIGHTS, "cites": 0.0005},
+        {**WEIGHTS, "cites": 1000.5},
+        {**WEIGHTS, "cites": True},
+    ):
+        with pytest.raises(ValidationError):
+            schema.EdgeTypeWeights.model_validate(bad)
+
+
+def test_roles_map_to_weight_keys() -> None:
+    weight_keys = set(schema.EdgeTypeWeights.model_fields)
+    assert set(schema.RELATION_WEIGHT_KEY) == set(get_args(schema.RelationRole))
+    assert set(schema.RESOURCE_LINK_WEIGHT_KEY) == set(get_args(schema.ResourceLinkRole))
+    assert set(schema.RELATION_WEIGHT_KEY.values()) | set(schema.RESOURCE_LINK_WEIGHT_KEY.values()) <= weight_keys
+    assert (schema.RELATION_WEIGHT_KEY["adopts"], schema.RELATION_WEIGHT_KEY["uses_block"]) == ("extends", "block")
+    assert {role: key for role, key in schema.RESOURCE_LINK_WEIGHT_KEY.items() if key == "describes"} == {"describes": "describes"}
+    assert set(schema.RESOURCE_LINK_WEIGHT_KEY.values()) == {"describes", "refers"}

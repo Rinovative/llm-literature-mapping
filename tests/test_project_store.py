@@ -1,0 +1,489 @@
+"""Tests of the project store: loading, refusals, cross-file references, dump and atomic writing.
+
+Responsibilities:
+  - Build one small valid project folder once per session (two works with an implementation, a relation each way, a resource,
+    a matrix with cells and a column label, and all taxonomy files) and copy it for every test that changes files
+  - Check the load, the exact round trip of dump and load (strings YAML styles could alter included), the refusal of stray
+    files, repeated YAML keys (also beside a constructor error), constructor errors (a merge key included), a key that differs
+    from its file name, two files with one key and a record that claims the key of a failed file, one violation per reference
+    kind (a cell locator's column included), reference checks that still run beside file errors, deep method-group cycles
+    and the atomic replacement of a file
+
+Design principles:
+  - The folder is written by `write_record` from validated dictionaries, so the load of that folder is itself a round trip
+  - Violations are made by editing the YAML of a copy, and the expected error lines are compared exactly
+
+This module does NOT:
+  - Validate single records (test_project_schema owns that), assign keys or test the text publication (test_common_files)
+"""
+
+import copy
+import os
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from pydantic import BaseModel
+
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+ALPHA, BETA = "2020_Alpha_Network", "2021_Beta_Method"
+UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "ideas/B023"}}
+VERIFIED = {"page": 4, "place": "Section 3", "quote": "The model conserves mass.", "status": "verified", "source": {"artifact": "pdf", "ref": "p4"}}
+LONG_TEXT = " ".join(["word"] * 100)
+TRICKY_TITLE = 'Yes: "Müller" \N{EN DASH} 1e3, null\nsecond line'
+SKIPPED = "Skipped because their data did not load: references to "
+# Texts that a plain or single-quoted YAML scalar could alter, and texts that look like other YAML types.
+TRICKY_TEXTS = [
+    "next\x85line",
+    "line\N{LINE SEPARATOR}separator",
+    "paragraph\N{PARAGRAPH SEPARATOR}separator",
+    "tab\there",
+    "  padded  ",
+    "line one\nline two\n",
+    "trailing space \nnext",
+    "\nleading break",
+    "non\xa0breaking",
+    "1e3",
+    "0x1F",
+    "3.50",
+    "yes",
+    "No",
+    "true",
+    "2020-05-01",
+    "2020-02-30",
+    "null",
+    "~",
+    "",
+    "- item",
+    "key: value",
+]
+
+SETTINGS = {
+    "schema_version": 1,
+    "name": "demo",
+    "title": "Demo project",
+    "language": "en",
+    "outputs": ["html", "xlsx"],
+    "search_allowed": False,
+    "inclusion_criteria": ["Neural operators"],
+    "exclusions": [],
+    "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
+    "tiers": [
+        {"key": "core", "label": "Core", "description": "Core works", "core": True},
+        {"key": "other", "label": "Other", "description": "Other works", "core": False},
+    ],
+    "matrix": {
+        "key": "cq",
+        "label": "Conserved quantities",
+        "columns": [{"key": "mass", "label": "Mass"}, {"key": "energy", "label": "Energy"}],
+        "codes": [{"code": "R", "meaning": "fixed"}, {"code": "B", "meaning": "balance"}, {"code": "?", "meaning": "unknown"}],
+    },
+}
+TAXONOMY: dict[str, tuple[type[BaseModel], list[dict[str, Any]]]] = {
+    "guiding_questions": (schema.GuidingQuestion, [{"id": "T1", "name": "Question", "task": "t", "description": "d"}]),
+    "topic_clusters": (schema.TopicCluster, [{"key": "c1", "label": "Cluster 1", "short": "C1"}, {"key": "c2", "label": "Cluster 2", "short": "C2"}]),
+    "method_groups": (
+        schema.MethodGroup,
+        [
+            {"id": "M1", "name": "G1", "description": "d", "guides": ["T1"], "members": ["A1"], "children": ["M2"]},
+            {"id": "M2", "name": "G2", "description": "d", "guides": ["T1"], "members": ["A2"], "children": []},
+        ],
+    ),
+    "building_blocks": (
+        schema.BuildingBlock,
+        [
+            {"id": "A1", "name": "B1", "description": "d", "appended": False, "hierarchy": [{"child": "A2", "detail": "d", "evidence": ["I1"]}]},
+            {"id": "A2", "name": "B2", "description": "d", "appended": True, "hierarchy": []},
+        ],
+    ),
+    "method_families": (schema.CodeLabel, [{"code": "F1", "label": "Family"}]),
+    "physics": (schema.CodeLabel, [{"code": "P1", "label": "Mass"}]),
+    "keywords": (schema.KeywordGroup, [{"group": "Data", "terms": ["grid", "mesh"]}]),
+}
+
+
+def _implementation(legacy_id: str, block: str) -> dict[str, Any]:
+    return {
+        "legacy_id": legacy_id,
+        "name": "Implementation",
+        "question": "Which grid?",
+        "task": "Discretise",
+        "how": {"text": "Uses a grid.", "locator": VERIFIED},
+        "physics": ["P1"],
+        "transfer_physics": ["P1"],
+        "assignments": [{"block": block, "task": "t"}],
+    }
+
+
+def _work(key: str, legacy_id: str, title: str, relations: list[dict[str, Any]], matrix: dict[str, Any]) -> dict[str, Any]:
+    implementation_id = "I1" if key == ALPHA else "I2"
+    return {
+        "key": key,
+        "legacy_id": legacy_id,
+        "metadata": {"title": title, "citation_label": "Label (2020)", "year": 2020, "publication_date": "2020-05-01", "doi": "10.1000/x"},
+        "classification": {"tier": "core", "core": True, "cluster": "c1", "also_clusters": ["c2"], "method_tags": ["grid"]},
+        "display": {"title": title, "description": LONG_TEXT, "keywords": ["grid"]},
+        "claims": {"result": {"text": "It works.", "locator": UNVERIFIED}},
+        "matrix": matrix,
+        "implementations": [_implementation(implementation_id, "A1")],
+        "relations": relations,
+        "alternatives": [
+            {"field": f"implementations[{implementation_id}].how", "value": ["a", None, 2.5], "source": {"artifact": "workbook", "ref": "row 17"}}
+        ],
+    }
+
+
+WORKS = {
+    ALPHA: _work(
+        ALPHA,
+        "W1",
+        "Alpha network",
+        [
+            {"role": "extends", "target": BETA, "detail": "d", "citing": VERIFIED, "cited": UNVERIFIED, "legacy": {"kind": "edge", "index": 3}},
+            {"role": "uses_block", "target": "A2", "detail": "d", "citing": UNVERIFIED},
+        ],
+        {"cells": {"mass": "R+B", "energy": "?"}, "labels": {"energy": "Innere Energie"}},
+    ),
+    BETA: _work(BETA, "W2", TRICKY_TITLE, [{"role": "cites", "target": ALPHA, "detail": "d", "citing": UNVERIFIED}], {"cells": {"mass": None}}),
+}
+RESOURCES = {
+    "demo-dataset": {
+        "key": "demo-dataset",
+        "legacy_id": "R1",
+        "kind": "dataset",
+        "name": "Demo dataset",
+        "description": "A small demo dataset",
+        "year": 2019,
+        "links": [{"label": "Data", "url": "https://example.org/data"}],
+        "described_by": {"work": BETA, "reason": "Introduces it", "locator": UNVERIFIED},
+        "work_links": [{"work": ALPHA, "role": "uses", "reason": "", "locator": UNVERIFIED}],
+        "product": {"category": "camera", "configuration": "c", "model": "m", "price": {"text": "about 100", "amount": 100, "currency": "EUR"}},
+    },
+}
+
+
+@pytest.fixture(scope="session")
+def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Return a valid project folder that tests only read."""
+    folder = tmp_path_factory.mktemp("template")
+    for name in ("taxonomy", "works", "resources"):
+        (folder / name).mkdir()
+    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    for name, (model, entries) in TAXONOMY.items():
+        store.write_record(folder / "taxonomy" / f"{name}.yaml", [model.model_validate(entry) for entry in entries])
+    for key, data in WORKS.items():
+        store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(data))
+    for key, data in RESOURCES.items():
+        store.write_record(folder / "resources" / f"{key}.yaml", schema.Resource.model_validate(data))
+    return folder
+
+
+@pytest.fixture
+def project_dir(template: Path, tmp_path: Path) -> Path:
+    """Return a writable copy of the valid project folder."""
+    target = tmp_path / "project"
+    shutil.copytree(template, target)
+    return target
+
+
+def mutate(folder: Path, relative: str, change: Callable[[Any], None]) -> None:
+    path = folder / relative
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    change(data)
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def edit_text(folder: Path, relative: str, old: str, new: str) -> str:
+    path = folder / relative
+    text = path.read_text(encoding="utf-8")
+    assert old in text
+    text = text.replace(old, new, 1)
+    path.write_text(text, encoding="utf-8")
+    return text
+
+
+def violations(folder: Path) -> list[str]:
+    with pytest.raises(ValueError, match="Invalid project folder") as caught:
+        store.load_project(folder)
+    return sorted(line.removeprefix("- ") for line in str(caught.value).splitlines()[1:])
+
+
+def test_loads_a_valid_project(template: Path) -> None:
+    project = store.load_project(template)
+    assert (project.settings.name, list(project.works), list(project.resources)) == ("demo", [ALPHA, BETA], ["demo-dataset"])
+    assert [group.id for group in project.taxonomy.method_groups] == ["M1", "M2"]
+    assert project.works[ALPHA].implementations[0].how.locator.status == "verified"
+    assert project.works[BETA].metadata.title == TRICKY_TITLE
+    with pytest.raises(TypeError):
+        project.works["other"] = project.works[ALPHA]  # type: ignore[index]
+
+
+def test_load_of_a_dump_equals_the_record(template: Path) -> None:
+    project = store.load_project(template)
+    assert project.settings == schema.ProjectSettings.model_validate(SETTINGS)
+    assert all(project.works[key] == schema.Work.model_validate(data) for key, data in WORKS.items())
+    assert project.resources["demo-dataset"] == schema.Resource.model_validate(RESOURCES["demo-dataset"])
+    assert project.taxonomy.method_groups == tuple(schema.MethodGroup.model_validate(entry) for entry in TAXONOMY["method_groups"][1])
+    assert project.taxonomy.keywords[0].terms == ["grid", "mesh"]
+
+
+def test_dump_and_load_keep_every_string_exactly(project_dir: Path) -> None:
+    data = copy.deepcopy(WORKS[ALPHA])
+    data["metadata"]["title"] = " \x85padded title\N{PARAGRAPH SEPARATOR} "
+    data["display"].update(keywords=TRICKY_TEXTS, description="\N{LINE SEPARATOR}".join(TRICKY_TEXTS))
+    data["alternatives"][0]["value"] = TRICKY_TEXTS
+    work = schema.Work.model_validate(data)
+    store.write_record(project_dir / "works" / f"{ALPHA}.yaml", work)
+    assert store.load_project(project_dir).works[ALPHA] == work
+
+
+def test_dump_is_deterministic_and_shows_every_field(template: Path) -> None:
+    work = store.load_project(template).works[ALPHA]
+    text = store.dump_record(work)
+    assert text == store.dump_record(work)
+    assert text.startswith(f"key: {ALPHA}\nlegacy_id: W1\nmetadata:\n  title: Alpha network\n")
+    assert "  pdf: null\n" in text
+    assert "  hardware: null\n" in text
+    assert "  keywords:\n    - grid\n" in text
+    assert "implementations:\n  - legacy_id: I1\n" in text
+    assert "    additional_families: []\n" in text
+    assert f"  description: {LONG_TEXT}\n" in text  # one line, not folded
+    assert "&id" not in text
+
+
+def test_write_record_replaces_the_file_atomically(project_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = project_dir / "works" / f"{ALPHA}.yaml"
+    before = path.read_text(encoding="utf-8")
+    changed = store.load_project(project_dir).works[ALPHA].model_copy(update={"legacy_id": "W9"})
+    store.write_record(path, changed)
+    assert store.load_project(project_dir).works[ALPHA].legacy_id == "W9"
+    assert sorted(entry.name for entry in path.parent.iterdir()) == [f"{ALPHA}.yaml", f"{BETA}.yaml"]
+
+    path.write_text(before, encoding="utf-8")
+
+    def refuse(_source: str, _target: Path) -> None:
+        msg = "injected failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr(os, "replace", refuse)
+    with pytest.raises(OSError, match="injected failure"):
+        store.write_record(path, changed)
+    assert path.read_text(encoding="utf-8") == before
+    assert sorted(entry.name for entry in path.parent.iterdir()) == [f"{ALPHA}.yaml", f"{BETA}.yaml"]
+
+
+def test_every_repeated_yaml_key_is_refused_with_its_line(project_dir: Path) -> None:
+    edit_text(project_dir, "resources/demo-dataset.yaml", "name: Demo dataset\n", "name: Demo dataset\nname: Again\n")
+    rows = edit_text(project_dir, "resources/demo-dataset.yaml", "    currency: EUR\n", "    currency: EUR\n    currency: USD\n").splitlines()
+    assert violations(project_dir) == [
+        f"resources/demo-dataset.yaml: duplicate key 'currency' at line {rows.index('    currency: USD') + 1}",
+        f"resources/demo-dataset.yaml: duplicate key 'name' at line {rows.index('name: Again') + 1}",
+    ]
+
+
+def test_repeated_keys_are_listed_beside_a_constructor_error_of_their_file(project_dir: Path) -> None:
+    path = "resources/demo-dataset.yaml"
+    edit_text(project_dir, path, "name: Demo dataset\n", "name: Demo dataset\nname: Again\n")
+    edit_text(project_dir, path, "year: 2019\n", "year: 2019-02-30\n")
+    rows = edit_text(project_dir, path, "    currency: EUR\n", "    currency: EUR\n    currency: USD\n").splitlines()
+    found = violations(project_dir)
+    assert [line for line in found if "duplicate key" in line] == [
+        f"{path}: duplicate key 'currency' at line {rows.index('    currency: USD') + 1}",  # constructed after the invalid date
+        f"{path}: duplicate key 'name' at line {rows.index('name: Again') + 1}",
+    ]
+    (constructor_error,) = (line for line in found if "duplicate key" not in line)
+    assert constructor_error.startswith(f"{path}: ")
+    assert f"line {rows.index('year: 2019-02-30') + 1}," in constructor_error
+
+
+def test_a_yaml_constructor_error_is_listed_with_its_file(project_dir: Path) -> None:
+    rows = edit_text(project_dir, f"works/{ALPHA}.yaml", "publication_date: '2020-05-01'", "publication_date: 2020-02-30").splitlines()
+    edit_text(project_dir, "resources/demo-dataset.yaml", "name: Demo dataset\n", "<<: {name: Merged}\nname: Demo dataset\n")
+    mutate(project_dir, "taxonomy/keywords.yaml", lambda data: data[0].update(terms="grid"))
+    found = violations(project_dir)
+    assert len(found) == 4
+    assert found[0] == SKIPPED + "implementation legacy ids"
+    assert found[1].startswith("resources/demo-dataset.yaml: ")
+    assert "tag:yaml.org,2002:merge" in found[1]  # a merge key is refused: a later key would replace a merged value silently
+    assert found[2].startswith("taxonomy/keywords.yaml: [0].terms: ")
+    assert found[3].startswith(f"works/{ALPHA}.yaml: ")
+    assert f"line {rows.index('  publication_date: 2020-02-30') + 1}," in found[3]
+
+
+def test_stray_entries_in_record_and_taxonomy_folders_are_refused(project_dir: Path) -> None:
+    (project_dir / "works" / "notes.txt").write_text("x", encoding="utf-8")
+    (project_dir / "resources" / "sub").mkdir()
+    (project_dir / "taxonomy" / "typo.yaml").write_text("[]\n", encoding="utf-8")
+    (project_dir / "taxonomy" / "drafts").mkdir()
+    assert violations(project_dir) == [
+        "resources/sub: not a record file; only <key>.yaml files belong here",
+        "taxonomy/drafts: not a taxonomy file; only the seven taxonomy files belong here",
+        "taxonomy/typo.yaml: not a taxonomy file; only the seven taxonomy files belong here",
+        "works/notes.txt: not a record file; only <key>.yaml files belong here",
+    ]
+
+
+def test_a_key_that_differs_from_the_file_name_is_refused(project_dir: Path) -> None:
+    (project_dir / "works" / f"{BETA}.yaml").rename(project_dir / "works" / "2021_Beta_Renamed.yaml")
+    assert violations(project_dir) == [f"works/2021_Beta_Renamed.yaml: key '{BETA}' differs from the file name"]
+
+
+@pytest.mark.parametrize("name", ["2019_Alpha_Early", "2099_Alpha_Late"])  # read before and after the file whose key it claims
+def test_a_record_that_claims_the_key_of_a_failed_file_is_kept_beside_it(project_dir: Path, name: str) -> None:
+    shutil.copy(project_dir / "works" / f"{ALPHA}.yaml", project_dir / "works" / f"{name}.yaml")
+    mutate(project_dir, f"works/{name}.yaml", lambda data: data["classification"].update(cluster="c9"))
+    rows = edit_text(project_dir, f"works/{ALPHA}.yaml", "legacy_id: W1\n", "legacy_id: W1\nlegacy_id: W1\n").splitlines()
+    assert violations(project_dir) == sorted(
+        [
+            SKIPPED + "implementation legacy ids",
+            f"works/{ALPHA}.yaml: duplicate key 'legacy_id' at line {rows.index('legacy_id: W1') + 2}",
+            f"works/{name}.yaml: key '{ALPHA}' differs from the file name",
+            f"works/{name}.yaml: classification.cluster: 'c9' is not a topic cluster key",
+        ],
+    )
+
+
+def test_two_records_that_claim_one_key_are_both_kept_and_refused(project_dir: Path) -> None:
+    shutil.copy(project_dir / "works" / f"{ALPHA}.yaml", project_dir / "works" / "2099_Alpha_Copy.yaml")
+    shutil.copy(project_dir / "resources" / "demo-dataset.yaml", project_dir / "resources" / "other-dataset.yaml")
+    alpha, work_copy = f"works/{ALPHA}.yaml", "works/2099_Alpha_Copy.yaml"
+    resource, resource_copy = "resources/demo-dataset.yaml", "resources/other-dataset.yaml"
+    assert violations(project_dir) == sorted(
+        [
+            f"{work_copy}: key '{ALPHA}' differs from the file name",
+            f"{work_copy}: key: duplicate work key '{ALPHA}' (first at {alpha}: key)",
+            f"{work_copy}: legacy_id: duplicate work legacy id 'W1' (first at {alpha}: legacy_id)",
+            f"{work_copy}: implementations[0].legacy_id: duplicate implementation legacy id 'I1' (first at {alpha}: implementations[0].legacy_id)",
+            f"{resource_copy}: key 'demo-dataset' differs from the file name",
+            f"{resource_copy}: key: duplicate resource key 'demo-dataset' (first at {resource}: key)",
+            f"{resource_copy}: legacy_id: duplicate resource legacy id 'R1' (first at {resource}: legacy_id)",
+        ],
+    )
+
+
+def test_every_file_violation_is_listed_with_file_and_field(project_dir: Path) -> None:
+    (project_dir / "taxonomy" / "physics.yaml").unlink()
+    mutate(project_dir, f"works/{ALPHA}.yaml", lambda data: data["metadata"].update(year="2020"))
+    mutate(project_dir, "taxonomy/keywords.yaml", lambda data: data[0].update(terms="grid"))
+    found = violations(project_dir)
+    assert len(found) == 4
+    assert found[0] == SKIPPED + "physics codes, implementation legacy ids"
+    assert found[1].startswith("taxonomy/keywords.yaml: [0].terms: ")
+    assert found[2] == "taxonomy/physics.yaml: file is missing"
+    assert found[3].startswith(f"works/{ALPHA}.yaml: metadata.year: ")
+
+
+def test_reference_checks_run_beside_file_errors_and_skip_only_unloaded_targets(project_dir: Path) -> None:
+    mutate(project_dir, "taxonomy/keywords.yaml", lambda data: data[0].update(terms="grid"))
+    mutate(project_dir, "taxonomy/building_blocks.yaml", lambda data: data[1].update(appended="no"))
+    mutate(project_dir, "resources/demo-dataset.yaml", lambda data: data["work_links"][0].update(work="2099_Linked_Missing"))
+    mutate(project_dir, f"works/{ALPHA}.yaml", lambda data: data["implementations"][0]["assignments"][0].update(block="A98"))
+    found = violations(project_dir)
+    assert len(found) == 4
+    assert found[0] == SKIPPED + "building block ids"
+    assert found[1] == "resources/demo-dataset.yaml: work_links[0].work: '2099_Linked_Missing' is not a work key"
+    assert found[2].startswith("taxonomy/building_blocks.yaml: [1].appended: ")
+    assert found[3].startswith("taxonomy/keywords.yaml: [0].terms: ")
+
+
+def test_an_alternative_path_must_resolve_on_its_own_record(project_dir: Path) -> None:
+    mutate(project_dir, f"works/{BETA}.yaml", lambda data: data["alternatives"][0].update(field="implementations[I1].how"))
+    assert violations(project_dir) == [
+        SKIPPED + "implementation legacy ids",
+        f"works/{BETA}.yaml: alternatives[0].field: 'implementations[I1].how' does not resolve: 'implementations' holds no item with legacy_id 'I1'",
+    ]
+
+
+def test_every_reference_kind_is_checked(project_dir: Path) -> None:
+    shutil.copy(project_dir / "resources" / "demo-dataset.yaml", project_dir / "resources" / "second-dataset.yaml")
+    mutate(project_dir, "resources/second-dataset.yaml", lambda data: data.update(key="second-dataset"))
+
+    def break_settings(data: dict[str, Any]) -> None:
+        data["exclusions"] = ["2099_Excluded_Missing"]
+        data["matrix"]["columns"].append({"key": "mass", "label": "Mass again"})
+        data["matrix"]["codes"].append({"code": "R", "meaning": "again"})
+
+    mutate(project_dir, "project.yaml", break_settings)
+    mutate(project_dir, "taxonomy/guiding_questions.yaml", lambda data: data.append(dict(data[0])))
+    mutate(project_dir, "taxonomy/method_groups.yaml", lambda data: data[0].update(guides=["T9"], members=["A97"], children=["M9", "M2"]))
+    mutate(project_dir, "taxonomy/method_groups.yaml", lambda data: data[1].update(children=["M1"]))
+    mutate(project_dir, "taxonomy/building_blocks.yaml", lambda data: data[0]["hierarchy"][0].update(child="A96", evidence=["I9"]))
+
+    def break_alpha(data: dict[str, Any]) -> None:
+        data["relations"][0]["target"] = "2099_Nobody_Known"
+        data["relations"][1]["target"] = "A99"
+        implementation = data["implementations"][0]
+        implementation["assignments"][0]["block"] = "A98"
+        implementation.update(physics=["P1", "P9"], transfer_physics=["P8"])
+        data["classification"].update(cluster="c9", also_clusters=["c8"], tier="t9")
+        data["matrix"]["cells"].update(mass="R+Q", volume="R")
+        data["matrix"]["labels"].update(heat="Kontaktwärme")
+
+    def break_beta(data: dict[str, Any]) -> None:
+        data["legacy_id"] = "W1"
+        data["implementations"][0]["legacy_id"] = "I1"
+        data["alternatives"][0]["field"] = "implementations[I1].how"
+
+    mutate(project_dir, f"works/{ALPHA}.yaml", break_alpha)
+    mutate(project_dir, f"works/{BETA}.yaml", break_beta)
+    mutate(project_dir, "resources/demo-dataset.yaml", lambda data: data["work_links"][0].update(work="2099_Linked_Missing"))
+    mutate(project_dir, "resources/demo-dataset.yaml", lambda data: data["described_by"].update(work="2099_Describer_Missing"))
+
+    alpha, beta, groups = f"works/{ALPHA}.yaml", f"works/{BETA}.yaml", "taxonomy/method_groups.yaml"
+    assert violations(project_dir) == sorted(
+        [
+            "project.yaml: exclusions[0]: '2099_Excluded_Missing' is not a work key",
+            "project.yaml: duplicate matrix column key 'mass' (first at project.yaml)",
+            "project.yaml: duplicate matrix code 'R' (first at project.yaml)",
+            "taxonomy/guiding_questions.yaml: duplicate guiding question id 'T1' (first at taxonomy/guiding_questions.yaml)",
+            f"{groups}: M1.guides[0]: 'T9' is not a guiding question id",
+            f"{groups}: M1.members[0]: 'A97' is not a building block id",
+            f"{groups}: M1.children[0]: 'M9' is not a method group id",
+            f"{groups}: children form a cycle: M1 -> M2 -> M1",
+            "taxonomy/building_blocks.yaml: A1.hierarchy[0].child: 'A96' is not a building block id",
+            "taxonomy/building_blocks.yaml: A1.hierarchy[0].evidence[0]: 'I9' is not an implementation legacy id",
+            f"{alpha}: relations[0].target: '2099_Nobody_Known' is not a work key",
+            f"{alpha}: relations[1].target: 'A99' is not a building block id",
+            f"{alpha}: implementations[0].assignments[0].block: 'A98' is not a building block id",
+            f"{alpha}: implementations[0].physics[1]: 'P9' is not a physics code",
+            f"{alpha}: implementations[0].transfer_physics[0]: 'P8' is not a physics code",
+            f"{alpha}: classification.cluster: 'c9' is not a topic cluster key",
+            f"{alpha}: classification.also_clusters[0]: 'c8' is not a topic cluster key",
+            f"{alpha}: classification.tier: 't9' is not a tier key",
+            f"{alpha}: matrix.cells: 'volume' is not a column of the project matrix",
+            f"{alpha}: matrix.cells.mass: 'Q' is not a code of the project matrix",
+            f"{alpha}: matrix.labels: 'heat' is not a column of the project matrix",
+            f"{beta}: legacy_id: duplicate work legacy id 'W1' (first at {alpha}: legacy_id)",
+            f"{beta}: implementations[0].legacy_id: duplicate implementation legacy id 'I1' (first at {alpha}: implementations[0].legacy_id)",
+            "resources/demo-dataset.yaml: work_links[0].work: '2099_Linked_Missing' is not a work key",
+            "resources/demo-dataset.yaml: described_by.work: '2099_Describer_Missing' is not a work key",
+            "resources/second-dataset.yaml: legacy_id: duplicate resource legacy id 'R1' (first at resources/demo-dataset.yaml: legacy_id)",
+        ],
+    )
+
+
+def test_a_deep_cycle_of_method_groups_is_reported(project_dir: Path) -> None:
+    count = 1101  # deeper than the default recursion limit
+    rows = (f"- {{id: M{index}, name: G, description: d, children: [M{(index + 1) % count}]}}\n" for index in range(count))
+    (project_dir / "taxonomy" / "method_groups.yaml").write_text("".join(rows), encoding="utf-8")
+    cycle = " -> ".join(f"M{index}" for index in [*range(count), 0])
+    assert violations(project_dir) == [f"taxonomy/method_groups.yaml: children form a cycle: {cycle}"]
+
+
+def test_a_cell_locator_must_name_a_column_of_the_project_matrix(project_dir: Path) -> None:
+    located = {"mass": VERIFIED, "heat": VERIFIED}
+    mutate(project_dir, f"works/{ALPHA}.yaml", lambda data: data["matrix"].update(locators=located))
+    assert violations(project_dir) == [f"works/{ALPHA}.yaml: matrix.locators: 'heat' is not a column of the project matrix"]
+
+
+def test_a_project_without_matrix_allows_no_cells_or_labels(project_dir: Path) -> None:
+    mutate(project_dir, "project.yaml", lambda data: data.update(matrix=None))
+    found = violations(project_dir)
+    assert f"works/{ALPHA}.yaml: matrix.cells: 'mass' is not a column of the project matrix" in found
+    assert f"works/{ALPHA}.yaml: matrix.labels: 'energy' is not a column of the project matrix" in found
+    assert f"works/{BETA}.yaml: matrix.cells: 'mass' is not a column of the project matrix" in found
