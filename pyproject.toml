@@ -11,6 +11,12 @@ requires-python = ">=3.12,<3.13"
 authors = [{ name = "Rino M. Albertin" }]
 dependencies = [
   "numpy",
+  "openpyxl",
+  "pydantic",
+  "pypdfium2",
+  "python-pptx",
+  "pyyaml",
+  "rapidfuzz",
 ]
 
 [dependency-groups]
@@ -21,6 +27,8 @@ dev = [
   "pytest",
   "pytest-xdist",
   "ruff==0.15.11",
+  "types-openpyxl",
+  "types-PyYAML",
 ]
 
 [tool.setuptools.packages.find]

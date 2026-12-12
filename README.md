@@ -19,7 +19,7 @@ This project builds an agent-operated pipeline in which an AI agent starts from 
 
 with page, place and a verified supporting quote for every statement, and renders one dataset into up to three views: an interactive literature network (HTML), a literature inventory (xlsx) and a literature overview (pptx). Automated checks carry the review: quotes are verified against the PDF text, unverified content is marked in every output, and each build writes a short check report.
 
-**Status:** setup. The pipeline commands are not implemented yet. Implemented so far: the deterministic map layout (`src/layout/`) and the revision of a legacy literature-network page (`src/outputs/`, run by `scripts/revise_legacy_graph.py`), which embeds that layout and rebuilds the architecture tab's stages and lane diagram from a project's data document. Two browser steps belong to it: `scripts/export_legacy_layout.py` measures a legacy page in Chromium and writes the layout input, and `scripts/check_legacy_graph.py` checks a revised page at three widths in light and dark mode and saves screenshots. The goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
+**Status:** setup. The pipeline commands are not implemented yet. Implemented so far: the deterministic map layout (`src/layout/`) and the revision of a legacy literature-network page (`src/outputs/`, run by `scripts/revise_legacy_graph.py`), which embeds that layout and rebuilds the architecture tab's stages and lane diagram from a project's data document. Two browser steps belong to it: `scripts/export_legacy_layout.py` measures a legacy page in Chromium and writes the layout input, and `scripts/check_legacy_graph.py` checks a revised page at three widths in light and dark mode and saves screenshots. The quote verification against PDF text (`src/evidence/`) is built as well. The goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
 
 ## ⚙️ Setup
 
@@ -48,6 +48,7 @@ The browser steps use playwright 1.49.1 (development dependency) with its Chromi
 │   └── revise_legacy_graph.py      # revises a legacy literature-network page into a new file (run inside Slurm)
 ├── src/                            # importable package (further pipeline code follows)
 │   ├── common/                     # shared file infrastructure: atomic publication of new files
+│   ├── evidence/                   # quote verification against the text layer of a PDF (PLAN 4.5)
 │   ├── layout/                     # deterministic map layout of a literature graph (PLAN 4.7)
 │   └── outputs/                    # legacy-page revision: map layout, architecture stages, lane diagram, browser steps (PLAN 4.11)
 ├── tests/                          # unit tests and the D7 layout fixtures of both literature projects
