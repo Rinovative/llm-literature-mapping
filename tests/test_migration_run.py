@@ -1,0 +1,202 @@
+"""Tests of the migration run: config validation, migration from a page, the validated folder publication and the CLI.
+
+Responsibilities:
+  - Check on a tiny synthetic page (two works, one resource) that `migrate` and `write_project` publish a folder that
+    `load_project` accepts, with the report and the PDF source list
+  - Check the publication refusals: an existing output (a dangling symlink included) before anything is written, a
+    destination that appears during the run and a folder `load_project` refuses (output absent or untouched, partial
+    folder kept)
+  - Check the config refusals (unknown key, a graph column outside the matrix, a missing source, blank or shared deck
+    labels, blank or repeated header names, a missing tier mapping, a wrong role set, a role outside the header, a
+    repeated YAML key) and that relative config paths resolve against its folder
+  - Check that the CLI turns a workbook or deck that cannot be opened into exit status 1 with a message naming the file
+
+Design principles:
+  - Page, PDFs, empty stand-in documents and config are written to `tmp_path`; no real content
+
+This module does NOT:
+  - Read a valid workbook, deck or catalogue (the merge tests and the real run own those readings)
+"""
+
+import json
+import runpy
+import sys
+from dataclasses import fields, replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+import pytest
+import yaml
+
+from src.migration import migration_merge as merge
+from src.migration import migration_run as run
+from src.project import project_store as store
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate_legacy_project.py"
+_SETTINGS = {
+    "schema_version": 1,
+    "name": "synthetic",
+    "title": "Synthetic",
+    "language": "en",
+    "search_allowed": False,
+    "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
+    "matrix": {
+        "key": "m",
+        "label": "M",
+        "columns": [{"key": "mass", "label": "Mass"}, {"key": "water", "label": "Water"}],
+        "codes": [{"code": "V", "meaning": "checked"}],
+    },
+}
+_COLUMNS = {item.name: item.name.capitalize() for item in fields(merge.WorkbookColumns)}  # each role to its header name
+_HEADER = list(_COLUMNS.values())
+
+
+def _paper(legacy: str, cite: str, year: int, pdf: str, cell: str) -> dict[str, Any]:
+    return {"id": legacy, "cite": cite, "title": f"Work {legacy}", "year": year, "core": True, "pdf": pdf, "conservation": {"M": cell}}
+
+
+def _workbook(**changes: object) -> dict[str, object]:
+    return {"path": "../legacy/book.xlsx", "sheet": "S", "header": _HEADER, "columns": _COLUMNS, "tiers": {}} | changes
+
+
+def _write(tmp_path: Path, *, cell: str = "V", **changes: Any) -> Path:  # noqa: ANN401 - config entries of any shape
+    legacy = tmp_path / "legacy"
+    (legacy / "pdfs" / "sub").mkdir(parents=True)
+    (legacy / "pdfs" / "sub" / "p1.pdf").write_bytes(b"%PDF one")
+    for name in ("book.xlsx", "book.csv", "deck.pptx"):  # empty: existing files for the config, no documents for the readers
+        (legacy / name).touch()
+    dataset = {
+        "papers": [_paper("P1", "Alpha (2020)", 2020, "sub/p1.pdf", cell), _paper("P2", "Beta (2021)", 2021, "", "V")],
+        "paperLabels": {"P1": {"title": "One"}, "P2": {"title": "Two"}},
+        "ideas": [],
+        "resources": [{"id": "R1", "resource": "Data Set", "kind": "dataset", "description": "D", "work": "P1", "workReason": "r"}],
+    }
+    page = f'<script id="dataset" type="application/json">{json.dumps(dataset)}</script><script>const clusterAtlas = {{"groups": {{}}}};</script>'
+    (legacy / "page.html").write_text(page, encoding="utf-8")
+    config = {"settings": _SETTINGS, "page": "../legacy/page.html", "pdf_root": "../legacy/pdfs", "graph_columns": {"M": "mass"}} | changes
+    path = tmp_path / "config" / "migration.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    return path
+
+
+def _occupy(path: Path, kind: str) -> None:
+    """Create an empty folder or a dangling symlink at the path."""
+    if kind == "folder":
+        path.mkdir()
+    else:
+        path.symlink_to(path.parent / "missing")
+
+
+def _partials(tmp_path: Path) -> list[Path]:
+    return [path for path in tmp_path.iterdir() if path.name.startswith("out.partial-")]
+
+
+def test_migration_writes_a_folder_that_loads(tmp_path: Path) -> None:
+    config = run.load_config(_write(tmp_path))
+    assert config.page == (tmp_path / "legacy" / "page.html").resolve()
+    project = run.migrate(config)
+    unmapped = {"papers[P1].dateKey": 20200300, "methodPaths": {"T1": ["M1"]}, "label": "Größe"}
+    project = replace(project, unmapped=MappingProxyType(unmapped))
+    out = tmp_path / "out" / "project"
+    run.write_project(project, out, pdf_root=config.pdf_root)
+    kept = (out / "reports" / "legacy_unmapped.json").read_text(encoding="utf-8")
+    assert (json.loads(kept), list(json.loads(kept)), "Größe" in kept) == (unmapped, list(unmapped), True)
+    loaded = store.load_project(out)
+    assert set(loaded.works) == set(project.works)
+    assert len(loaded.works) == 2
+    assert list(loaded.resources) == ["data-set"]
+    assert (out / "reports" / "migration.md").read_text(encoding="utf-8").startswith("# Migration report: synthetic")
+    rows = [line.split("\t") for line in (out / "reports" / "pdf_sources.tsv").read_text(encoding="utf-8").splitlines()]
+    work = next(iter(project.works.values()))
+    assert rows[1:] == [[work.key, work.metadata.pdf.name, "sub/p1.pdf", work.metadata.pdf.sha256]]  # type: ignore[union-attr]
+    assert sorted(path.name for path in out.parent.iterdir()) == ["project"]
+
+
+@pytest.mark.parametrize("kind", ["folder", "dangling symlink"])
+def test_existing_output_is_refused_before_anything_is_written(tmp_path: Path, kind: str) -> None:
+    config = run.load_config(_write(tmp_path))
+    out = tmp_path / "out"
+    _occupy(out, kind)
+    with pytest.raises(FileExistsError):
+        run.write_project(run.migrate(config), out, pdf_root=config.pdf_root)
+    assert _partials(tmp_path) == []
+
+
+@pytest.mark.parametrize("kind", ["folder", "dangling symlink"])
+def test_a_destination_that_appears_during_the_run_stays_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    config = run.load_config(_write(tmp_path))
+    out = tmp_path / "out"
+    load_project = store.load_project
+
+    def occupy_then_load(folder: Path) -> store.Project:
+        _occupy(out, kind)
+        return load_project(folder)
+
+    monkeypatch.setattr(store, "load_project", occupy_then_load)
+    with pytest.raises(FileExistsError, match="appeared during the migration"):
+        run.write_project(run.migrate(config), out, pdf_root=config.pdf_root)
+    assert out.is_symlink() if kind == "dangling symlink" else not any(out.iterdir())
+    (partial,) = _partials(tmp_path)
+    assert (partial / "project.yaml").is_file()
+
+
+def test_refused_folder_is_not_published(tmp_path: Path) -> None:
+    config = run.load_config(_write(tmp_path, cell="X"))
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="not a code of the project matrix"):
+        run.write_project(run.migrate(config), out, pdf_root=config.pdf_root)
+    assert not out.exists()
+    assert len(_partials(tmp_path)) == 1
+
+
+_DECK = "../legacy/deck.pptx"
+_WITHOUT_TIER = {role: name for role, name in _COLUMNS.items() if role != "tier"}
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"extra": 1}, "Extra inputs are not permitted"),
+        ({"graph_columns": {"M": "volume"}}, "settings.matrix does not have"),
+        ({"graph_columns": {"M": "mass", "N": "mass"}}, "several conservation keys to one matrix column"),
+        ({"pdf_root": "../legacy/none"}, "none is not an existing folder"),
+        ({"page": "../legacy/none.html"}, r"none\.html is not an existing file"),
+        ({"deck": {"path": _DECK, "columns": {"mass": []}}}, "at least 1 item"),
+        ({"deck": {"path": _DECK, "columns": {"mass": [" "]}}}, "must not be blank"),
+        ({"deck": {"path": _DECK, "columns": {"mass": ["Mass"], "water": ["Water", "Mass"]}}}, r"a label under several columns: \['Mass'\]"),
+        ({"workbook": _workbook(header=[*_HEADER, "Block"])}, r"header repeats names: \['Block'\]"),
+        ({"workbook": _workbook(header=[*_HEADER, " "])}, "must not be blank"),
+        ({"workbook": {name: value for name, value in _workbook().items() if name != "tiers"}}, r"workbook\.tiers\s+Field required"),
+        ({"workbook": _workbook(columns=_WITHOUT_TIER | {"grade": "Tier"})}, r"missing \['tier'\], unknown \['grade'\]"),
+        ({"workbook": _workbook(columns=_COLUMNS | {"tier": "Grade"})}, r"not in header: \['Grade'\]"),
+    ],
+)
+def test_config_refusals(tmp_path: Path, changes: dict[str, Any], reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        run.load_config(_write(tmp_path, **changes))
+
+
+def test_a_repeated_yaml_key_is_refused_with_its_line(tmp_path: Path) -> None:
+    path = _write(tmp_path)
+    lines = [*path.read_text(encoding="utf-8").splitlines(), "page: ../legacy/page.html"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=f"duplicate key 'page' at line {len(lines)}"):
+        run.load_config(path)
+
+
+@pytest.mark.parametrize("name", ["book.xlsx", "book.csv", "deck.pptx"])
+def test_the_cli_reports_a_document_it_cannot_open_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    path = f"../legacy/{name}"
+    section = {"deck": {"path": path, "columns": {"mass": ["Mass"]}}} if name.endswith(".pptx") else {"workbook": _workbook(path=path)}
+    monkeypatch.setattr(sys, "argv", ["migrate_legacy_project.py", "--config", str(_write(tmp_path, **section)), "--out", str(tmp_path / "out")])
+    with pytest.raises(SystemExit) as caught:  # any other exception would reach the interpreter as a traceback
+        runpy.run_path(str(_SCRIPT), run_name="__main__")
+    assert caught.value.code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("migration failed: ")
+    assert name in error
+    assert not (tmp_path / "out").exists()
