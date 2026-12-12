@@ -1,0 +1,221 @@
+"""Tests of the round-trip comparison of template payloads with projected payloads.
+
+Responsibilities:
+  - Check that each named rule recognises one constructed difference and counts it under its payload key, the D2 rule
+    for every shown statement kind
+  - Check that a difference no rule explains fails the round trip: a projected value that is not the record's at the
+    exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on a verified statement,
+    a table type change and a changed row order of each ordered table
+  - Check that the Markdown rendering lists the counts and the unexplained differences
+
+Design principles:
+  - Hand-built payloads and a one-work project whose records hold every shown statement kind; each case changes one
+    value of the projection
+
+This module does NOT:
+  - Project records or write pages (the projection and writer tests own that)
+"""
+
+import copy
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from src.outputs import outputs_legacy_dataset as dataset
+from src.outputs import outputs_legacy_roundtrip as roundtrip
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+_KEY = "2020_Alpha_First"
+_LINK_A, _LINK_B = {"label": "A", "url": "https://a.example"}, {"label": "B", "url": "https://b.example"}
+_INPUTS: dict[str, Any] = {"graph_columns": {"Zahl": "count", "Masse": "mass"}, "pdf_base": "../pdfs/"}
+_SOURCE = schema.SourceRef(artifact="graph", ref="test")
+_OPEN = schema.Locator(page=3, status="unverified", source=_SOURCE)
+_CHECKED = schema.Locator(page=2, place="Sec. 1", quote="a quote", status="verified", source=_SOURCE)
+_ORDERED = ("papers", "ideas", "resources", "guides", "methodGroups", "componentHierarchy")
+
+
+def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: str) -> schema.Relation:
+    return schema.Relation(role=role, target=_KEY, detail=detail, citing=_OPEN, legacy=schema.RelationLegacy(kind=kind, index=0))
+
+
+def _project() -> store.Project:
+    matrix = schema.MatrixSpec(
+        key="m",
+        label="M",
+        columns=[schema.MatrixColumn(key="count", label="Count"), schema.MatrixColumn(key="mass", label="Mass")],
+        codes=[schema.MatrixCode(code="B", meaning="Balance: closed")],
+    )
+    weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=1, refers=1)
+    settings = schema.ProjectSettings(
+        schema_version=1, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, matrix=matrix
+    )
+    implementation = schema.Implementation(
+        legacy_id="B1",
+        name="Idea",
+        question="Q",
+        task="Task",
+        how=schema.Statement(text="How", locator=_OPEN),
+        transfer=schema.Statement(text="Transfer", locator=_CHECKED),
+    )
+    work = schema.Work(
+        key=_KEY,
+        legacy_id="P1",
+        metadata=schema.Metadata(title="Canonical", citation_label="Alpha (2020)", pdf=schema.PdfFile(name=f"{_KEY}.pdf")),
+        classification=schema.Classification(core=True),
+        display=schema.Display(title="First"),
+        claims=schema.Claims(result=schema.Statement(text="Result", locator=_OPEN)),
+        matrix=schema.WorkMatrix(scope=schema.Statement(text="Scope", locator=_OPEN), cells={"count": "B", "mass": "B"}),
+        implementations=[implementation],
+        relations=[
+            _relation("edge", "cites", "Cites"),
+            _relation("additional_role", "compares", "Compares"),
+            _relation("inheritance", "extends", "Extends"),
+            _relation("component_use", "uses_block", "Uses"),
+        ],
+        application_evidence=[schema.ApplicationEvidence(role="Simulation", description="Drum", locators=[_OPEN])],
+        alternatives=[
+            schema.Alternative(field="matrix.cells.count", value="V", source=schema.SourceRef(artifact="graph", ref="papers/P1/conservation")),
+            schema.Alternative(field="metadata.title", value="First", source=schema.SourceRef(artifact="graph", ref="papers/P1")),
+        ],
+    )
+    link = schema.ResourceWorkLink(work=_KEY, role="uses", reason="Uses it", locator=schema.Locator(status="unverified", source=_SOURCE))
+    checked = schema.ResourceWorkLink(work=_KEY, role="uses", reason="Checks it", locator=_CHECKED)
+    resources = [
+        schema.Resource(key="r1", legacy_id="R1", kind="dataset", name="Data", description="Data", work_links=[link]),
+        schema.Resource(
+            key="r2",
+            legacy_id="R2",
+            kind="software",
+            name="Code",
+            description="Code",
+            described_by=schema.DescribedBy(work=_KEY, reason="Describes it", locator=_OPEN),
+            work_links=[checked],
+        ),
+    ]
+    return store.Project(settings, store.Taxonomy((), (), (), (), (), (), ()), {_KEY: work}, {item.key: item for item in resources})
+
+
+def _reference() -> dataset.PagePayloads:
+    data = {
+        "papers": [{"id": "P1", "title": "First", "pdf": "PDFs/old/first.pdf", "shortMethod": "", "conservation": {"Zahl": "V", "Masse": "V"}}],
+        "ideas": [
+            {
+                "id": "B1",
+                "paperId": "P1",
+                "how": "How",
+                "transfer": "Transfer",
+                "target": {"url": "PDFs/old/first.pdf", "kind": "pdf", "label": "Original-PDF"},
+            }
+        ],
+        "edges": [{"f": "P1", "to": "P1", "d": "Cites", "sourceAnchor": {"pg": None, "label": ""}}],
+        "additionalPaperRoles": [{"f": "P1", "to": "P1", "d": "Compares"}],
+        "inheritance": [{"citing": "P1", "cited": "P1", "detail": "Extends"}],
+        "componentUses": [{"paper": "P1", "group": "Block", "how": "Uses"}],
+        "paperLabels": {"P1": {"title": "First", "result": "Result"}},
+        "conservationScope": {"P1": "Scope"},
+        "drumEvidence": {"P1": {"pages": [3], "role": "Simulation", "description": "Drum"}},
+        "guides": [{"id": "T1"}, {"id": "T2"}],
+        "resources": [
+            {"id": "R1", "work": None, "connections": [{"work": "P1", "type": "uses", "reason": "Uses it", "pg": None}]},
+            {
+                "id": "R2",
+                "work": "P1",
+                "workReason": "Describes it",
+                "pg": 3,
+                "connections": [{"work": "P1", "type": "uses", "reason": "Checks it", "pg": 2}],
+            },
+        ],
+        "publicationAccess": {"P1": [_LINK_A], "P2": []},
+    }
+    return dataset.PagePayloads(data, {"of": {"P1": "c1"}}, {"P1": [_LINK_A, _LINK_B]}, {"B": "Old", "keine Angabe": "Ohne"})
+
+
+def _change(table: str, edit: Callable[[Any], None]) -> dataset.PagePayloads:
+    """Return the reference with one value of the dataset or of the legend changed."""
+    payloads = copy.deepcopy(_reference())
+    edit(payloads.legend if table == "evidenceNames" else payloads.dataset[table])
+    return payloads
+
+
+@pytest.mark.parametrize(
+    ("table", "edit", "rule"),
+    [
+        ("papers", lambda rows: rows[0].update(shortMethod=None), "normalisation"),
+        ("papers", lambda rows: rows[0].update(tags=[]), "normalisation"),
+        ("edges", lambda rows: rows[0].pop("sourceAnchor"), "empty_anchor"),
+        ("resources", lambda rows: rows[0].pop("work"), "null_work"),
+        ("resources", lambda rows: rows[0]["connections"][0].pop("pg"), "null_page"),
+        ("papers", lambda rows: rows[0]["conservation"].update(Zahl="B"), "canonical_merge"),
+        ("papers", lambda rows: rows[0].update(title="Canonical"), "canonical_merge"),
+        ("ideas", lambda rows: rows[0].update(how="How [ungeprüft]"), "d2_marker"),
+        ("paperLabels", lambda table: table["P1"].update(result="Result [ungeprüft]"), "d2_marker"),
+        ("conservationScope", lambda table: table.update(P1="Scope [ungeprüft]"), "d2_marker"),
+        ("drumEvidence", lambda table: table["P1"].update(description="Drum [ungeprüft]"), "d2_marker"),
+        ("edges", lambda rows: rows[0].update(d="Cites [ungeprüft]"), "d2_marker"),
+        ("additionalPaperRoles", lambda rows: rows[0].update(d="Compares [ungeprüft]"), "d2_marker"),
+        ("inheritance", lambda rows: rows[0].update(detail="Extends [ungeprüft]"), "d2_marker"),
+        ("componentUses", lambda rows: rows[0].update(how="Uses [ungeprüft]"), "d2_marker"),
+        ("resources", lambda rows: rows[1].update(workReason="Describes it [ungeprüft]"), "d2_marker"),
+        ("resources", lambda rows: rows[0]["connections"][0].update(reason="Uses it [ungeprüft]"), "d2_marker"),
+        ("papers", lambda rows: rows[0].update(pdf=f"../pdfs/{_KEY}.pdf"), "pdf_target"),
+        ("ideas", lambda rows: rows[0]["target"].update(url=f"../pdfs/{_KEY}.pdf"), "pdf_target"),
+        ("publicationAccess", lambda table: table.update(P1=[_LINK_A, _LINK_B]), "access_union"),
+        ("evidenceNames", lambda legend: legend.update(B="Balance"), "legend_rebuild"),
+    ],
+)
+def test_compare_explains_each_rule(table: str, edit: Callable[[Any], None], rule: str) -> None:
+    report = roundtrip.compare(_reference(), _change(table, edit), _project(), **_INPUTS)
+    assert report.ok
+    assert report.counts == {(rule, table): 1}
+
+
+@pytest.mark.parametrize(
+    ("table", "edit", "paths"),
+    [
+        ("papers", lambda rows: rows[0].update(title="Other"), [("papers", "P1", "title")]),  # an alternative holds the reference, not the record
+        ("papers", lambda rows: rows[0]["conservation"].update(Zahl="X"), [("papers", "P1", "conservation", "Zahl")]),  # not the record cell
+        ("papers", lambda rows: rows[0]["conservation"].update(Masse="B"), [("papers", "P1", "conservation", "Masse")]),  # no alternative on Masse
+        ("publicationAccess", lambda table: table.update(P2={}), [("publicationAccess", "P2")]),  # a list became an object
+        ("papers", lambda rows: rows[0].update(extra=""), [("papers", "P1", "extra")]),  # absent is not ''
+        ("edges", lambda rows: rows[0].update(sourceAnchor={}), [("edges", "0", "sourceAnchor", "pg"), ("edges", "0", "sourceAnchor", "label")]),
+        ("resources", lambda rows: rows[0]["connections"][0].update(pg=4), [("resources", "R1", "connections", "0", "pg")]),  # a page, not null
+        ("resources", lambda rows: rows[0].update(connections=dict(enumerate(rows[0]["connections"]))), [("resources", "R1", "connections")]),
+        (
+            "resources",
+            lambda rows: rows[1]["connections"][0].update(reason="Checks it [ungeprüft]"),
+            [("resources", "R2", "connections", "0", "reason")],
+        ),
+        ("papers", lambda rows: rows[0].update(pdf=f"../other/{_KEY}.pdf"), [("papers", "P1", "pdf")]),  # not under the PDF base
+        (
+            "ideas",
+            lambda rows: rows[0]["target"].update(url=f"../pdfs/{_KEY}.pdf", label="Other"),
+            [("ideas", "B1", "target", "url"), ("ideas", "B1", "target", "label")],
+        ),
+        ("ideas", lambda rows: rows[0].update(transfer="Transfer [ungeprüft]"), [("ideas", "B1", "transfer")]),  # verified statement
+        ("guides", lambda rows: rows.reverse(), [("guides", "(row order)")]),
+        ("evidenceNames", lambda legend: legend.update(B="Other"), [("evidenceNames", "B")]),
+    ],
+)
+def test_compare_fails_on_unexplained_difference(table: str, edit: Callable[[Any], None], paths: list[tuple[str, ...]]) -> None:
+    report = roundtrip.compare(_reference(), _change(table, edit), _project(), **_INPUTS)
+    assert not report.ok
+    assert [difference.path for difference in report.unexplained] == paths
+    assert all("/".join(path) in roundtrip.render_markdown(report) for path in paths)
+
+
+def test_compare_fails_on_a_table_type_change() -> None:
+    reference = _reference()
+    keyed = {row["id"]: row for row in reference.dataset["papers"]}
+    projected = dataset.PagePayloads({**reference.dataset, "papers": keyed}, reference.cluster_atlas, reference.web_access, reference.legend)
+    report = roundtrip.compare(reference, projected, _project(), **_INPUTS)
+    assert [difference.path for difference in report.unexplained] == [("papers",)]
+
+
+@pytest.mark.parametrize("table", _ORDERED)
+def test_compare_fails_on_a_changed_row_order(table: str) -> None:
+    rows = [{"id": "X1", "a": "C1", "b": "G1"}, {"id": "X2", "a": "C2", "b": "G1"}]
+    reference = dataset.PagePayloads({table: rows}, {}, {}, {})
+    report = roundtrip.compare(reference, dataset.PagePayloads({table: rows[::-1]}, {}, {}, {}), _project(), **_INPUTS)
+    assert [difference.path for difference in report.unexplained] == [(table, "(row order)")]

@@ -6,19 +6,28 @@ Provides:
 - legacy_map: `embed_map_layout`, which embeds a computed map layout into a legacy literature-network page
 - legacy_architecture: `embed_architecture`, which replaces the page's architecture stages by those of a data document
 - legacy_lanes: `embed_lane_diagram`, which replaces the page's lower architecture diagram by a lane diagram
+- legacy_dataset: `project_payloads` and `derive_legend`, the projection of a migrated project onto a legacy page's payloads
+- legacy_page: `read_payloads` and `write_page`, which read and replace those payloads in a revised legacy page
+- legacy_roundtrip: `compare` and `render_markdown`, the round trip that explains every difference by a named rule
 - xlsx: `build_xlsx`, the workbook of a project with its six views and unverified statements marked (D2)
 """
 
 from . import outputs_legacy_architecture as legacy_architecture
 from . import outputs_legacy_browser as legacy_browser
+from . import outputs_legacy_dataset as legacy_dataset
 from . import outputs_legacy_lanes as legacy_lanes
 from . import outputs_legacy_map as legacy_map
+from . import outputs_legacy_page as legacy_page
+from . import outputs_legacy_roundtrip as legacy_roundtrip
 from . import outputs_xlsx as xlsx
 
 __all__ = [
     "legacy_architecture",
     "legacy_browser",
+    "legacy_dataset",
     "legacy_lanes",
     "legacy_map",
+    "legacy_page",
+    "legacy_roundtrip",
     "xlsx",
 ]

@@ -7,8 +7,8 @@ Provides:
 - extraction: agent steps in two halves, today the quote back-fill of legacy statements (docs/PLAN.md sections 4.3, 4.8)
 - layout: deterministic map layout of a literature graph (docs/PLAN.md section 4.7)
 - migration: migration of a legacy literature project into the data model with its report (docs/PLAN.md section 4.8)
-- outputs: rendered outputs of a literature project: the revised legacy literature-network page and the xlsx workbook
-  (docs/PLAN.md sections 4.6, 4.11)
+- outputs: rendered outputs of a literature project: the revised legacy literature-network page with the project's
+  records, and the xlsx workbook (docs/PLAN.md sections 4.6, 4.11)
 - project: data model, store and keys of a literature project (docs/PLAN.md sections 4.2, 4.4 and D6)
 - sources: OpenAlex and Crossref lookups and the identification of works (docs/PLAN.md section 4.3)
 """
