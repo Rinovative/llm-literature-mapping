@@ -4,6 +4,7 @@ Root package of llm-literature-mapping.
 Provides:
 - common: shared file infrastructure (atomic publication of new and replaced files)
 - evidence: PDF page text and quote verification (docs/PLAN.md section 4.5)
+- extraction: agent steps in two halves, today the quote back-fill of legacy statements (docs/PLAN.md sections 4.3, 4.8)
 - layout: deterministic map layout of a literature graph (docs/PLAN.md section 4.7)
 - migration: migration of a legacy literature project into the data model with its report (docs/PLAN.md section 4.8)
 - outputs: rendered outputs of a literature project, today the revision of a legacy literature-network page
@@ -11,6 +12,6 @@ Provides:
 - project: data model, store and keys of a literature project (docs/PLAN.md sections 4.2, 4.4 and D6)
 """
 
-from . import common, evidence, layout, migration, outputs, project
+from . import common, evidence, extraction, layout, migration, outputs, project
 
-__all__ = ["common", "evidence", "layout", "migration", "outputs", "project"]
+__all__ = ["common", "evidence", "extraction", "layout", "migration", "outputs", "project"]

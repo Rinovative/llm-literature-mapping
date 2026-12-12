@@ -19,7 +19,7 @@ This project builds an agent-operated pipeline in which an AI agent starts from 
 
 with page, place and a verified supporting quote for every statement, and renders one dataset into up to three views: an interactive literature network (HTML), a literature inventory (xlsx) and a literature overview (pptx). Automated checks carry the review: quotes are verified against the PDF text, unverified content is marked in every output, and each build writes a short check report.
 
-**Status:** setup. The pipeline commands are not implemented yet. Implemented so far: the deterministic map layout (`src/layout/`) and the revision of a legacy literature-network page (`src/outputs/`, run by `scripts/revise_legacy_graph.py`), which embeds that layout and rebuilds the architecture tab's stages and lane diagram from a project's data document. Two browser steps belong to it: `scripts/export_legacy_layout.py` measures a legacy page in Chromium and writes the layout input, and `scripts/check_legacy_graph.py` checks a revised page at three widths in light and dark mode and saves screenshots. The data model of a literature project (`src/project/`), the quote verification against PDF text (`src/evidence/`) and the migration of a legacy project into that model with a contradiction report (`src/migration/`, run by `scripts/migrate_legacy_project.py --config <yaml> --out <new folder>`) are built as well. The goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
+**Status:** setup. The pipeline commands are not implemented yet. Implemented so far: the deterministic map layout (`src/layout/`) and the revision of a legacy literature-network page (`src/outputs/`, run by `scripts/revise_legacy_graph.py`), which embeds that layout and rebuilds the architecture tab's stages and lane diagram from a project's data document. Two browser steps belong to it: `scripts/export_legacy_layout.py` measures a legacy page in Chromium and writes the layout input, and `scripts/check_legacy_graph.py` checks a revised page at three widths in light and dark mode and saves screenshots. The data model of a literature project (`src/project/`), the quote verification against PDF text (`src/evidence/`) and the migration of a legacy project into that model with a contradiction report (`src/migration/`, run by `scripts/migrate_legacy_project.py --config <yaml> --out <new folder>`) are built as well. The quote back-fill of legacy statements (`src/extraction/`, run by `scripts/quote_backfill.py prepare|ingest`) writes the task files of an agent step and checks its answers against the PDF before it writes their locators. The goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
 
 ## ⚙️ Setup
 
@@ -46,10 +46,12 @@ The browser steps use playwright 1.49.1 (development dependency) with its Chromi
 │   ├── export_legacy_layout.py     # writes the layout input of a legacy page, measured in Chromium (Slurm)
 │   ├── migrate_legacy_project.py   # migrates a legacy project into a new, validated project folder with its report
 │   ├── provision_native.sh         # builds the locked environment inside Slurm
+│   ├── quote_backfill.py           # prepares quote tasks of works for an agent and ingests its checked answers
 │   └── revise_legacy_graph.py      # revises a legacy literature-network page into a new file (run inside Slurm)
 ├── src/                            # importable package (further pipeline code follows)
 │   ├── common/                     # shared file infrastructure: atomic publication of new files
 │   ├── evidence/                   # quote verification against the text layer of a PDF (PLAN 4.5)
+│   ├── extraction/                 # agent steps in two halves, today the quote back-fill (PLAN 4.3, 4.8)
 │   ├── layout/                     # deterministic map layout of a literature graph (PLAN 4.7)
 │   ├── migration/                  # legacy readers and migration into the data model with contradiction report (PLAN 4.8)
 │   ├── outputs/                    # legacy-page revision: map layout, architecture stages, lane diagram, browser steps (PLAN 4.11)
