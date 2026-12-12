@@ -1,0 +1,54 @@
+"""Identify the works of a project folder in OpenAlex and Crossref and write the bibliographic data and citation edges.
+
+Responsibilities:
+  - Read the OpenAlex API key from the environment, or from `--env-file` lines `NAME=value`, and warn in one line without it
+  - Run the identification of the chosen works and print the counts and the report path
+
+Design principles:
+  - Thin orchestration: lookups, the write policy, the records and the report live in `src.sources`
+  - A refused input or a failed request exits with status 1 and the error on stderr; the key is never printed
+
+This module does NOT:
+  - Write a file itself, choose a cache folder or print values of the environment file
+
+Notes:
+  Usage (from the checkout):
+    python scripts/identify_works.py --project P --cache C [--works K [K ...]] [--env-file F]
+
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from src import sources
+
+
+def _arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Identify works in OpenAlex and Crossref.")
+    parser.add_argument("--project", type=Path, required=True, help="project folder")
+    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside the project folder")
+    parser.add_argument("--works", nargs="+", help="work keys (default: every work)")
+    parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")
+    return parser.parse_args()
+
+
+def main() -> None:
+    """Run the identification and print its counts, or exit with status 1 on a refused input or a failed request."""
+    args = _arguments()
+    try:
+        env = dict(os.environ) | (sources.http.read_env_file(args.env_file) if args.env_file else {})
+        if not env.get(sources.http.KEY_VARIABLE):
+            print(f"warning: {sources.http.KEY_VARIABLE} is not set; the shared OpenAlex quota without a key is small", file=sys.stderr)
+        report = sources.identify.identify_works(args.project, args.cache, keys=args.works, env=env)
+    except (ValueError, OSError, sources.http.SourceError) as error:
+        print(f"identification failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+    for name, count in report.counts().items():
+        print(f"{name}: {count}")
+    print(f"report: {report.path}")
+
+
+if __name__ == "__main__":
+    main()

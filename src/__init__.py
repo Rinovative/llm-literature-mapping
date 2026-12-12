@@ -10,8 +10,9 @@ Provides:
 - outputs: rendered outputs of a literature project, today the revision of a legacy literature-network page
   (docs/PLAN.md section 4.11)
 - project: data model, store and keys of a literature project (docs/PLAN.md sections 4.2, 4.4 and D6)
+- sources: OpenAlex and Crossref lookups and the identification of works (docs/PLAN.md section 4.3)
 """
 
-from . import common, evidence, extraction, layout, migration, outputs, project
+from . import common, evidence, extraction, layout, migration, outputs, project, sources
 
-__all__ = ["common", "evidence", "extraction", "layout", "migration", "outputs", "project"]
+__all__ = ["common", "evidence", "extraction", "layout", "migration", "outputs", "project", "sources"]
