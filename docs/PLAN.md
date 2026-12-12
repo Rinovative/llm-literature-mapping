@@ -1,10 +1,10 @@
 # Plan
 
-Project plan for llm-literature-mapping, written from Rino's project brief of 2026-12-08. Section 3 is decided and binding. Sections 4 and 7 are proposals and open questions for the inventory and design review (step 5); this file is updated with its results. Current progress and open items are kept in the local project views (`.project/`), not here.
+Project plan for llm-literature-mapping, written from Rino's project brief of 2026-12-08 and updated with the results of the inventory and design review of 2026-12-11 (step 5). Section 3 holds Rino's binding requirements; section 4 is the agreed concept; section 7 lists what is still open. Current progress and open items are kept in the local project views (`.project/`), not here.
 
 ## 1. Goal
 
-An AI agent (Claude Code or Codex) searches literature for a research question, obtains the PDFs, records each work in a structured form with locators, and builds three outputs from a single dataset:
+An AI agent (Claude Code) searches literature for a research question or starts from PDFs the user already has, records each work in a structured form with locators, and builds up to three outputs from a single dataset:
 
 | Output | Form | Purpose |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ An AI agent (Claude Code or Codex) searches literature for a research question, 
 | Literature inventory (Literaturinventur) | xlsx | Tabular review, filtering and comparison |
 | Literature overview (Literaturübersicht) | pptx, one slide per work | Presentation and quick reading |
 
-The dataset is the single source of truth; the three outputs are views of it and are never edited by hand.
+The dataset is the single source of truth; the outputs are views of it and are never edited by hand.
 
 Unlike citation graphs such as Connected Papers, the tool records the methodological chain
 
@@ -20,104 +20,191 @@ Unlike citation graphs such as Connected Papers, the tool records the methodolog
 
 and every link in it carries a locator: page, place and a short supporting quote.
 
+The tool is meant for colleagues as well: it is published under the MIT licence, works with any literature project and is driven by Claude Code through simple commands (D9–D11).
+
 ### Glossary
 
 | Term in outputs (German) | Term in code | Meaning |
 | --- | --- | --- |
-| Literaturprojekt | literature project | One research question with its criteria, taxonomy, works and outputs (for example the master thesis or the asphalt edge detection) |
+| Literaturprojekt | literature project | One research question with its criteria, taxonomy, works and outputs, kept in its own folder (for example reference project A (German, 316 works) or reference project B (English, 105 works)) |
 | Themencluster | topic cluster | Top-level grouping of the taxonomy |
 | Leitfrage | guiding question | Question the literature project answers |
 | Methodengruppe | method group | Family of methods serving a guiding question |
 | Baustein | building block | Reusable method component inside a method group |
 | Umsetzung | implementation | How one work realises one building block: how, transferability, locator |
 | Arbeit | work | One publication with its metadata and PDF |
-| Fundstelle | locator | Page, place (section, figure, table, equation) and short quote |
-| Ressource | resource | Non-publication item of the legacy data; meaning to be confirmed in step 5 |
+| Fundstelle | locator | Page, place (section, figure, table, equation), short quote and verification status |
+| Ressource | resource | Non-publication item: dataset, software, benchmark or industrial product, linked to works |
+| Architektur | architecture | Optional project extension: a target architecture with modules, groups, development stages and data flows |
 
 ## 2. Starting point
 
-- Two literature packages exist: the master thesis (Multiphysics Surrogates for Granular Systems, German) and the asphalt edge detection (English). Each consists of a graph HTML with an embedded dataset, a pptx, partly an Excel file, and a PDF folder. Graph, Excel and pptx were maintained separately, and the build scripts are lost.
-- Findings on the master thesis package from the brief, to be re-verified in step 5:
-  - Size: 246 works, 326 implementations, 159 building blocks, 58 method groups, 19 guiding questions, 38 resources and 781 literature edges, of which 702 are plain citations, 36 `compares`, 23 `uses` and 20 `extends`.
-  - pptx and HTML use different codes for the conserved quantities (Erhaltungsgrössen), partly with different values.
-  - 38 % of the 1593 visible graph edges cross cluster boundaries; inside clusters, nodes are not placed near their neighbours.
-  - PDF paths reach 248 characters and contain characters such as –, ’, & and (.
-- Rino is revising the graph presentation; the revised version becomes the baseline.
+Inventory of 2026-12-11 (verified against the files in `storage/inputs/`):
+
+| | Reference project A (German, 316 works) | Reference project B (English, 105 works) |
+| --- | --- | --- |
+| Works | 316 (core tiers K1 44, K2 83, G 52; comparison V 127; data R 10) | 105 (23 marked core) |
+| Implementations · building blocks | 396 · 181 | 240 · 160 |
+| Method groups · guiding questions | 58 · 19 | 48 · 16 |
+| Resources | 41 | 27 |
+| Literature edges | 930 (841 cites, 39 compares, 30 uses, 20 extends) | 365 (181 · 111 · 49 · 24) |
+| PDFs · pages | 310 · 9,068 (median 20 pages) | 122 · 1,586 (median 11) |
+
+- The brief's figures (246 works, 781 literature edges) describe an older state; 70 works were added since.
+- HTML, xlsx and pptx of reference project A contain the same 316 works with the same years and DOIs and the same titles apart from one difference in capitalisation; the xlsx adds 48 implementation texts, 18 building-block assignments and 129 physics classifications.
+- No statement in either package carries a verbatim quote; under D2 the whole legacy content is unverified.
+- Building-block IDs (`A…`) are generated at load time from the sort order of names; renaming a block shifts meanings, so migration freezes today's assignment.
+- Conserved quantities: the deck's publication entries and the HTML differ in 401 cells across 138 works. A paper check of 20 of them (2026-12-11) found the deck right in 7, the HTML in 5, both defensible in 3, neither in 4, unclear in 1. Most differences are two coding systems rather than contradictions; the deck's system is finer (section 4.4).
+- PDF paths reach 194 (project A) and 197 (project B) characters; 10 project A works have no PDF, 4 project A PDFs belong to no work.
+- Both HTML files run the same engine; project A's file has the newer version. At every load it routes 1,863 edges around obstacles in the browser, which takes about 17 s.
+- Project A's graph is revised before P1 (section 4.11); the revised file replaces the original at its place and becomes the baseline. The layout component built for it is the first piece of this repository (section 4.7).
 
 ## 3. Decided requirements
 
 These are binding. Tests and checks that enforce a requirement name its ID.
 
-- **D1 Agent-operated pipeline.** The AI operates the whole pipeline. Other tools are used only where they are clearly better; for example, search runs through OpenAlex and Semantic Scholar instead of general web search.
-- **D2 Automated review carries the quality.** Rino only skims the final product, so automated checks carry the review:
+- **D1 Agent-operated pipeline.** The AI operates the whole pipeline. Other tools are used only where they are clearly better; for example, search runs through OpenAlex instead of general web search. Semantic Scholar is added only if a recall test shows that OpenAlex search plus snowballing misses relevant works. The reference set is reference project A (German, 316 works); the test passes when at least 90 % of the 179 core works (tiers K1, K2, G) are found; comparison literature (V) and data publications (R) are reported, not scored.
+- **D2 Automated review carries the quality.** The user only skims the final product, so automated checks carry the review:
   - every statement has page, place and a short supporting quote, and the quote is verified against the PDF text;
   - anything unverified is visibly marked in every output;
   - every build writes a short check report: new and changed works, inclusion decisions, new and merged building blocks, failed checks, and a sample of 10 statements with their quotes.
-- **D3 Inclusion.** The AI decides inclusion by criteria fixed per literature project. Rino can exclude works afterwards through an exclusion list.
+- **D3 Inclusion.** The AI decides inclusion by criteria fixed per literature project. The user can exclude works afterwards through an exclusion list.
 - **D4 Taxonomy growth.** The AI may create building blocks and method groups after matching against duplicates. A consolidation run merges duplicates and redirects old IDs. New guiding questions and topic clusters are only proposed, never created.
 - **D5 Search on request only.** No scheduled searches for new works.
 - **D6 Keys and file names.**
-  - One short ASCII key `Year_FirstAuthor[_SecondAuthor|_etal]_ShortTitle`, at most about 60 characters including `.pdf`, names the PDF, the record and the BibTeX entry.
-  - A key never changes once assigned; earlier IDs are kept as `legacy_id`.
+  - The key names the record and the BibTeX entry: `Year_Author1[_Author2][_etal]_Title_words`. One author stands alone, two authors both, three or more as the first two plus `etal`. The title part keeps the title's wording up to its second significant word; significant are all words except articles and small words such as prepositions and conjunctions.
+  - The PDF name is the key followed by further title words, at most 80 characters including `.pdf`, so it starts with the key. A key has at most 76 characters, so that key plus `.pdf` always fits. A longer candidate is shortened when the key is assigned, step by step until it fits: title words are dropped from the end down to the first significant word; then a second author becomes `etal`; as a last resort the key is cut at 76 characters, even inside a word.
+  - ASCII only (ä becomes ae, accents dropped, hyphenated names joined), articles dropped, cuts only at word boundaries, and a cut name never ends on a small word such as "for" or "with"; the last-resort cut of a key above is exempt from both rules.
+  - A new key that collides with an existing one gets `a`, then `b`, … directly after the year (`2020a_…`); the existing key stays unchanged. The suffixed key is shortened by the same steps if needed, and the next suffix is tried until the key is unique; after `z` follow `aa`, `ab`, ….
+  - Neither key nor PDF name changes once assigned; earlier IDs are kept as `legacy_id`.
   - PDFs lie flat in one folder per literature project; categories are data, not folders.
   - A share package has at most one level of short category folders and at most 100 characters per path inside the package; a check enforces this.
 - **D7 Uniform graph layout.** The layout is the same for every literature project and needs no manual work. Both existing literature projects are fixed test cases.
-- **D8 Never in Git, never behind a login.** PDFs, API keys and built outputs are never versioned. Only open-access PDFs are downloaded automatically; the pipeline never logs in at publishers and lists the remaining PDFs for Rino to download.
+- **D8 Never in Git, never behind a login.** PDFs, API keys and built outputs are never versioned. Only open-access PDFs are downloaded automatically; the pipeline never logs in at publishers and lists the remaining PDFs for the user to download into the inbox.
+- **D9 Tool and literature projects are separate.** The tool is installed once; each literature project is a self-contained folder created by `init` and stored wherever its owner chooses (Rino: `storage/<project>/`). The tool keeps a snapshot of the project data before every run; putting a project folder under Git is optional. The tool is meant for colleagues and is published under the MIT licence with English documentation; Rino makes the repository public himself after Claude has checked its Git history and documentation. Personal paths, addresses and keys stay out of the repository, and each user keeps their own API keys outside it.
+- **D10 Own literature first.** After `init` the user is asked to place every PDF they already have into the inbox, as they are: subfolders of any depth and other files are allowed; with none, the user says to continue. Given PDFs are identified, renamed (D6), filed and used as the starting point. Whether the tool searches at all is a setting per literature project; without search it builds the outputs from the given PDFs only.
+- **D11 Commands first, agent for judgement.** Every step is a command that also runs without an agent. Claude Code drives the commands through the repository's `CLAUDE.md` and does only the steps that need judgement (screening, extraction, taxonomy matching); everything deterministic runs in code, so no agent quota is spent on it.
 
-## 4. Proposed concept
+## 4. Concept
 
-From the pre-planning; step 5 checks and improves it.
+Agreed with Rino in step 5 (2026-12-11). The data model of section 4.4 is a working basis: Rino reviews it after the pilot of section 4.8.
 
 ### 4.1 Build or buy
 
-No known product covers the data model and the three outputs. Checked in the pre-planning: Connected Papers, Litmaps, ResearchRabbit, Elicit, ORKG, Undermind, Asta and PaperQA2. Proposal: a lean custom build on existing components. Step 5 repeats this check with own research.
+No product covers the data model and the outputs; Elicit and ORKG come closest, each in part (research 2026-12-11, after the pre-planning check of Connected Papers, Litmaps, ResearchRabbit, Elicit, ORKG, Undermind, Asta and PaperQA2). The tool is a lean custom build on existing components: pyalex for OpenAlex, rapidfuzz for matching, pypdfium2 for PDF text, openpyxl and python-pptx for the office outputs, numpy for the layout. AGPL components such as PyMuPDF are excluded because of the MIT licence.
 
-### 4.2 Pipeline
+### 4.2 Tool and project folders
 
-A CLI whose steps are each repeatable and incremental:
+```
+<tool checkout>/                 one installation, updated independently of any project
+<project folder>/                one literature project, for Rino under storage/<project>/
+  project.yaml                   language, inclusion criteria, exclusion list, topic clusters,
+                                 guiding questions, edge-type weights, outputs, search allowed
+  taxonomy/  works/  resources/  architecture.yaml (optional)
+  inbox/                         PDFs the user adds (D8, D10)
+  pdfs/                          filed PDFs, flat, named by D6; never in Git
+  supplements/                   supplementary files of works, under their keys; never in Git
+  outputs/  reports/             built outputs and check reports
+  snapshots/                     project data before each run (D9)
+```
 
-| Step | Purpose |
+- `init` writes the folder, a `project.yaml` to fill in and a `.gitignore` that excludes PDFs, supplements, outputs and snapshots.
+- The output language is fixed per project; the interface texts of the HTML exist in both languages and follow it.
+- Heavy steps run through Slurm on ICE and directly elsewhere; the ICE settings are an optional profile, not a separate code path.
+
+### 4.3 Commands and process
+
+| Command | Purpose |
 | --- | --- |
-| `search` | Query OpenAlex and Semantic Scholar; snowball over references and citations |
-| `screen` | Match candidates against the literature project's criteria (D3) |
-| `fetch` | Download open-access PDFs through OpenAlex/Unpaywall and arXiv; otherwise list DOI links for a manual inbox (D8) |
-| `parse` | Extract PDF text with page numbers; take reference lists from OpenAlex rather than local parsing; heavy tools such as Docling or GROBID only as options |
-| `extract` | The agent fills the schema for each work |
+| `init` | Create a project folder and ask for existing PDFs (D10) |
+| `status` | Show the state of the project and the next step |
+| `import` | Read the inbox recursively, subfolders included; identify the PDFs (DOI in the text plus a free OpenAlex lookup, otherwise title search), keep each file's original path in its record (folder names serve as hints, for example for the topic cluster), assign key and name, file them flat (D6), create work records. Other files: reference lists (BibTeX, RIS, CSV) help the identification, supplements of a work go to `supplements/` under its key, legacy outputs (graph HTML, pptx, xlsx) go to migration; anything it cannot assign stays in the inbox and is listed in the check report |
+| `search` | Query OpenAlex and snowball over references and citations, only if the project allows search; imported works can seed the snowball |
+| `screen` | Match candidates against the project's criteria on their abstracts (D3; agent) |
+| `fetch` | Download open-access PDFs from the OpenAlex locations and arXiv; otherwise list DOI links for the inbox (D8) |
+| `parse` | Extract the text with page numbers (pypdfium2); reference lists come from OpenAlex, not from local parsing |
+| `extract` | Record each work in the schema (agent) |
 | `verify` | Check quotes against the PDF text, IDs, vocabulary and numbers (D2) |
-| `build` | Generate xlsx, HTML and pptx plus the check report |
+| `build` | Generate the selected outputs plus the check report |
 | `check` | Integrity and the path budget of share packages (D6) |
 
-### 4.3 Data model
+- Agent steps come in two halves: `--prepare` writes, per work or batch, the pages selected by code and the form to fill; `--ingest` validates the agent's result against the schema and the quotes against the PDF before it is taken over. A user without an agent could fill the same files by hand.
+- `CLAUDE.md` in the tool repository describes the process, so a user can say "clone the tool and start a literature project on X with my PDFs, no search, HTML only" and Claude Code runs `init`, sets the project file, `import`, `extract`, `verify`, `build` and `status`.
 
-- Per literature project: one YAML file per work, named by its key; taxonomy files (topic clusters, guiding questions, method groups, building blocks, vocabulary); resources; inclusion criteria; exclusion list.
-- Per work: metadata; PDF with sha256; literature tier; cluster; keywords; code and weights; conserved quantities with evidence code; slide texts (problem, methodological core, results, scope, conclusion, figure with page and crop); implementations (building block, how, transferability, locator with page and quote); typed relations (`extends`, `uses`, `compares`, adopts building block). Citation edges are generated automatically.
-- Project-specific fields go into an extension block.
-- Validation with pydantic.
+### 4.4 Data model
 
-### 4.4 Generators
+- `project.yaml` as in section 4.2. Edge-type weights cover every edge type, with these defaults editable in the project file: literature extends 3, compares and uses 2, cites 1; method hierarchy (question → group → block) 3, work → building block 2; resources describes 2, refers to 1. The layout uses them as attraction (section 4.7), the display as line strength: in the overview weight 1 is faint and weight 3 strong, and a selected node shows all its edges at full strength. No weight is set per edge by hand.
+- Taxonomy files: topic clusters, guiding questions, method groups with subgroups, building blocks with their hierarchy; legacy IDs are frozen as `legacy_id`.
+- One `works/<key>.yaml` per work: metadata (title, authors, year, DOI, OpenAlex ID; PDF name and sha256 when a PDF exists), literature tier, cluster, keywords, code and weights links, access notes, implementations (building block, name, how, transferability, physics tags, locator), typed relations (`extends`, `uses`, `compares`, adopts building block; citation edges come from OpenAlex), conserved-quantity statements, and slide texts with a figure crop.
+- Slide texts and figure crops are extracted only when the project's outputs include the pptx; adding the pptx later extracts them for the existing works. Narrowing a single `build` call changes only what is generated, not what is extracted.
+- Every statement carries a locator `{page, place, quote, status, source}`; `status` is one of `verified`, `verified_normalized`, `needs_review`, `unverified`, `no_text`. A verified statement has page, place and quote; an `unverified` one may lack the quote (legacy data) or the page.
+- Conserved quantities use the deck's coding system, with its criteria copied verbatim into the schema: R fixed particle identity or constant model mass; P opposite contributions close the balance of an inner pair; D the balance holds for the executed discrete integration step; B the continuous-time model equation contains the balance; M the property is derived mathematically under named assumptions; T the property enters training as a constraint or residual; V a numerical or experimental test shows the stated behaviour; X a counterexample violates the property within the stated system boundary; `?` no reliable evidence; `–` not applicable to the model; codes combine with `+` (`B+M`).
+- Each conserved-quantity cell keeps every reading with its raw value and source: the deck reading in the deck's codes, the HTML reading in its own codes (for example `H`, or unrated), so migration loses and rewrites nothing. A verified cell has a PDF locator.
+- `resources/`: datasets, software, benchmarks and industrial products with their links to works.
+- `architecture.yaml` (optional extension with a fixed schema for every project): modules with name, purpose and linked works, groups, development stages (order, new modules, variants with one reference variant, a line "important when"), data flows and one explanatory figure per stage. The architecture tab is built only for projects that fill it.
+- One loader validates everything with pydantic and refuses invalid files.
 
-- **xlsx** with openpyxl: overview, table of implementations, views grouped by the method tree, approach comparison, research questions and original physics.
-- **HTML** as one standalone file with the embedded dataset and a precomputed layout. The existing engine serves as a bridge; whether a rebuild follows (for example Cytoscape.js with fCoSE and d3 for edge bundling) is decided against the revised presentation.
-- **pptx** with python-pptx and a template: one slide per work, figures cropped from the PDFs. Slide numbers flow into the graph.
+### 4.5 Quote verification
 
-### 4.5 Layout as a deterministic build step
+Three stages: exact match after normalisation (Unicode, ligatures, quotes and apostrophes, whitespace); match on letters and digits only (catches hyphenation and line breaks), recorded as `verified_normalized`; fuzzy match from 90 % similarity, recorded as `needs_review` and never as verified. Quotes have a minimum length, and numbers and negations must match exactly. Scanned PDFs without a text layer get `no_text`; Docling remains an option for them in Slurm. The sample of the check report (D2) draws from the verified statements and takes all of them when there are fewer than 10.
 
-- Arrange clusters by their coupling.
-- Inside a cluster, a compound or stress layout: guiding questions, method groups and building blocks inside, works outside.
-- Bundle edges between clusters; show them as bands in the overview.
-- Labels depend on the zoom level.
-- Quality metrics as tests (overlaps, edge length, crossings) and screenshot comparisons, on both literature projects (D7).
+### 4.6 Generators
+
+- The project file selects the outputs (default HTML, xlsx, pptx); `build` can narrow the selection further. The check report is always written.
+- **HTML**: in P2 the generator writes the dataset into the revised graph of project A (bridge and round-trip test); in P3 a new generator with the layout of section 4.7 replaces it.
+- **xlsx** with openpyxl: overview, implementations, views grouped by the method tree, approach comparison, research questions and original physics.
+- **pptx** with python-pptx and a template: one slide per work, figures cropped from the PDFs; slide numbers flow into the graph.
+
+### 4.7 Layout as a deterministic build step
+
+- Two stages: cluster centres from the quotient graph of the topic clusters (stress, coupling as weight), regions sized by their content and kept apart; inside each cluster a stress layout with guiding questions, method groups and building blocks inside and works outside, then overlap removal of node and label boxes. Edge-type weights pull strongly related nodes together.
+- Edges between two clusters are bundled along the line between the two cluster centres (hierarchical edge bundling after Holten, closed form, no iteration). In prototype round 1 the control points are where that line leaves the source cluster and enters the target cluster (beta 0.85), and the overview shows one band per cluster pair. Edges inside a cluster stay straight; a selected node shows its edges unbundled.
+- Positions, paths and cluster captions of the overview map are computed at build time and embedded; the browser does not route them. The compact neighbour view depends on the selected node, so the browser lays it out on click with the same closed-form bundling (a few dozen nodes).
+- Same data, same layout (sorted input, fixed seed).
+- Quality metrics as tests on both projects (D7): node and label overlaps, labels over other nodes, edge crossings (counted on the straight segments between connected nodes, as in the prototype), edge-length spread, cluster separation (silhouette of the node positions by topic cluster), determinism hash, plus screenshots.
+- Acceptance on both projects: no node or label overlaps and no label over another node; crossings and cluster separation at least as good as in the revised graph of project A (P0) and, for project B, as in its prototype run; two runs give the same hash; Rino accepts the screenshots at three window widths.
+- Prototype round 1 (2026-12-11, project A): load time 16.7 s → 0.4 s; label overlaps 51 → 0; edge crossings 135,451 → 76,477; cluster separation 0.51 → 0.64. fCoSE was compared and dropped (169 label overlaps, overlapping clusters).
+
+### 4.8 Migration
+
+- Project A: the revised graph HTML is the primary source; xlsx and deck add their extra content with the source recorded; a contradiction report lists every conflict, including works without PDF and PDFs without work.
+- Conserved quantities: the deck's publication entry is the starting value, the HTML value is kept as second reading with its source; all stay `unverified` until checked against the PDFs.
+- Project B: migrated with the same structure and then aligned to project A; its product catalogue becomes resources.
+- All legacy statements enter as `unverified`. A pilot with 10 project A works tests the data model on real files: an agent adds the quote of every statement, code verifies each quote against the PDF (section 4.5), and the agent quota is measured (`/usage` before and after). Rino then reviews the data model and decides how far to back-fill (core works first, the rest, or all).
+
+### 4.9 Agent quota
+
+Reading and extracting about 250 works needs roughly 8–12 million tokens (median 20 pages of about 3,400 characters, plus output and agent overhead), equal to about 25–40 USD with Sonnet or 50–80 USD with Opus at API prices without caching. Subscription quotas are not published, so the pilot of section 4.8 measures the real cost. Savings come from D11: extracted text instead of page images, pages selected by code, screening on abstracts, quote checks in code. OpenAlex costs stay small (a search run below 1 USD).
+
+### 4.10 Recall test (D1)
+
+- Reference: the 316 works of project A, grouped into core (K1, K2, G: 179), comparison literature (V: 127) and data publications (R: 10).
+- Coverage, as a diagnostic only: resolve every reference work in OpenAlex (by DOI, free; otherwise by title) to show what OpenAlex knows at all.
+- Search as in operation: queries built from the 19 guiding questions plus at most 3 documented seed works, then snowballing over references and citations for 1 to 2 levels. The reference set never enters the queries and is not imported as seeds.
+- Recall is measured per group; the test passes with at least 90 % of the core works. On gaps, a check shows whether Semantic Scholar finds the missed works; only then is it added (D1).
+- Cost below 1 USD at OpenAlex; the test runs in Slurm and is the acceptance of P5.
+
+### 4.11 Revision of reference project A's graph (P0)
+
+Rino's decisions of 2026-12-11 on project A's existing graph:
+
+- Order: Claude shows before-and-after images first and implements after Rino's approval. A script in this repository produces the revised file from a working copy under `runtime/tmp/`; the working copy is deleted once Rino accepts the revised file. Writing the file in place needs his approval at that time.
+- Map: the layout of section 4.7, embedded at build time. Round 2 adds label backgrounds, less grid-like placement, better use of the window width, precomputed cluster captions, the edge-type weights, and a redesigned compact neighbour view (selection centred, clean topic sectors, bundled edges).
+- Architecture tab (the optional extension of section 4.4): the menus open above the building-block toggle; the lower diagram shows the building blocks in framed lanes, with missing blocks faded, new ones highlighted, names instead of internal codes, and labels wrapped and never enlarged beyond their natural size. The upper block diagram gets three fixes: a title no longer covers a symbol, a loop no longer runs around the whole figure, and no block is clipped at 1440 px.
+- Development stages: nine stages, stepped through linearly, each answering one question and yielding something testable. The variants of a stage are shown side by side with one marked as reference; a line "important when …" stands below the stage text and appears as a tooltip on the stage button. One drawn SVG figure per stage replaces the text sketches. There is no fixed decision logic by measured result.
+- The lane assignment, the stage contents and their questions are project content, recorded in the project's own notes outside this repository.
+- Validation: screenshots in Chromium at three widths from ultra-wide to narrow, menu checks, load-time measurement, Codex review.
 
 ## 5. Phases
 
 | Phase | Content | Done when |
 | --- | --- | --- |
-| P0 | Setup: repository, layout outside Git, environment, CI, this plan; material handover (step 4); inventory, research and design review with Rino, plan update (step 5) | Rino accepts the updated plan |
-| P1 | Migrate both literature packages into the data model; for the master thesis the revised version takes precedence; report every contradiction between the sources | Both projects validate; contradiction report reviewed |
-| P2 | Generators for xlsx and graph, with a round-trip test against today's files | Round-trip differences are explained |
-| P3 | Layout and presentation according to the revised specification | Layout quality metrics pass on both projects |
+| P0 | Setup: repository, layout outside Git, environment, CI, this plan; material handover (step 4); inventory, research and design review with Rino, plan update (step 5); revision of project A's graph with the layout component (section 4.11) | Rino accepts the updated plan and the revised graph |
+| P1 | Migrate both literature packages into the data model (sections 4.4, 4.8) and run the quote pilot | Both projects validate; contradiction report reviewed; after the pilot Rino has reviewed the data model and decided the back-fill scope |
+| P2 | Generators for xlsx and graph, with a round-trip test against the revised graph | Round-trip differences are explained |
+| P3 | New HTML generator with the layout of section 4.7 | The layout acceptance of section 4.7 passes on both projects |
 | P4 | pptx generator | Slides for both projects build from the dataset |
-| P5 | Search, fetch and extraction for new works | A search on request adds verified works end to end |
+| P5 | Import, search, fetch and extraction for new works; recall test of D1 (section 4.10); a fresh literature project of Rino's as end-to-end test | A run on request adds verified works end to end; the recall test passes; Rino's fresh literature project runs from `init` to `build` |
 | P6 | Optional: export to BibTeX or Zotero | — |
 
 ## 6. Infrastructure
@@ -127,10 +214,8 @@ The project runs on the OST ICE cluster in the standard layout `~/work/llm-liter
 | Path | Content | In Git |
 | --- | --- | --- |
 | `repo/` | This repository: code, tests, docs, maintained configuration | yes |
-| `storage/` | Durable files: handed-over legacy packages (read-only), PDFs per literature project, inbox for manually downloaded PDFs, built outputs and check reports | no |
+| `storage/` | Durable files: handed-over legacy packages in `inputs/` (read-only, except project A's graph, which is revised in place), one folder per literature project (D9) | no |
 | `runtime/` | Python environment `venvs/native`, uv and its cache, logs, scratch, API response and parsed-text caches, `secrets/` for API keys | no |
-
-Subfolders of `storage/` are created when first needed; step 4 names the handover folder.
 
 ### Environment and checks
 
@@ -139,27 +224,26 @@ Subfolders of `storage/` are created when first needed; step 4 names the handove
 
 ### Literature APIs
 
-Probed from the ICE login node on 2026-12-08:
+Reachability probed from the ICE login node on 2026-12-08 and from a compute node on 2026-12-11 (job 948952); keys, limits and costs measured on 2026-12-08:
 
 | Service | Result | Consequence |
 | --- | --- | --- |
-| OpenAlex | reachable | Without a key, all users behind the same IP share a free budget of 0.10 USD per day; one search cost 0.001 USD. A free personal key gives 1 USD per day and is required |
-| Semantic Scholar | reachable; first search answered 429 | Unauthenticated requests share one rate-limited pool; a free key is recommended |
-| Unpaywall | reachable | Every request requires a contact e-mail parameter |
+| OpenAlex | reachable; personal key active (1 USD per day) | Without a key, all users behind the same IP share 0.10 USD per day, and cursor paging stops after the first page (at most 10,000 results). Measured cost: lookup by DOI or ID free, filter page (up to 200 results) 0.0001 USD, search page 0.001 USD. PDFs from its content service cost about 0.01 USD each by its documentation (not measured) |
+| Semantic Scholar | reachable; without a key a single lookup answered, snippet searches answered 429 | Not used unless the recall test of D1 shows gaps |
+| Unpaywall | reachable | Not used: it runs on OpenAlex data since late 2025 and needs a contact address in every request |
 | arXiv API and PDFs | reachable | No key needed |
 | doi.org, Crossref | reachable | No key needed |
 
-API keys live in `../runtime/secrets/` (mode 700), are never versioned and never printed. A Slurm job on a compute node downloaded packages from PyPI on 2026-12-08; whether the scholarly APIs are reachable from compute nodes is not yet tested.
+API keys live in `../runtime/secrets/api.env` (one `NAME=value` per line, for example `OPENALEX_API_KEY`; folder mode 700, file mode 600), are never versioned and never printed. Compute nodes reach PyPI and all services above, so search, fetch, parsing, builds and screenshot tests can run in Slurm; single lookups stay on the login node.
 
-## 7. Open questions for step 5
+## 7. Open points
 
-- Where the per-project dataset lives: versioned in this repository, in a separate data repository, or only in `storage/`.
-- Meaning of legacy fields: literature tier, code and weights, evidence code, resources.
-- Graph engine: keep the existing engine as a bridge or rebuild after the revised specification.
-- PDF text extraction library (licence: PyMuPDF is AGPL; alternatives such as pypdfium2 or pdfminer.six) and the tolerance of quote matching (ligatures, hyphenation, scanned PDFs).
-- Which pipeline steps run on the login node and which in Slurm.
-- Output language per literature project.
-- Unpaywall contact address and the API keys (Rino).
+- Layout round 2 and the redesign of the compact neighbour view, with images for Rino, as part of the graph revision (section 4.11, P0).
+- Review of the data model and scope of the quote back-fill, decided by Rino after the pilot (P1).
+- General usability, which Rino left for a later discussion: details of operation such as command names, the prompts after `init` and the flow in `CLAUDE.md`, refined when P5 builds them and tested with Rino's fresh project.
+- Topic and material of Rino's fresh test project (P5).
+- Docling for scanned PDFs, only if such PDFs turn up.
+- Before the repository goes public: licence file, English README for colleagues, Claude's check of history and documentation; then Rino publishes it.
 
 ## 8. Working agreement
 
