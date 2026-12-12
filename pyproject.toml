@@ -17,6 +17,7 @@ dependencies = [
 dev = [
   "basedpyright",
   "mypy",
+  "playwright==1.49.1",  # matches the Chromium build the legacy-page browser checks were validated with
   "pytest",
   "pytest-xdist",
   "ruff==0.15.11",
@@ -26,6 +27,10 @@ dev = [
 where = ["."]
 include = ["src", "src.*"]
 namespaces = false
+
+# The page scripts that the legacy-page embedders insert are read next to their modules.
+[tool.setuptools.package-data]
+"src.outputs" = ["*.js"]
 
 # One project-wide lint policy; the formatter owns whitespace and trailing commas.
 [tool.ruff]
