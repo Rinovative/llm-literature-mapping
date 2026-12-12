@@ -1,0 +1,383 @@
+"""Tests of the workbook output: the row grain of the six sheets, the marking of unverified statements, headers and writing.
+
+Responsibilities:
+  - Build one small synthetic project (two works, three implementations, a block in two method groups, a group without a guiding
+    question, a question that equals a guiding question and one that does not) and read the built workbook back with openpyxl;
+    single tests first edit one work or taxonomy file of their own copy
+  - Check what each sheet holds, in order: overview with its links and counts (an unverified matrix scope included),
+    implementations with the labels of all assignments, method tree in block order, approach comparison, research questions with
+    one group per guiding-question name and the group of the other questions, and original physics
+  - Check the D2 marking on every statement-bearing sheet (italic grey text and the status word next to it, none on verified
+    text), texts that look like a formula or an error value staying strings, XML-invalid characters dropped from texts and link
+    targets, the refusal of a text beyond the cell limit, the headers in both project languages, equal content and fixed
+    document times from two builds, and the refusal of an existing output without a stray temporary file
+
+Design principles:
+  - The project folder is written by `write_record` from validated dictionaries, so the build reads what the store loads
+  - Assertions name sheet names and cell values by language table entries only where the language is the tested contract
+
+This module does NOT:
+  - Test the project store, the record schema or the column widths
+"""
+
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from openpyxl import load_workbook
+from openpyxl.workbook.workbook import Workbook
+from openpyxl.worksheet.worksheet import Worksheet
+from pydantic import BaseModel
+
+from src.outputs import outputs_xlsx as xlsx
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+ALPHA, BETA = "2020_Alpha_Network", "2021_Beta_Method"
+SOURCE = {"artifact": "pdf", "ref": "p4"}
+VERIFIED = {"page": 4, "place": "Section 3", "quote": "The model conserves mass.", "status": "verified", "source": SOURCE}
+NEEDS_REVIEW = {"quote": "A quote that is similar.", "status": "needs_review", "source": SOURCE}
+UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "ideas/I2"}}
+SETTINGS: dict[str, Any] = {
+    "schema_version": 1,
+    "name": "demo",
+    "title": "Demo project",
+    "language": "en",
+    "outputs": ["xlsx"],
+    "search_allowed": False,
+    "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
+    "tiers": [{"key": "core", "label": "Core", "description": "Core works", "core": True}],
+}
+TAXONOMY: dict[str, tuple[type[BaseModel], list[dict[str, Any]]]] = {
+    "guiding_questions": (
+        schema.GuidingQuestion,
+        [
+            {"id": "T1", "name": "Question one", "task": "t", "description": "d"},
+            {"id": "T2", "name": "Question two", "task": "t", "description": "d"},
+        ],
+    ),
+    "topic_clusters": (schema.TopicCluster, [{"key": "c1", "label": "Cluster 1", "short": "C1"}]),
+    "method_groups": (
+        schema.MethodGroup,
+        [
+            {"id": "M1", "name": "G1", "description": "d", "guides": ["T1"], "members": ["A1", "A2"], "children": []},
+            {"id": "M2", "name": "G2", "description": "d", "guides": ["T1", "T2"], "members": ["A2"], "children": []},
+            {"id": "M3", "name": "G3", "description": "d", "guides": [], "members": ["A1"], "children": []},
+        ],
+    ),
+    "building_blocks": (
+        schema.BuildingBlock,
+        [
+            {"id": "A1", "name": "Block one", "description": "d", "appended": False, "hierarchy": []},
+            {"id": "A2", "name": "Block two", "description": "d", "appended": False, "hierarchy": []},
+        ],
+    ),
+    "method_families": (schema.CodeLabel, [{"code": "F1", "label": "Family"}]),
+    "physics": (schema.CodeLabel, [{"code": "P1", "label": "Mass"}, {"code": "P2", "label": "Energy"}]),
+    "keywords": (schema.KeywordGroup, [{"group": "Data", "terms": ["grid"]}]),
+}
+# Statement and status column of each statement on the statement-bearing sheets; their first data row shows I1.
+STATEMENT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "Implementations": ("FG", "HI"),
+    "Method tree": ("FG",),
+    "Approach comparison": ("EF", "GH"),
+    "Research questions": ("FG",),
+    "Original physics": ("EF",),
+}
+
+
+def _implementation(legacy_id: str, name: str, question: str, how: dict[str, Any], blocks: list[str], **fields: object) -> dict[str, Any]:
+    return {
+        "legacy_id": legacy_id,
+        "name": name,
+        "question": question,
+        "task": "Discretise",
+        "how": {"text": f"How {legacy_id}.", "locator": how},
+        "assignments": [{"block": block, "task": f"t-{legacy_id}-{block}"} for block in blocks],
+        **fields,
+    }
+
+
+def _work(key: str, label: str, implementations: list[dict[str, Any]], **fields: object) -> dict[str, Any]:
+    return {
+        "key": key,
+        "legacy_id": key[:4],
+        "metadata": {"title": f"Title {label}", "citation_label": label, "year": int(key[:4])},
+        "classification": {"tier": "core", "core": True, "cluster": "c1", "method": "grid"},
+        "display": {"title": f"Title {label}"},
+        "implementations": implementations,
+        **fields,
+    }
+
+
+def _write_taxonomy(folder: Path, name: str, entries: list[dict[str, Any]]) -> None:
+    """Write a taxonomy file of the project folder from entries validated by its model."""
+    store.write_record(folder / "taxonomy" / f"{name}.yaml", [TAXONOMY[name][0].model_validate(entry) for entry in entries])
+
+
+def _write_project(folder: Path, language: str = "en", second_name: str = "Impl two") -> Path:
+    for name in ("taxonomy", "works", "resources"):
+        (folder / name).mkdir(parents=True)
+    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate({**SETTINGS, "language": language}))
+    for name, (_, entries) in TAXONOMY.items():
+        _write_taxonomy(folder, name, entries)
+    alpha = _work(
+        ALPHA,
+        "Alpha 2020",
+        [
+            _implementation("I1", "Impl one", "Question one", VERIFIED, ["A1", "A2"], physics=["P1"]),
+            _implementation("I2", second_name, "Free text", UNVERIFIED, ["A1"], transfer={"text": "Transfers.", "locator": UNVERIFIED}),
+        ],
+        claims={"result": {"text": "It works.", "locator": UNVERIFIED}},
+        links={
+            "code": [{"label": "Repo", "url": "https://example.org/code"}, {"label": "Training", "url": "https://example.org/train"}],
+            "weights": [{"label": "Weights", "url": "https://example.org/weights"}],
+        },
+    )
+    alpha["metadata"].update(doi="10.1000/x", pdf={"name": f"{ALPHA}.pdf"})
+    beta = _work(BETA, "Beta 2021", [_implementation("I3", "Impl three", "Question two", NEEDS_REVIEW, ["A2"], physics=["P1", "P2"])])
+    for key, data in ((ALPHA, alpha), (BETA, beta)):
+        store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(data))
+    return folder
+
+
+def _edit_work(folder: Path, key: str, edit: Callable[[dict[str, Any]], object]) -> None:
+    """Apply an edit to the stored data of a work and write the work back through validation."""
+    path = folder / "works" / f"{key}.yaml"
+    data = store.read_yaml(path)
+    assert isinstance(data, dict)
+    edit(data)
+    store.write_record(path, schema.Work.model_validate(data))
+
+
+def _build(folder: Path) -> Workbook:
+    """Build the workbook of a project folder next to the folder and return it reopened."""
+    out = folder.parent / "demo.xlsx"
+    xlsx.build_xlsx(folder, out)
+    return load_workbook(out)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[xlsx.XlsxSummary, Workbook]:
+    """Return the summary and the reopened workbook of the English project."""
+    folder = _write_project(tmp_path_factory.mktemp("project"))
+    out = tmp_path_factory.mktemp("out") / "demo.xlsx"
+    return xlsx.build_xlsx(folder, out), load_workbook(out)
+
+
+def _rows(sheet: Worksheet, *columns: int) -> list[tuple[Any, ...]]:
+    """Return the data rows of a sheet (below legend and header) restricted to the 1-based columns."""
+    return [tuple(row[column - 1] for column in columns) for row in sheet.iter_rows(min_row=3, values_only=True)]
+
+
+def _marked(sheet: Worksheet, coordinate: str) -> bool:
+    """Return whether a cell carries the D2 marking, italic grey text."""
+    font = sheet[coordinate].font
+    return bool(font.italic) and str(font.color.rgb).endswith("808080")
+
+
+def test_overview_has_a_row_per_work_with_links_and_counts(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    sheet = workbook["Overview"]
+    assert summary.rows["Overview"] == 2
+    assert _rows(sheet, 1, 2, 4, 5, 6, 12, 13) == [
+        (ALPHA, "Alpha 2020", 2020, "Core", "Cluster 1", 2, 3),
+        (BETA, "Beta 2021", 2021, "Core", "Cluster 1", 1, 1),
+    ]
+    assert sheet["H3"].hyperlink.target == "https://doi.org/10.1000/x"
+    assert (sheet["I3"].value, sheet["I3"].hyperlink.target) == (f"{ALPHA}.pdf", f"../pdfs/{ALPHA}.pdf")
+    code = "https://example.org/code"
+    assert (sheet["J3"].value, sheet["J3"].hyperlink.target) == (f"{code}; https://example.org/train", code)  # every URL, linked to the first
+    assert (sheet["K3"].value, sheet["K3"].hyperlink.target) == ("https://example.org/weights", "https://example.org/weights")
+    assert [sheet[f"{column}4"].value for column in "HIJK"] == [None] * 4
+
+
+def test_overview_counts_an_unverified_matrix_scope(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, BETA, lambda work: work["implementations"][0]["how"].update(locator=VERIFIED))
+    _edit_work(folder, BETA, lambda work: work["matrix"].update(scope={"text": "Scope.", "locator": UNVERIFIED}))
+    assert _build(folder)["Overview"]["M4"].value == 1  # the scope is the only unverified statement of Beta
+
+
+def test_implementations_have_a_row_each(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    assert summary.rows["Implementations"] == 3
+    rows = _rows(workbook["Implementations"], 1, 3, 5, 10, 11, 12)
+    assert rows == [
+        (ALPHA, "I1", "Block one; Block two", "Mass", "Section 3", 4),
+        (ALPHA, "I2", "Block one", None, None, None),
+        (BETA, "I3", "Block two", "Mass; Energy", None, None),
+    ]
+
+
+def test_implementations_join_the_labels_of_all_assignments(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    blocks = [{"id": block, "name": "Block", "description": "d", "appended": False, "hierarchy": []} for block in ("A1", "A2")]
+    _write_taxonomy(folder, "building_blocks", blocks)  # two blocks with one label
+    assert _rows(_build(folder)["Implementations"], 3, 5)[0] == ("I1", "Block; Block")
+
+
+def test_implementations_name_a_block_assigned_for_two_tasks_once(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, ALPHA, lambda data: data["implementations"][0]["assignments"].append({"block": "A1", "task": "another task"}))
+    assert _rows(_build(folder)["Implementations"], 3, 5)[0] == ("I1", "Block one; Block two")
+
+
+def test_method_tree_lists_a_block_under_each_of_its_groups(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    rows = _rows(workbook["Method tree"], 1, 2, 3, 5)
+    assert summary.rows["Method tree"] == len(rows) == 10
+    assert rows == [
+        ("Question one", "G1", "Block one", "Impl one"),
+        ("Question one", "G1", "Block one", "Impl two"),
+        ("Question one", "G1", "Block two", "Impl one"),
+        ("Question one", "G1", "Block two", "Impl three"),
+        ("Question one", "G2", "Block two", "Impl one"),  # block two again, under G2
+        ("Question one", "G2", "Block two", "Impl three"),
+        ("Question two", "G2", "Block two", "Impl one"),  # G2 serves both questions
+        ("Question two", "G2", "Block two", "Impl three"),
+        ("(none)", "G3", "Block one", "Impl one"),  # a group without a guiding question
+        ("(none)", "G3", "Block one", "Impl two"),
+    ]
+
+
+def test_method_tree_keeps_an_assignment_whose_block_is_in_no_group(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    groups = [{"id": "M1", "name": "G1", "description": "d", "guides": ["T1"], "members": ["A1"], "children": []}]  # block two is in no group
+    _write_taxonomy(folder, "method_groups", groups)
+    assert _rows(_build(folder)["Method tree"], 1, 2, 3, 5) == [
+        ("Question one", "G1", "Block one", "Impl one"),
+        ("Question one", "G1", "Block one", "Impl two"),
+        ("(none)", "(no group)", "Block two", "Impl one"),
+        ("(none)", "(no group)", "Block two", "Impl three"),
+    ]
+
+
+def test_method_tree_follows_the_block_order_and_lists_a_repeated_member_once(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    groups = [{"id": "M1", "name": "G1", "description": "d", "guides": ["T1"], "members": ["A2", "A1", "A2"], "children": []}]  # reversed, A2 twice
+    _write_taxonomy(folder, "method_groups", groups)
+    assert _rows(_build(folder)["Method tree"], 1, 2, 3, 5) == [
+        ("Question one", "G1", "Block one", "Impl one"),
+        ("Question one", "G1", "Block one", "Impl two"),
+        ("Question one", "G1", "Block two", "Impl one"),
+        ("Question one", "G1", "Block two", "Impl three"),
+    ]
+
+
+def test_comparison_has_a_row_per_assignment_grouped_by_block(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    assert summary.rows["Approach comparison"] == 4
+    assert _rows(workbook["Approach comparison"], 1, 3, 4) == [
+        ("Block one", "Impl one", "t-I1-A1"),
+        ("Block one", "Impl two", "t-I2-A1"),
+        ("Block two", "Impl one", "t-I1-A2"),
+        ("Block two", "Impl three", "t-I3-A2"),
+    ]
+
+
+def test_questions_group_exact_matches_and_keep_other_texts(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    assert summary.rows["Research questions"] == 3
+    assert _rows(workbook["Research questions"], 1, 2, 4, 5) == [
+        ("Question one", None, "Impl one", "Block one; Block two"),
+        ("Question two", None, "Impl three", "Block two"),
+        ("(other)", "Free text", "Impl two", "Block one"),
+    ]
+
+
+def test_questions_give_a_name_shared_by_two_guides_one_group(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    guides = [*TAXONOMY["guiding_questions"][1], {"id": "T3", "name": "Question one", "task": "t", "description": "d"}]
+    _write_taxonomy(folder, "guiding_questions", guides)
+    assert _rows(_build(folder)["Research questions"], 1, 4) == [
+        ("Question one", "Impl one"),
+        ("Question two", "Impl three"),
+        ("(other)", "Impl two"),
+    ]
+
+
+def test_physics_has_a_row_per_implementation_with_a_tag(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    assert summary.rows["Original physics"] == 2
+    assert _rows(workbook["Original physics"], 1, 3, 4) == [("Mass", "Impl one", "Section 3"), ("Mass; Energy", "Impl three", None)]
+
+
+def test_unverified_statements_are_marked_with_their_status(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+    summary, workbook = built
+    sheet = workbook["Implementations"]
+    assert (_marked(sheet, "F3"), sheet["G3"].value) == (False, "verified")  # I1 how
+    assert (_marked(sheet, "F4"), sheet["G4"].value, _marked(sheet, "H4"), sheet["I4"].value) == (True, "unverified", True, "unverified")  # I2
+    assert (_marked(sheet, "F5"), sheet["G5"].value) == (True, "needs review")  # I3 how
+    assert (sheet["H3"].value, sheet["I3"].value, _marked(sheet, "H3")) == (None, None, False)  # no transfer, nothing to mark
+    assert summary.marked_cells == 14  # implementations 3, tree 5, comparison 3, questions 2, physics 1, overview none
+
+
+@pytest.mark.parametrize(("status", "word", "marked"), [("verified_normalized", "verified (normalized)", False), ("no_text", "no text", True)])
+def test_every_statement_sheet_marks_by_status_with_the_status_next_to_it(tmp_path: Path, status: str, word: str, *, marked: bool) -> None:
+    folder = _write_project(tmp_path / "project")
+    statement = {"text": "Stated.", "locator": {**VERIFIED, "status": status}}
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][0].update(how=statement, transfer=statement))  # I1
+    workbook = _build(folder)
+    for name, pairs in STATEMENT_COLUMNS.items():
+        sheet = workbook[name]
+        for column, status_column in pairs:
+            cell = f"{column}3"
+            assert (sheet[cell].value, _marked(sheet, cell), sheet[f"{status_column}3"].value) == ("Stated.", marked, word), (name, cell)
+
+
+@pytest.mark.parametrize("name", ["=1+1", "#N/A"])
+def test_a_text_like_a_formula_or_an_error_value_stays_a_string(tmp_path: Path, name: str) -> None:
+    cell = _build(_write_project(tmp_path / "project", second_name=name))["Implementations"]["D4"]
+    assert (cell.value, cell.data_type) == (name, "s")
+
+
+def test_characters_outside_xml_are_dropped_from_texts_and_link_targets(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, ALPHA, lambda work: work["metadata"].update(title="Title\U0000fffe one\x01", doi="10.1000/\U0000ffffx"))
+    sheet = _build(folder)["Overview"]
+    assert (sheet["C3"].value, sheet["H3"].value, sheet["H3"].hyperlink.target) == ("Title one", "10.1000/x", "https://doi.org/10.1000/x")
+
+
+@pytest.mark.parametrize("text", ["x" * 32_768, "\U0001f600" * 16_384], ids=["ascii", "astral"])  # 32,768 UTF-16 code units each
+def test_a_text_beyond_the_cell_limit_refuses_the_build(tmp_path: Path, text: str) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][0]["how"].update(text=text))  # I1, verified
+    with pytest.raises(ValueError, match=rf"sheet 'Implementations', cell F3 \(work {ALPHA}, implementation I1\)"):
+        _build(folder)
+    assert not (tmp_path / "demo.xlsx").exists()
+
+
+def test_headers_and_status_words_follow_the_project_language(tmp_path: Path) -> None:
+    workbook = _build(_write_project(tmp_path / "project", language="de"))
+    assert workbook.sheetnames == ["Übersicht", "Umsetzungen", "Methodenbaum", "Ansatzvergleich", "Forschungsfragen", "Originalphysik"]
+    sheet = workbook["Umsetzungen"]
+    assert [sheet["A2"].value, sheet["F2"].value, sheet["G2"].value] == ["Schlüssel", "Wie", "Status Wie"]
+    assert sheet["G4"].value == "ungeprüft"
+    assert "nicht verifiziert" in workbook["Übersicht"]["A1"].value
+    assert [row[0] for row in workbook["Forschungsfragen"].iter_rows(min_row=3, values_only=True)][-1] == "(andere)"
+
+
+def test_two_builds_have_equal_content_and_fixed_document_times(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    first, second = tmp_path / "first.xlsx", tmp_path / "second.xlsx"
+    assert xlsx.build_xlsx(folder, first) == xlsx.build_xlsx(folder, second)
+    one, two = load_workbook(first), load_workbook(second)
+    assert one.sheetnames == two.sheetnames
+    for name in one.sheetnames:
+        assert list(one[name].values) == list(two[name].values)
+        assert one[name].freeze_panes == "A3"
+    assert one.properties.created == one.properties.modified == two.properties.modified == datetime(2000, 1, 1)  # noqa: DTZ001 - the fixed document time
+
+
+def test_an_existing_output_is_refused_and_leaves_no_temporary_file(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    out = tmp_path / "out" / "demo.xlsx"
+    out.parent.mkdir()
+    out.write_text("keep", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        xlsx.build_xlsx(folder, out)
+    assert out.read_text(encoding="utf-8") == "keep"
+    assert [path.name for path in out.parent.iterdir()] == ["demo.xlsx"]

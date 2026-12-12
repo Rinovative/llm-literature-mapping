@@ -1,0 +1,496 @@
+"""Workbook output of a literature project: overview, implementations and three views of the method tree (docs/PLAN.md section 4.6).
+
+Responsibilities:
+  - Project the records of a loaded project onto six sheets: overview (a row per work), implementations (a row per
+    implementation), method tree and approach comparison (a row per building-block assignment), research questions and
+    original physics (a row per implementation)
+  - Mark every statement whose locator is not verified (D2): italic grey text plus a status word in the next column; a legend
+    row at the top of each sheet explains it
+  - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet and the
+    number of marked cells
+
+Design principles:
+  - The workbook is a pure function of the project: document times are fixed, widths come from one table and no formula or
+    error value is written (every text is a string, also one that starts with `=` or reads `#N/A`)
+  - Texts and link targets lose the characters XML 1.0 cannot hold (control characters other than tab and line breaks,
+    surrogates, U+FFFE and U+FFFF); a text longer than an Excel cell holds (32,767 UTF-16 code units) refuses the build
+    instead of being cut, and the error names the sheet, the cell and the work or implementation of its row
+  - Headers, sheet names, status words and group labels come from one table per project language
+  - Rows follow the file order of works, implementations and taxonomy, so the same project gives the same sheets
+
+This module does NOT:
+  - Show alternatives, issues or relations, verify quotes, overwrite an existing file or create the output folder
+"""
+
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, cast
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from openpyxl import Workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.worksheet import Worksheet
+from openpyxl.writer.excel import ExcelWriter
+
+from src import common
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+if TYPE_CHECKING:
+    from openpyxl.cell.cell import Cell
+
+_FIXED_TIME = datetime(2000, 1, 1)  # noqa: DTZ001 - a fixed document time, not a clock reading
+_VERIFIED = frozenset({"verified", "verified_normalized"})
+_MAX_TEXT = 32_767  # UTF-16 code units in an Excel cell; openpyxl would cut a longer text without notice
+_NOT_XML = re.compile(r"[^\t\n\r\x20-\U0000D7FF\U0000E000-\U0000FFFD\U00010000-\U0010FFFF]")  # a character outside XML 1.0
+_MARK = Font(italic=True, color="808080")
+_HEADER = Font(bold=True)
+_LINK = Font(color="0563C1", underline="single")
+_FIRST_ROW = 3  # the legend takes row 1 and the header row 2
+_DEFAULT_WIDTH = 20.0
+_SHEETS = ("overview", "implementations", "tree", "comparison", "questions", "physics")
+_COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "overview": ("key", "label", "title", "year", "tier", "cluster", "method", "doi", "pdf", "code", "weights", "implementations", "unverified"),
+        "implementations": (
+            "key",
+            "label",
+            "impl_id",
+            "name",
+            "blocks",
+            "how",
+            "how_status",
+            "transfer",
+            "transfer_status",
+            "physics",
+            "place",
+            "page",
+        ),
+        "tree": ("question", "group", "block", "work", "implementation", "how", "how_status"),
+        "comparison": ("block", "work", "implementation", "task", "how", "how_status", "transfer", "transfer_status", "physics", "transfer_physics"),
+        "questions": ("question", "question_text", "work", "implementation", "block", "how", "how_status"),
+        "physics": ("tag", "work", "implementation", "place", "how", "how_status"),
+    },
+)
+_WIDTHS: Mapping[str, float] = MappingProxyType(
+    {
+        "key": 34,
+        "title": 50,
+        "question": 34,
+        "question_text": 34,
+        "how": 60,
+        "transfer": 60,
+        "task": 30,
+        "blocks": 34,
+        "physics": 30,
+        "tag": 30,
+        "pdf": 30,
+    },
+)
+# Texts as (German, English) pairs: sheet names, column headers and status words.
+_SHEET_NAMES: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "overview": ("Übersicht", "Overview"),
+        "implementations": ("Umsetzungen", "Implementations"),
+        "tree": ("Methodenbaum", "Method tree"),
+        "comparison": ("Ansatzvergleich", "Approach comparison"),
+        "questions": ("Forschungsfragen", "Research questions"),
+        "physics": ("Originalphysik", "Original physics"),
+    },
+)
+_HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "key": ("Schlüssel", "Key"),
+        "label": ("Zitierlabel", "Citation label"),
+        "title": ("Titel", "Title"),
+        "year": ("Jahr", "Year"),
+        "tier": ("Stufe", "Tier"),
+        "cluster": ("Cluster", "Cluster"),
+        "method": ("Methode", "Method"),
+        "doi": ("DOI", "DOI"),
+        "pdf": ("PDF", "PDF"),
+        "code": ("Code", "Code"),
+        "weights": ("Gewichte", "Weights"),
+        "implementations": ("Umsetzungen", "Implementations"),
+        "unverified": ("Ungeprüfte Aussagen", "Unverified statements"),
+        "impl_id": ("Umsetzungs-ID", "Implementation id"),
+        "name": ("Name", "Name"),
+        "blocks": ("Bausteine", "Building blocks"),
+        "how": ("Wie", "How"),
+        "how_status": ("Status Wie", "How status"),
+        "transfer": ("Transfer", "Transfer"),
+        "transfer_status": ("Status Transfer", "Transfer status"),
+        "physics": ("Physik", "Physics"),
+        "transfer_physics": ("Physik im Transfer", "Transfer physics"),
+        "place": ("Ort", "Place"),
+        "page": ("Seite", "Page"),
+        "question": ("Frage", "Question"),
+        "question_text": ("Fragetext", "Question text"),
+        "group": ("Gruppe", "Group"),
+        "block": ("Baustein", "Block"),
+        "work": ("Werk", "Work"),
+        "implementation": ("Umsetzung", "Implementation"),
+        "task": ("Aufgabe", "Task"),
+        "tag": ("Physik-Tag", "Physics tag"),
+    },
+)
+_STATUS_WORDS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "verified": ("verifiziert", "verified"),
+        "verified_normalized": ("verifiziert (normalisiert)", "verified (normalized)"),
+        "needs_review": ("zu prüfen", "needs review"),
+        "unverified": ("ungeprüft", "unverified"),
+        "no_text": ("kein Text", "no text"),
+    },
+)
+_LEGEND = (
+    "Kursiv grau: Aussage nicht verifiziert; ihr Status steht in der Spalte daneben.",
+    "Italic grey: statement not verified; its status is in the column next to it.",
+)
+_OTHER = ("(andere)", "(other)")  # group of the questions that name no guiding question
+_NONE = ("(keine)", "(none)")  # question of the method groups that serve no guiding question
+_NO_GROUP = ("(keine Gruppe)", "(no group)")  # group of the assignments whose block is in no method group
+
+
+@dataclass(frozen=True, slots=True)
+class _Words:
+    """The texts of one project language."""
+
+    sheets: Mapping[str, str]
+    headers: Mapping[str, str]
+    statuses: Mapping[str, str]
+    legend: str
+    other: str
+    none: str
+    no_group: str
+
+
+def _words(language: str) -> _Words:
+    index = 0 if language == "de" else 1
+    return _Words(
+        {key: pair[index] for key, pair in _SHEET_NAMES.items()},
+        {key: pair[index] for key, pair in _HEADERS.items()},
+        {key: pair[index] for key, pair in _STATUS_WORDS.items()},
+        _LEGEND[index],
+        _OTHER[index],
+        _NONE[index],
+        _NO_GROUP[index],
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Link:
+    text: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Marked:
+    text: str
+
+
+type _Cell = str | int | None | _Link | _Marked
+type _Row = tuple[str, list[_Cell]]  # the work or implementation the row shows, as an error names it, and the cells
+type _Assignments = list[tuple[schema.Work, schema.Implementation, schema.Assignment]]
+
+
+@dataclass(frozen=True, slots=True)
+class XlsxSummary:
+    """Result of a build: the data rows of each sheet (by sheet name) and the number of marked statement cells."""
+
+    rows: Mapping[str, int]
+    marked_cells: int
+
+
+def _origin(work: schema.Work, implementation: schema.Implementation | None = None) -> str:
+    """Return the work, and the implementation, of a row as an error names them."""
+    return f"work {work.key}" + (f", implementation {implementation.legacy_id}" if implementation else "")
+
+
+def _urls(links: list[schema.Link]) -> _Link | None:
+    """Return every URL of the links, joined with "; " and linked to the first, or None without links."""
+    return _Link("; ".join(link.url for link in links), links[0].url) if links else None
+
+
+class _View:
+    """The row projections of one project."""
+
+    def __init__(self, project: store.Project) -> None:
+        self.project = project
+        self.words = _words(project.settings.language)
+        taxonomy = project.taxonomy
+        self._blocks = {block.id: block.name for block in taxonomy.building_blocks}
+        self._physics = {entry.code: entry.label for entry in taxonomy.physics}
+        self._clusters = {cluster.key: cluster.label for cluster in taxonomy.topic_clusters}
+        self._tiers = {tier.key: tier.label for tier in project.settings.tiers}
+
+    def implementations(self) -> Iterator[tuple[schema.Work, schema.Implementation]]:
+        """Yield every implementation with its work, in file order."""
+        for work in self.project.works.values():
+            for implementation in work.implementations:
+                yield work, implementation
+
+    def assignments(self) -> dict[str, _Assignments]:
+        """Return the assignments by building-block id, in file order."""
+        by_block: dict[str, _Assignments] = {}
+        for work, implementation in self.implementations():
+            for assignment in implementation.assignments:
+                by_block.setdefault(assignment.block, []).append((work, implementation, assignment))
+        return by_block
+
+    def statement(self, statement: schema.Statement | None) -> list[_Cell]:
+        """Return the statement cell, marked when unverified, and its status word."""
+        if statement is None:
+            return [None, None]
+        status = statement.locator.status
+        return [statement.text if status in _VERIFIED else _Marked(statement.text), self.words.statuses[status]]
+
+    def blocks(self, implementation: schema.Implementation) -> str:
+        blocks = dict.fromkeys(item.block for item in implementation.assignments)  # a block assigned for two tasks shows once
+        return "; ".join(self._blocks.get(block, block) for block in blocks)
+
+    def physics(self, codes: list[str]) -> str:
+        return "; ".join(self._physics.get(code, code) for code in codes)
+
+    def overview(self) -> list[_Row]:
+        rows: list[_Row] = []
+        for key, work in self.project.works.items():
+            metadata, classification, links = work.metadata, work.classification, work.links
+            statements = [work.matrix.scope, *(getattr(work.claims, name) for name in type(work.claims).model_fields)]
+            for implementation in work.implementations:
+                statements += [implementation.how, implementation.transfer]
+            doi = metadata.doi
+            rows.append(
+                (
+                    _origin(work),
+                    [
+                        key,
+                        metadata.citation_label,
+                        metadata.title,
+                        metadata.year,
+                        self._tiers.get(classification.tier, classification.tier) if classification.tier else None,
+                        self._clusters.get(classification.cluster, classification.cluster) if classification.cluster else None,
+                        classification.method,
+                        _Link(doi, doi if doi.startswith("http") else f"https://doi.org/{doi}") if doi else None,
+                        _Link(metadata.pdf.name, f"../pdfs/{metadata.pdf.name}") if metadata.pdf else None,
+                        _urls(links.code),
+                        _urls(links.weights),
+                        len(work.implementations),
+                        sum(1 for item in statements if item is not None and item.locator.status not in _VERIFIED),
+                    ],
+                ),
+            )
+        return rows
+
+    def implementation_rows(self) -> list[_Row]:
+        return [
+            (
+                _origin(work, implementation),
+                [
+                    work.key,
+                    work.metadata.citation_label,
+                    implementation.legacy_id,
+                    implementation.name,
+                    self.blocks(implementation),
+                    *self.statement(implementation.how),
+                    *self.statement(implementation.transfer),
+                    self.physics(implementation.physics),
+                    implementation.how.locator.place,
+                    implementation.how.locator.page,
+                ],
+            )
+            for work, implementation in self.implementations()
+        ]
+
+    def tree(self) -> list[_Row]:
+        """Return a row per assignment under each guiding question and method group that holds its block, in taxonomy order."""
+        taxonomy, by_block = self.project.taxonomy, self.assignments()
+        questions = [(question.name, question.id) for question in taxonomy.guiding_questions] + [(self.words.none, None)]
+        placed = [
+            (question, group.name, block)
+            for question, question_id in questions
+            for group in taxonomy.method_groups
+            if (question_id in group.guides if question_id else not group.guides)
+            for block in taxonomy.building_blocks
+            if block.id in group.members  # the members only select blocks: their order and repetitions do not count
+        ]
+        grouped = {block for group in taxonomy.method_groups for block in group.members}
+        placed += [(self.words.none, self.words.no_group, block) for block in taxonomy.building_blocks if block.id not in grouped]
+        return [
+            (
+                _origin(work, implementation),
+                [
+                    question,
+                    group,
+                    block.name,
+                    work.metadata.citation_label,
+                    implementation.name,
+                    *self.statement(implementation.how),
+                ],
+            )
+            for question, group, block in placed
+            for work, implementation, _ in by_block.get(block.id, [])
+        ]
+
+    def comparison(self) -> list[_Row]:
+        by_block = self.assignments()
+        return [
+            (
+                _origin(work, implementation),
+                [
+                    block.name,
+                    work.metadata.citation_label,
+                    implementation.name,
+                    assignment.task,
+                    *self.statement(implementation.how),
+                    *self.statement(implementation.transfer),
+                    self.physics(implementation.physics),
+                    self.physics(implementation.transfer_physics),
+                ],
+            )
+            for block in self.project.taxonomy.building_blocks
+            for work, implementation, assignment in by_block.get(block.id, [])
+        ]
+
+    def questions(self) -> list[_Row]:
+        """Return a row per implementation under the guiding question its `question` equals, then those that equal none.
+
+        Guiding questions that share a name give one group, at the place of the first of them.
+        """
+        names = list(dict.fromkeys(question.name for question in self.project.taxonomy.guiding_questions))
+        rows: list[_Row] = []
+        for name in [*names, None]:
+            for work, implementation in self.implementations():
+                text = implementation.question
+                if text == name or (name is None and text.strip() and text not in names):
+                    rows.append(
+                        (
+                            _origin(work, implementation),
+                            [
+                                name or self.words.other,
+                                None if name else text,
+                                work.metadata.citation_label,
+                                implementation.name,
+                                self.blocks(implementation),
+                                *self.statement(implementation.how),
+                            ],
+                        ),
+                    )
+        return rows
+
+    def physics_rows(self) -> list[_Row]:
+        return [
+            (
+                _origin(work, implementation),
+                [
+                    self.physics(implementation.physics),
+                    work.metadata.citation_label,
+                    implementation.name,
+                    implementation.how.locator.place,
+                    *self.statement(implementation.how),
+                ],
+            )
+            for work, implementation in self.implementations()
+            if implementation.physics
+        ]
+
+
+def _text(value: str) -> str:
+    """Return the text without the characters XML 1.0 cannot hold; every cell text and link target passes here."""
+    return _NOT_XML.sub("", value)
+
+
+def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _Words) -> int:
+    """Write the legend, header and rows, style links and marked cells, and return the number of marked cells.
+
+    Raises
+    ------
+    ValueError
+        If a text is longer than an Excel cell holds; the message names the sheet, the cell and the row's work or implementation.
+
+    """
+    sheet.cell(1, 1, _text(words.legend)).font = _MARK
+    for index, column in enumerate(columns, start=1):
+        sheet.cell(2, index, words.headers[column]).font = _HEADER
+        sheet.column_dimensions[get_column_letter(index)].width = _WIDTHS.get(column, _DEFAULT_WIDTH)
+    marked = 0
+    for number, (origin, row) in enumerate(rows, start=_FIRST_ROW):
+        for index, value in enumerate(row, start=1):
+            cell = cast("Cell", sheet.cell(number, index))  # a fresh sheet has no merged cells
+            shown = value.text if isinstance(value, _Link | _Marked) else value
+            if isinstance(shown, str) and (size := len(_text(shown).encode("utf-16-le")) // 2) > _MAX_TEXT:
+                msg = f"sheet {sheet.title!r}, cell {cell.coordinate} ({origin}): {size} UTF-16 code units exceed the {_MAX_TEXT} of an Excel cell"
+                raise ValueError(msg)
+            match value:
+                case None:
+                    continue
+                case _Link(text, target):
+                    cell.value, cell.hyperlink, cell.font = _text(text), _text(target), _LINK
+                case _Marked(text):
+                    cell.value, cell.font = _text(text), _MARK
+                    marked += 1
+                case _:
+                    cell.value = _text(value) if isinstance(value, str) else value
+            if isinstance(cell.value, str):  # a text that starts with "=" or reads "#N/A" stays a string, no formula or error value
+                cell.data_type = "s"
+    sheet.freeze_panes = f"A{_FIRST_ROW}"
+    return marked
+
+
+def _serialize(workbook: Workbook) -> bytes:
+    """Return the workbook as xlsx bytes; `Workbook.save` would stamp the modified time with the clock, so the writer runs directly."""
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED, allowZip64=True) as archive:
+        ExcelWriter(workbook, archive).save()
+    return buffer.getvalue()
+
+
+def build_xlsx(project: Path, out: Path) -> XlsxSummary:
+    """Build the workbook of a project folder and write it to a new file.
+
+    Parameters
+    ----------
+    project : Path
+        Project folder, as `load_project` reads it.
+    out : Path
+        New workbook; its folder must exist (by convention `<project>/outputs/`, so a PDF link `../pdfs/<name>` reaches the PDFs).
+
+    Returns
+    -------
+    XlsxSummary
+        Data rows per sheet and the number of cells marked as unverified.
+
+    Raises
+    ------
+    ValueError
+        If the project folder is invalid, or a text is longer than an Excel cell holds (the message names the sheet, the cell
+        and the work or implementation of its row).
+    FileExistsError
+        If `out` exists.
+
+    """
+    view = _View(store.load_project(project))
+    words = view.words
+    sheets = {
+        "overview": view.overview(),
+        "implementations": view.implementation_rows(),
+        "tree": view.tree(),
+        "comparison": view.comparison(),
+        "questions": view.questions(),
+        "physics": view.physics_rows(),
+    }
+    workbook = Workbook()
+    if workbook.active is not None:
+        workbook.remove(workbook.active)
+    workbook.properties.created = workbook.properties.modified = _FIXED_TIME
+    marked = 0
+    for name in _SHEETS:
+        marked += _fill(workbook.create_sheet(words.sheets[name]), _COLUMNS[name], sheets[name], words)
+    common.files.write_new_bytes(out, _serialize(workbook))
+    return XlsxSummary(MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS}), marked)
