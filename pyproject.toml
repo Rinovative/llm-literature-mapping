@@ -9,7 +9,9 @@ description = "Agent-operated literature mapping: one evidence-checked dataset p
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 authors = [{ name = "Rino M. Albertin" }]
-dependencies = []
+dependencies = [
+  "numpy",
+]
 
 [dependency-groups]
 dev = [

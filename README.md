@@ -19,7 +19,7 @@ This project builds an agent-operated pipeline in which an AI agent starts from 
 
 with page, place and a verified supporting quote for every statement, and renders one dataset into up to three views: an interactive literature network (HTML), a literature inventory (xlsx) and a literature overview (pptx). Automated checks carry the review: quotes are verified against the PDF text, unverified content is marked in every output, and each build writes a short check report.
 
-**Status:** setup. Nothing of the pipeline is implemented yet; the goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
+**Status:** setup. The pipeline commands are not implemented yet; the deterministic map layout (`src/layout/`) is the first component. The goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
 
 ## ⚙️ Setup
 
@@ -37,10 +37,12 @@ After a change of the dependencies in `pyproject.toml`, add `--lock` to re-resol
 
 ```text
 .
-├── .github/workflows/quality.yml   # CI: refuses PDF, xlsx, pptx, env and secrets paths in the history; lint, format, type checks
+├── .github/workflows/quality.yml   # CI: refuses PDF, xlsx, pptx, env and secrets paths in the history; lint, format, type checks, tests
 ├── docs/PLAN.md                    # goal, binding requirements, agreed concept, phases, open points
 ├── scripts/provision_native.sh     # builds the locked environment inside Slurm
-├── src/                            # importable package (pipeline code follows)
+├── src/                            # importable package (further pipeline code follows)
+│   └── layout/                     # deterministic map layout of a literature graph (PLAN 4.7)
+├── tests/                          # unit tests and the D7 layout fixtures of both literature projects
 ├── pyproject.toml                  # dependencies and tool configuration
 └── uv.lock                         # locked dependency versions
 ```

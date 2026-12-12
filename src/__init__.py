@@ -2,7 +2,9 @@
 Root package of llm-literature-mapping.
 
 Provides:
-- nothing yet: each domain package is added with its first implementation (see docs/PLAN.md)
+- layout: deterministic map layout of a literature graph (docs/PLAN.md section 4.7)
 """
 
-__all__: list[str] = []
+from . import layout
+
+__all__ = ["layout"]

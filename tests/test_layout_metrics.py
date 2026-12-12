@@ -1,0 +1,114 @@
+"""Tests of the layout quality metrics on hand-built layouts, one counter at a time.
+
+Responsibilities:
+  - Check each counter (disc overlaps, label overlaps, labels covering discs, crossings) on a layout in
+    which only that conflict exists
+  - Check the edge-length statistics (equal and unequal edges, undefined for coincident nodes), the
+    silhouette of separated clusters and the bounding-box aspect
+
+Design principles:
+  - Layouts are constructed directly as `MapLayout` with exact coordinates, so the expected values are
+    derived by hand and no layout computation runs
+  - Nodes have radius 2 and hit radius 3; a label box starts 13 right of and 10 above its node centre and
+    is empty unless the test gives it a size
+
+This module does NOT:
+  - Compute a layout or test the D7 thresholds (test_layout_projects)
+"""
+
+import math
+from collections.abc import Mapping, Sequence
+
+import pytest
+
+from src import layout
+
+_Node = tuple[str, float, float]  # id, x, y
+
+
+def _measure(
+    nodes: Sequence[_Node],
+    edges: Sequence[tuple[str, str]] = (),
+    *,
+    labels: Mapping[str, tuple[float, float]] | None = None,
+    second_cluster: Sequence[str] = (),
+) -> layout.metrics.LayoutMetrics:
+    """Measure the layout of the nodes; `labels` gives label sizes by node id, `second_cluster` the ids of cluster d."""
+    sizes = labels or {}
+    document = {
+        "clusters": {"c": {"label": "C"}, "d": {"label": "D"}},
+        "edge_type_weights": {"t": 1},
+        "label_offset": {"dx": 10, "dy": -10},
+        "nodes": [
+            {
+                "id": node_id,
+                "cluster": "d" if node_id in second_cluster else "c",
+                "hierarchy": False,
+                "radius": 2,
+                "hit_radius": 3,
+                "label_width": sizes.get(node_id, (0, 0))[0],
+                "label_height": sizes.get(node_id, (0, 0))[1],
+            }
+            for node_id, _, _ in nodes
+        ],
+        "edges": [{"source": source, "target": target, "type": "t"} for source, target in edges],
+    }
+    if not second_cluster:
+        del document["clusters"]["d"]
+    graph = layout.graph.parse_graph(document)
+    placed = layout.result.MapLayout(positions={node_id: (x, y) for node_id, x, y in nodes}, regions={}, paths={}, sha256="")
+    return layout.metrics.measure_layout(graph, placed)
+
+
+def _conflicts(metrics: layout.metrics.LayoutMetrics) -> tuple[int, int, int]:
+    return metrics.disc_overlaps, metrics.label_overlaps, metrics.labels_covering_discs
+
+
+def test_overlapping_discs_count_once_per_pair() -> None:
+    assert _conflicts(_measure([("a", 0, 0), ("b", 3, 0), ("c", 100, 0)])) == (1, 0, 0)
+
+
+def test_two_overlapping_labels_count_once() -> None:
+    metrics = _measure([("a", 0, 0), ("b", 0, 5)], labels={"a": (100, 20), "b": (100, 20)})
+    assert _conflicts(metrics) == (0, 1, 0)
+
+
+def test_label_over_another_nodes_disc_counts() -> None:
+    metrics = _measure([("a", 0, 0), ("b", 50, 0)], labels={"a": (100, 20)})  # a's label spans x 13 to 113, y -10 to 10
+    assert _conflicts(metrics) == (0, 0, 1)
+
+
+def test_crossing_segments_count_once_and_segments_sharing_a_node_do_not() -> None:
+    square = [("a", 0, 0), ("b", 100, 100), ("c", 0, 100), ("d", 100, 0)]
+    assert _measure(square, [("a", "b"), ("c", "d")]).crossings == 1
+    star = [("x", 50, 50), ("a", 0, 0), ("b", 100, 0), ("c", 50, 100)]
+    assert _measure(star, [("x", "a"), ("x", "b"), ("x", "c")]).crossings == 0
+
+
+def test_two_far_apart_clusters_give_a_silhouette_close_to_one() -> None:
+    nodes = [("n1", 0, 0), ("n2", 10, 0), ("n3", 10000, 0), ("n4", 10010, 0)]
+    assert _measure(nodes, second_cluster=["n3", "n4"]).silhouette == pytest.approx(1.0, abs=0.01)
+
+
+def test_edge_length_statistics_and_aspect() -> None:
+    nodes = [("a", 0, 0), ("b", 10, 0), ("c", 20, 0)]
+    metrics = _measure(nodes, [("a", "b"), ("b", "c")])
+    assert (metrics.edge_length_mean, metrics.edge_length_cv) == (1.0, 0.0)  # both edges equal the nearest-neighbour spacing
+    assert _measure(nodes).edge_length_mean == 0.0  # no edges
+    assert metrics.aspect == pytest.approx(35 / 12, abs=0.001)  # discs and empty labels: x from -2 to 33, y from -10 to 2
+
+
+def test_unequal_edge_lengths_give_their_normalised_mean_and_cv() -> None:
+    metrics = _measure([("a", 0, 0), ("b", 10, 0), ("c", 30, 0)], [("a", "b"), ("b", "c")])
+    assert (metrics.edge_length_mean, metrics.edge_length_cv) == (1.5, 0.333)  # lengths 1 and 2 over the median spacing 10
+
+
+@pytest.mark.filterwarnings("error")  # the undefined statistics must not come out of a numpy 0 / 0
+def test_coincident_nodes_leave_the_edge_length_statistics_undefined() -> None:
+    metrics = _measure([("a", 5, 5), ("b", 5, 5)], [("a", "b")])
+    assert metrics.disc_overlaps == 1
+    assert math.isnan(metrics.edge_length_mean)
+    assert math.isnan(metrics.edge_length_cv)
+    spread = _measure([("a", 5, 5), ("b", 5, 5), ("c", 15, 5), ("d", 25, 5), ("e", 35, 5)], [("a", "b")])
+    assert spread.edge_length_mean == 0.0  # median spacing 10, the only edge has length 0
+    assert math.isnan(spread.edge_length_cv)
