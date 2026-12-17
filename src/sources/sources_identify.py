@@ -1,8 +1,13 @@
 """Identification of the works of a project in OpenAlex and Crossref: bibliographic fields, citation edges and PDF identity.
 
 Responsibilities:
-  - Identify each chosen work by its record DOI, else by the first DOI on the first two pages of its filed PDF, else by an
-    OpenAlex title search; a DOI that OpenAlex does not know (404) is looked up in Crossref
+  - Identify each chosen work by its record DOI, else by a proposed DOI (`proposals`, the review run's identification
+    proposals read from the PDF's title block), else by the first DOI on the first two pages of its filed PDF, else by an
+    OpenAlex title search; a DOI that OpenAlex does not know (404) is looked up in Crossref; a proposal for a work with a
+    record DOI is reported as unused
+  - Offer the import of PDFs without work (sources_import) the identification of a PDF by its own DOI, the metadata a
+    first identification sets, the cache folder and its page texts (`cache_client`, `load_texts`) and the report tables
+    (`table`, `literal`), so both follow the same rules
   - Apply a found work (fields, `identified_from`, `cites` relations) only with evidence of its identity, decided after
     the PDF check; without it the work stays unresolved with the reason and its record unchanged
   - On a work's first identification, take the bibliographic fields from the identified source, title and author names
@@ -12,20 +17,25 @@ Responsibilities:
   - Check that the first two pages of the filed PDF name the identified title and an author, and report a declared PDF
     that is not filed; the check is `pdf_identity` on the record's metadata (public, the review's scope uses it), run here
     on the record as the found work identifies it
-  - Publish `<project>/reports/identify.md` with the counts and the problems of the run
+  - Publish `<project>/reports/identify.md` with the counts, the problems and the unused proposals of the run
 
 Design principles:
-  - Fail closed before any write: a cache folder inside the project folder, an unknown or repeated key, a PDF whose sha256
-    differs from its record, an invalid changed work, a refused answer or a network error stops the run with every record
-    unchanged and no report published; the report is published before the first record is written, so a failed
-    publication changes no record either
+  - One writer per project: the whole run holds the project lock (`common.locks.PROJECT_LOCK`) and needs a project
+    folder on a local file system, as the import of PDFs and the review's apply do
+  - Fail closed before any write: a held project lock, a cache folder inside the project folder, an unknown or repeated
+    key, a proposal for a key that is no work of the run or a used proposal without DOI (both refused before any
+    request), a PDF that PDFium cannot read or whose sha256 differs from its record, an invalid changed work, a refused
+    answer or a network error stops the run with every record unchanged and no report published; the report is
+    published before the first record is written, so a failed publication changes no record either
   - The identified source is canonical, once: on the first identification (`identified_from` None) every source value
     of title, authors, year, publication date, DOI (an OpenAlex DOI alias of the record DOI included), OpenAlex id and
     open access (a blank URL as None) that is neither empty nor blank replaces the record's value, without alternatives,
     and each change is reported; once `identified_from` is set, these fields never change and source differences are
     reported as not applied; the key never changes
   - Identity evidence, per found work: a filed PDF whose text was read decides alone, `match` is evidence and `mismatch`
-    is not, whatever the route; without one, the record's own DOI is evidence, and a title search is when the answer
+    is not, whatever the route; without one, the record's own DOI is evidence (a proposed DOI is not: it merges only with
+    a PDF check `match`, and stays the work's DOI when the answer names none, as a record DOI does), and a title search
+    is when the answer
     that is merged (after its DOI follow-up) still passes the title-search rule below against the record and one of the
     record's author surnames is one of the found work's (a record without authors gives none); nothing else counts
   - Idempotent: a relation that exists is not added again, and an OpenAlex answer that carries another DOI than the one
@@ -33,8 +43,8 @@ Design principles:
     and DOI, and that answer, the request the next run makes, is the one merged; so a second run on the result changes
     no record
   - A title-search candidate counts only when it is the one candidate with a title similarity of at least 95 (its title
-    cleaned) and a year within one of the record's; a DOI from the PDF that contradicts the record DOI is reported, the
-    record DOI used
+    cleaned) and a year within one of the record's; a DOI from the PDF that contradicts the record or proposed DOI is
+    reported with the path, the record or proposed DOI used
   - A DOI from the PDF counts only when its work's title is in the PDF's own title block (page 1 before "Abstract", else
     its first 1,500 characters), so a cited paper on the first pages does not count; otherwise it is reported as rejected
     and the title search decides
@@ -69,6 +79,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
 from rapidfuzz import fuzz
 
 from src import common, evidence
@@ -81,7 +92,7 @@ from . import sources_http as http
 from . import sources_openalex as openalex
 from . import sources_typography as typography
 
-Route = Literal["record_doi", "pdf_doi", "title_search"]
+Route = Literal["record_doi", "proposal_doi", "pdf_doi", "title_search"]
 PdfStatus = Literal["match", "mismatch", "no_text", "not_identified", "missing"]
 TITLE_SIMILARITY = 95  # rapidfuzz ratio a title-search candidate needs
 YEAR_TOLERANCE = 1
@@ -92,9 +103,12 @@ _DOI_IN_TEXT = re.compile(r"10\.\d{4,9}/\S+")
 _DOI_TRAILING = ".,;:)]}>'\""
 _PDF_DOI_REJECTED = "PDF DOI rejected: title not in the title block of page 1"
 _PDF_DOI_UNKNOWN = "PDF DOI rejected: unknown to OpenAlex and Crossref"
+_PDF_DOI_FALLS_THROUGH = frozenset({_PDF_DOI_REJECTED, _PDF_DOI_UNKNOWN})  # the title search decides after these rejections
 _EDGE_DETAIL = "OpenAlex reference list"
 _TYPED = frozenset({"extends", "uses", "compares", "adopts"})
 _REPORT = Path("reports") / "identify.md"
+_PAGES = "pages"  # the folder of the page texts in the cache folder (module Notes)
+_HELD = "another identification, import or review apply runs on the project"
 _TEXT_HEAD = 120  # characters of the PDF text a mismatch shows
 _SPACE_RUN = re.compile(r" (?= )|(?<= ) ")  # a space beside another space, which a rendered table would collapse
 
@@ -131,7 +145,7 @@ class WorkResult:
     reason : str
         Why the work is unresolved; empty when identified.
     doi_contradiction : tuple[str, str] | None
-        The record DOI (used) and the DOI on the first PDF pages that contradicts it.
+        The DOI used (the record's or the proposed one) and the DOI on the first PDF pages that contradicts it.
     pdf_doi_rejected : tuple[str, str] | None
         A DOI from the PDF that was not taken, with the note why; the identification went on with the title search.
     ambiguous : openalex.SourceWork | None
@@ -149,6 +163,8 @@ class WorkResult:
         with identity evidence in this run.
     pdf : PdfCheck | None
         PDF identity, `missing` for a declared PDF that is not filed; None when the record names no PDF.
+    unused_proposal : str | None
+        The proposed DOI of a work that has a record DOI, which is used instead.
 
     """
 
@@ -165,6 +181,7 @@ class WorkResult:
     new_edges: tuple[str, ...] = ()
     unsupported: tuple[tuple[str, str], ...] = ()
     pdf: PdfCheck | None = None
+    unused_proposal: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +209,40 @@ def _norm(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).lower().split())
 
 
-def _pdf_texts(project: Path, work: schema.Work, pages: Path) -> tuple[str, ...] | None:
+def cache_client(project: Path, cache: Path, env: Mapping[str, str], transport: http.Transport) -> http.JsonClient:
+    """Return the request client of the cache folder, whose `pages/` folder it creates; refuse a cache inside the project folder.
+
+    `env` may hold `OPENALEX_API_KEY`; the cache folder must exist (FileNotFoundError otherwise).
+    """
+    if cache.resolve().is_relative_to(project.resolve()):
+        msg = f"cache folder {cache} must lie outside the project folder {project}"
+        raise ValueError(msg)
+    (cache / _PAGES).mkdir(exist_ok=True)
+    return http.JsonClient(cache, api_key=env.get(http.KEY_VARIABLE) or None, transport=transport)
+
+
+def load_texts(pdf: Path, cache: Path) -> evidence.text.PageTexts:
+    """Return the page texts of a PDF through the cache folder's `pages/` (`evidence.text.load_page_texts`).
+
+    Raises
+    ------
+    ValueError
+        If PDFium cannot read the PDF (the message names its path), or as `load_page_texts` for a refused cache file.
+
+    """
+    try:
+        return evidence.text.load_page_texts(pdf, cache / _PAGES)
+    except pdfium.PdfiumError as error:
+        msg = f"PDF {pdf} cannot be read: {error}"
+        raise ValueError(msg) from error
+
+
+def _record_doi(work: schema.Work) -> str | None:
+    """Return the work's normalised record DOI, None when it has none (empty or blank)."""
+    return openalex.normalize_doi(work.metadata.doi or "") or None
+
+
+def _pdf_texts(project: Path, work: schema.Work, cache: Path) -> tuple[str, ...] | None:
     """Return the texts of the first pages of the filed PDF, None without one; refuse a PDF whose sha256 differs from its record.
 
     None stands for both a record without a PDF and a declared PDF that is not filed; `_check_pdf` tells them apart.
@@ -201,7 +251,7 @@ def _pdf_texts(project: Path, work: schema.Work, pages: Path) -> tuple[str, ...]
     path = project / "pdfs" / pdf.name if pdf is not None else None
     if pdf is None or path is None or not path.is_file():
         return None
-    texts = evidence.text.load_page_texts(path, pages)
+    texts = load_texts(path, cache)
     if texts.sha256 != pdf.sha256:
         msg = f"work {work.key}: PDF {path} has sha256 {texts.sha256}, the record names {pdf.sha256}"
         raise ValueError(msg)
@@ -270,22 +320,45 @@ def _own_doi(client: http.JsonClient, found: openalex.SourceWork, queried: str |
     return None, f"{found.id} carries DOI {found.doi}, which OpenAlex resolves to {shown}"
 
 
-def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] | None) -> WorkResult:
-    """Return the identification of one work (no PDF check, no merge)."""
-    record_doi = openalex.normalize_doi(work.metadata.doi) if work.metadata.doi and work.metadata.doi.strip() else None
+def identify_by_pdf_doi(client: http.JsonClient, texts: Sequence[str]) -> tuple[str | None, openalex.SourceWork | None, str]:
+    """Return the first DOI of the PDF's page texts, the work it identifies and the reason when none.
+
+    The DOI counts only when its work's title stands in the PDF's own title block (module Design principles); the work
+    returned is the answer of its own DOI (`_own_doi`). Without a DOI the result is `(None, None, "no DOI in the PDF text")`.
+    """
+    doi = _pdf_doi(texts) if texts else None
+    if doi is None:
+        return None, None, "no DOI in the PDF text"
+    found = _by_doi(client, doi)
+    if found is None or _title_score(found.title or "", _title_block(texts)) < PDF_TITLE_SIMILARITY:
+        return doi, None, _PDF_DOI_REJECTED if found else _PDF_DOI_UNKNOWN
+    return doi, *_own_doi(client, found, doi)
+
+
+def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] | None, proposal: str | None) -> WorkResult:
+    """Return the identification of one work (no PDF check, no merge); a proposed DOI stands in for a missing record DOI.
+
+    A work found by the proposed DOI whose answer names no DOI takes that DOI, as the record keeps its own DOI.
+    """
+    record_doi = _record_doi(work)
     pdf_doi = _pdf_doi(texts) if texts else None
+    unused = proposal if record_doi and proposal else None
+    route: Route = "record_doi"
+    if not record_doi and proposal:
+        record_doi, route = openalex.normalize_doi(proposal), "proposal_doi"
     if record_doi:
         found = _by_doi(client, record_doi)
         contradiction = (record_doi, pdf_doi) if pdf_doi and pdf_doi != record_doi else None
         found, reason = _own_doi(client, found, record_doi) if found else (None, f"DOI {record_doi} is unknown to OpenAlex and Crossref")
-        return WorkResult(work.key, "record_doi", found, reason, contradiction)
+        if route == "proposal_doi" and found is not None and not found.doi:
+            found = replace(found, doi=record_doi)
+        return WorkResult(work.key, route, found, reason, contradiction, unused_proposal=unused)
     rejected = None
     if pdf_doi and texts:
-        found = _by_doi(client, pdf_doi)
-        if found is not None and _title_score(found.title or "", _title_block(texts)) >= PDF_TITLE_SIMILARITY:
-            found, reason = _own_doi(client, found, pdf_doi)
+        _, found, reason = identify_by_pdf_doi(client, texts)
+        if reason not in _PDF_DOI_FALLS_THROUGH:
             return WorkResult(work.key, "pdf_doi", found, reason)
-        rejected = (pdf_doi, _PDF_DOI_REJECTED if found else _PDF_DOI_UNKNOWN)
+        rejected = (pdf_doi, reason)
     if not work.metadata.title.strip():
         return WorkResult(work.key, None, None, "no DOI and no title", pdf_doi_rejected=rejected)
     found, reason = _search(client, work.metadata.title, work.metadata.year)
@@ -323,6 +396,16 @@ def _merge(data: dict[str, Any], found: openalex.SourceWork) -> tuple[list[Diffe
     metadata.update({difference.field: difference.source for difference in differences})
     metadata["identified_from"] = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "").model_dump(mode="json")
     return differences, []
+
+
+def identified_metadata(found: openalex.SourceWork) -> dict[str, Any]:
+    """Return the JSON metadata a first identification by the found work sets on an empty record (`_merge`).
+
+    The citation label is empty and no PDF is named; the caller sets both.
+    """
+    metadata = schema.Metadata(title="", citation_label="").model_dump(mode="json")
+    _merge({"metadata": metadata}, found)
+    return metadata
 
 
 def _surnames(names: Sequence[str]) -> list[str]:
@@ -375,6 +458,8 @@ def _identity_gap(work: schema.Work, route: Route | None, found: openalex.Source
         return "" if pdf.status == "match" else pdf.status
     if route == "record_doi":
         return ""
+    if route == "proposal_doi":
+        return "a proposed DOI needs a PDF check match"
     shared = set(_surnames(work.metadata.authors)).intersection(_surnames(found.authors))
     # `found` is the answer that is merged (after the DOI follow-up), so the search rule is checked again on it
     if route == "title_search" and _agrees(found, work.metadata.title, work.metadata.year) and shared:
@@ -425,11 +510,12 @@ def _link(data: dict[str, Any], result: WorkResult, works: Mapping[str, schema.W
     return replace(result, new_edges=tuple(new), unsupported=unsupported)
 
 
-def identify_works(
+def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works and their proposed DOIs, the key and transport
     project: Path,
     cache: Path,
     *,
     keys: Sequence[str] | None = None,
+    proposals: Mapping[str, str] | None = None,
     env: Mapping[str, str] = os.environ,
     transport: http.Transport = http.fetch,
 ) -> IdentifyReport:
@@ -443,6 +529,11 @@ def identify_works(
         Existing cache folder outside the project folder (see Notes of the module).
     keys : Sequence[str] | None
         Work keys, each at most once; None takes every work.
+    proposals : Mapping[str, str] | None
+        Proposed DOI by work key (the review run's `identification_proposals.yaml`); a listed work without record DOI is
+        identified by it (route `proposal_doi`, merged only with PDF check `match`, and the DOI kept when the answer names
+        none), one with a record DOI keeps it and the proposal is reported as unused. Every key must be a work of the
+        run, and a proposal for a work without record DOI must name a DOI.
     env : Mapping[str, str]
         Environment that may hold `OPENALEX_API_KEY`; without it the shared quota applies.
     transport : http.Transport
@@ -457,7 +548,11 @@ def identify_works(
     ------
     ValueError
         If the cache folder lies inside the project folder, the folder does not load before or after the writes, a key
-        is unknown or repeated, a PDF has another sha256 than its record or a changed work is invalid.
+        is unknown or repeated, a proposal names no work of the run or no DOI for a work without one, PDFium cannot read
+        a filed PDF, a PDF has another sha256 than its record or a changed work is invalid.
+    RuntimeError
+        If another holder, in this or another process, holds the project lock or the project folder lies on no local
+        file system (`common.locks`); every record is unchanged then.
     FileNotFoundError
         If the cache folder is missing.
     FileExistsError
@@ -468,52 +563,58 @@ def identify_works(
 
     Notes
     -----
-    The report is published once every outcome is known and every changed work is validated, before the first record is
-    written, so a failed publication leaves every record unchanged. When a record write or the final load fails after
-    it, the error propagates and the report shows what the run attempted.
+    The whole run holds the project lock. The report is published once every outcome is known and every changed work is
+    validated, before the first record is written, so a failed publication leaves every record unchanged. When a record
+    write or the final load fails after it, the error propagates and the report shows what the run attempted.
 
     """
-    if cache.resolve().is_relative_to(project.resolve()):
-        msg = f"cache folder {cache} must lie outside the project folder {project}"
-        raise ValueError(msg)
-    loaded = store.load_project(project)
-    chosen = sorted(loaded.works) if keys is None else sorted(keys)
-    unknown = [key for key in chosen if key not in loaded.works]
-    if unknown or len(set(chosen)) != len(chosen):
-        msg = f"the work keys must be known and distinct: unknown {unknown}, given {chosen}"
-        raise ValueError(msg)
-    client = http.JsonClient(cache, api_key=env.get(http.KEY_VARIABLE) or None, transport=transport)
-    (cache / "pages").mkdir(exist_ok=True)
-    texts = {key: _pdf_texts(project, loaded.works[key], cache / "pages") for key in chosen}
-    results = {key: _identify(client, loaded.works[key], texts[key]) for key in chosen}  # every request before any write
-    for key, result in results.items():  # the identity gate first, so a hit without evidence makes no other work ambiguous
-        pdf = _check_pdf(loaded.works[key], texts[key], result.found)
-        gap = _identity_gap(loaded.works[key], result.route, result.found, pdf) if result.found is not None else ""
-        results[key] = replace(result, pdf=pdf, found=None, reason=f"identity not evidenced: {gap}") if gap else replace(result, pdf=pdf)
-    _refuse_ambiguous_ids(results, loaded.works)  # then the evidenced hits; the index of citation targets after both
-    index = {result.found.id: key for key, result in results.items() if result.found is not None and result.found.id}
-    changed: dict[str, schema.Work] = {}
-    for key, result in results.items():
-        data = loaded.works[key].model_dump(mode="json")
-        outcome = result
-        if result.found is not None:
-            key_year = int(key[:4]) if key[:4].isdigit() else None
-            mismatch = key_year if result.found.year is not None and key_year is not None and result.found.year != key_year else None
-            changes, differences = _merge(data, result.found)
-            outcome = replace(outcome, changes=tuple(changes), differences=tuple(differences), key_year=mismatch)
-            outcome = _link(data, outcome, loaded.works, index)
-        elif result.ambiguous is not None:  # unresolved: its differences are reported, never applied
-            outcome = replace(outcome, differences=tuple(_differences(data["metadata"], result.ambiguous)))
-        results[key] = outcome
-        record = schema.Work.model_validate(data)
-        if record != loaded.works[key]:
-            changed[key] = record
-    report = IdentifyReport(tuple(results[key] for key in chosen), tuple(changed), project / _REPORT)
-    report.path.parent.mkdir(exist_ok=True)
-    common.files.replace_text(report.path, render_identify_report(report))  # before the records, so a failed publication changes none
-    for key, record in changed.items():
-        store.write_record(project / "works" / f"{key}.yaml", record)
-    store.load_project(project)
+    common.locks.require_local(project)
+    with common.locks.hold(project / common.locks.PROJECT_LOCK, _HELD):
+        client = cache_client(project, cache, env, transport)
+        loaded = store.load_project(project)
+        chosen = sorted(loaded.works) if keys is None else sorted(keys)
+        unknown = [key for key in chosen if key not in loaded.works]
+        if unknown or len(set(chosen)) != len(chosen):
+            msg = f"the work keys must be known and distinct: unknown {unknown}, given {chosen}"
+            raise ValueError(msg)
+        proposed = dict(proposals or {})
+        if stray := sorted(set(proposed) - set(chosen)):
+            msg = f"proposals name keys that are no work of the run: {stray}"
+            raise ValueError(msg)
+        if empty := sorted(key for key, doi in proposed.items() if not _record_doi(loaded.works[key]) and not openalex.normalize_doi(doi)):
+            msg = f"proposals name no DOI for works without record DOI: {empty}"
+            raise ValueError(msg)
+        texts = {key: _pdf_texts(project, loaded.works[key], cache) for key in chosen}
+        # every request before any write
+        results = {key: _identify(client, loaded.works[key], texts[key], proposed.get(key)) for key in chosen}
+        for key, result in results.items():  # the identity gate first, so a hit without evidence makes no other work ambiguous
+            pdf = _check_pdf(loaded.works[key], texts[key], result.found)
+            gap = _identity_gap(loaded.works[key], result.route, result.found, pdf) if result.found is not None else ""
+            results[key] = replace(result, pdf=pdf, found=None, reason=f"identity not evidenced: {gap}") if gap else replace(result, pdf=pdf)
+        _refuse_ambiguous_ids(results, loaded.works)  # then the evidenced hits; the index of citation targets after both
+        index = {result.found.id: key for key, result in results.items() if result.found is not None and result.found.id}
+        changed: dict[str, schema.Work] = {}
+        for key, result in results.items():
+            data = loaded.works[key].model_dump(mode="json")
+            outcome = result
+            if result.found is not None:
+                key_year = int(key[:4]) if key[:4].isdigit() else None
+                mismatch = key_year if result.found.year is not None and key_year is not None and result.found.year != key_year else None
+                changes, differences = _merge(data, result.found)
+                outcome = replace(outcome, changes=tuple(changes), differences=tuple(differences), key_year=mismatch)
+                outcome = _link(data, outcome, loaded.works, index)
+            elif result.ambiguous is not None:  # unresolved: its differences are reported, never applied
+                outcome = replace(outcome, differences=tuple(_differences(data["metadata"], result.ambiguous)))
+            results[key] = outcome
+            record = schema.Work.model_validate(data)
+            if record != loaded.works[key]:
+                changed[key] = record
+        report = IdentifyReport(tuple(results[key] for key in chosen), tuple(changed), project / _REPORT)
+        report.path.parent.mkdir(exist_ok=True)
+        common.files.replace_text(report.path, render_identify_report(report))  # before the records, so a failed publication changes none
+        for key, record in changed.items():
+            store.write_record(project / "works" / f"{key}.yaml", record)
+        store.load_project(project)
     return report
 
 
@@ -524,11 +625,11 @@ def _cell(value: object) -> str:
     return "" if value is None else " ".join(str(value).split()).replace("|", "\\|")
 
 
-def _literal(value: object) -> str | None:
-    """Return a field value as Python's `repr` writes it, every space beside another space escaped, in a code span; None stays None.
+def literal(value: object) -> str | None:
+    """Return a value as Python's `repr` writes it, every space beside another space escaped, in a code span; None stays None.
 
     The fence is one backtick longer than the longest backtick run of the text, so entities and markup render as written;
-    a `repr` never starts or ends with a backtick, so the span needs no padding.
+    a `repr` never starts or ends with a backtick, so the span needs no padding. The import report shows paths so too.
     """
     if value is None:
         return None
@@ -537,8 +638,8 @@ def _literal(value: object) -> str | None:
     return f"{fence}{text}{fence}"
 
 
-def _table(title: str, header: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
-    """Return a report section with its table, or "None." without rows."""
+def table(title: str, header: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
+    """Return the lines of a report section with its table (cells on one line, pipes escaped), or "None." without rows."""
     lines = ["", f"## {title}", ""]
     if not rows:
         return [*lines, "None."]
@@ -556,32 +657,39 @@ def render_identify_report(report: IdentifyReport) -> str:
         "| --- | ---: |",
         *(f"| {name} | {count} |" for name, count in report.counts().items()),
     ]
-    lines += _table("Unresolved works", ["Work", "Path", "Reason"], [(w.key, w.route, w.reason) for w in works if w.found is None])
+    lines += table("Unresolved works", ["Work", "Path", "Reason"], [(w.key, w.route, w.reason) for w in works if w.found is None])
     sources = {w.key: f"{answer.source} {answer.id or answer.doi}" for w in works if (answer := w.found or w.ambiguous)}
-    lines += _table(
+    lines += table(
         "Changed fields",
         ["Work", "Field", "Before", "After", "Source"],
-        [(w.key, d.field, _literal(d.record), _literal(d.source), sources[w.key]) for w in works for d in w.changes],
+        [(w.key, d.field, literal(d.record), literal(d.source), sources[w.key]) for w in works for d in w.changes],
     )
-    lines += _table(
+    lines += table(
         "Source differences (not applied)",
         ["Work", "Field", "Record", "Source value", "Source"],
-        [(w.key, d.field, _literal(d.record), _literal(d.source), sources[w.key]) for w in works for d in w.differences],
+        [(w.key, d.field, literal(d.record), literal(d.source), sources[w.key]) for w in works for d in w.differences],
     )
-    lines += _table(
+    lines += table(
         "Key-year mismatches", ["Work", "Key year", "Source year"], [(w.key, w.key_year, w.found and w.found.year) for w in works if w.key_year]
     )
-    lines += _table(
-        "DOI contradictions", ["Work", "Record DOI (used)", "PDF DOI"], [(w.key, *w.doi_contradiction) for w in works if w.doi_contradiction]
+    lines += table(
+        "DOI contradictions",
+        ["Work", "Path", "DOI used", "PDF DOI"],
+        [(w.key, w.route, *w.doi_contradiction) for w in works if w.doi_contradiction],
     )
-    lines += _table("Rejected PDF DOIs", ["Work", "PDF DOI", "Note"], [(w.key, *w.pdf_doi_rejected) for w in works if w.pdf_doi_rejected])
-    lines += _table("New citation edges", ["Citing work", "Cited work"], [(w.key, target) for w in works for target in w.new_edges])
-    lines += _table(
+    lines += table("Rejected PDF DOIs", ["Work", "PDF DOI", "Note"], [(w.key, *w.pdf_doi_rejected) for w in works if w.pdf_doi_rejected])
+    lines += table(
+        "Unused identification proposals",
+        ["Work", "Proposed DOI", "Note"],
+        [(w.key, w.unused_proposal, "the record DOI is used") for w in works if w.unused_proposal],
+    )
+    lines += table("New citation edges", ["Citing work", "Cited work"], [(w.key, target) for w in works for target in w.new_edges])
+    lines += table(
         "Typed relations without citation evidence",
         ["Work", "Role", "Target"],
         [(w.key, role, target) for w in works for role, target in w.unsupported],
     )
-    lines += _table(
+    lines += table(
         "PDF identity problems",
         ["Work", "Status", "Detail"],
         [(w.key, w.pdf.status, w.pdf.detail) for w in works if w.pdf and w.pdf.status != "match"],

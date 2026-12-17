@@ -9,6 +9,7 @@ Responsibilities:
     a failed file, one violation per reference kind (a cell locator's column included), reference checks that still run
     beside file errors, deep method-group cycles and the atomic replacement of a file
   - Check that `validate_records` passes the loaded records and refuses a broken reference without reading a file
+  - Check the path, header and line of the PDF source list and the refusal of a field with a tab or line break
 
 Design principles:
   - The folder is written by `write_record` from validated dictionaries, so the load of that folder is itself a round trip
@@ -295,6 +296,16 @@ def test_write_record_replaces_the_file_atomically(project_dir: Path, monkeypatc
         store.write_record(path, changed)
     assert path.read_text(encoding="utf-8") == before
     assert sorted(entry.name for entry in path.parent.iterdir()) == [f"{ALPHA}.yaml", f"{BETA}.yaml"]
+
+
+def test_a_pdf_source_row_is_one_tab_separated_line_and_refuses_a_tab_or_line_break() -> None:
+    assert (store.PDF_SOURCES.as_posix(), store.pdf_sources_row(store.PDF_SOURCES_HEADER)) == (
+        "reports/pdf_sources.tsv",
+        "key\tpdf_name\tlegacy_path\tsha256\n",
+    )
+    for field in ("a\tb.pdf", "a\nb.pdf", "a\rb.pdf"):
+        with pytest.raises(ValueError, match="a PDF source field holds a tab or line break"):
+            store.pdf_sources_row((ALPHA, f"{ALPHA}.pdf", field, "0" * 64))
 
 
 def test_every_repeated_yaml_key_is_refused_with_its_line(project_dir: Path) -> None:

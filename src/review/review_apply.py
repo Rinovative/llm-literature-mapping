@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Hold the mutexes of a project and a run for one whole `apply` or `recover`: a module-level `threading.Lock`, then
-    POSIX record locks (`fcntl.lockf`) on the permanent `<project>/.review.lock` and then `<run>/.apply.lock`, both
-    folders on a local file system only; the same process lock and run lock for a whole start of the runner
+    the `flock` locks of `common.locks` on the permanent `<project>/.review.lock` (`common.locks.PROJECT_LOCK`) and then
+    `<run>/.apply.lock`, both folders on a local file system only; the same process lock and run lock for a whole start of the runner
     (`hold_run`), so a start, an apply and a recover of a run exclude each other
   - Compose the run (`apply`): require the folder of every group the runner's plan names, verify every group's chain,
     require the owner records the stages saw and the page texts the chains used, apply the accepted units per owner
@@ -22,10 +22,9 @@ Design principles:
     match its journaled sha256 and load as the record of its target, the report as UTF-8 text, and every target be at
     its old sha256 (in `recover` also at its new one) before the first replacement; only targets still at old are
     replaced, from the verified bytes
-  - The lock files are created once and never deleted or renamed, and each is opened only through the one descriptor
-    of the call: closing any other descriptor of one would release the process's POSIX lock on it, so no file apply or
-    recover reads or replaces below the project or run folder is reached through a symbolic link or is either lock
-    file's inode
+  - The lock files are created once and never deleted or renamed, and a lock file is never read or replaced as a record
+    or another file of the call: no file apply or recover reads or replaces below the project or run folder is reached
+    through a symbolic link or is either lock file's inode
   - Fail closed: a held lock, another file system type, a marker or a record's temporary file of any run, a journal of
     the run that names another project, a group of the run's plan without folder, a chain `verify_chain` refuses, a
     project record or group file that changed since the stages or this call read it, a work in two groups or an owner
@@ -82,8 +81,6 @@ Notes:
 
 import contextlib
 import dataclasses
-import errno
-import fcntl
 import hashlib
 import os
 import re
@@ -108,11 +105,9 @@ from src.project import project_store as store
 from . import review_gate, review_manifest, review_stages
 from . import review_model as model
 
-MOUNTS = Path("/proc/mounts")  # the mount table the local file system check reads
-LOCAL_TYPES = frozenset({"zfs", "ext4", "xfs", "btrfs", "tmpfs"})  # where lockf is known to work; any other type refuses
-LOCK = ".review.lock"
 RUN_LOCK = ".apply.lock"  # the run's mutex, taken after the project's; a start of the runner holds it too (`hold_run`)
 _RUN_HELD = "another start, apply or recover of the run runs"
+_PROJECT_HELD = "another review apply or recover, identification or import runs on the project"
 MARKER = ".review.pending."
 STAGING = "apply"
 ABANDONED = re.compile(r"apply\.abandoned\.([0-9]+)")  # `<run>/apply.abandoned.<n>/`: an earlier attempt's staging and journal
@@ -121,7 +116,6 @@ REPORT = "apply_report.md"
 TEMPORARY = ".review.{}.tmp"  # the temporary file of a record replacement in the target's folder, by run and target
 _RECORDS: Mapping[str, type[schema.Work] | type[schema.Resource]] = MappingProxyType({"works": schema.Work, "resources": schema.Resource})
 _OUTCOMES: Mapping[str, str] = MappingProxyType({"keep": "confirmed", "correct": "corrected", "add": "added"})
-_OCTAL = re.compile(r"\\([0-7]{3})")  # the escapes of /proc/mounts (a space is \040)
 _IN_PROCESS = threading.Lock()
 
 type _Owner = schema.Work | schema.Resource
@@ -216,14 +210,13 @@ class _Marker(_Strict):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Run:
-    """A verified run: project files at the load, the project, group outcomes, group files around each verification, stage records, owners."""
+    """A verified run: project files at the load, the project, group outcomes, group files around each verification, stage records."""
 
     snapshot: Mapping[str, str]  # sha256 of the project files by path, taken before the load
     loaded: store.Project
     outcomes: Mapping[str, model.GroupOutcome]
     files: Mapping[str, Mapping[str, str]]  # sha256 of every file of every group folder, read right before its verification and the same after it
     records: Sequence[model.StageRecord]  # the stage records among those files
-    owners: Mapping[str, str]  # sha256 of every owner record the stages saw, by path
 
 
 @dataclasses.dataclass(slots=True)
@@ -249,22 +242,6 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _require_local(folder: Path) -> None:
-    """Refuse a folder whose mount (longest mount-point prefix of its realpath) has no type of `LOCAL_TYPES`."""
-    real, mount, kind = os.path.realpath(folder), "", None
-    for line in MOUNTS.read_text(encoding="utf-8").splitlines():
-        fields = line.split()
-        if len(fields) < 3:  # noqa: PLR2004 - device, mount point and type
-            continue
-        point = _OCTAL.sub(lambda match: chr(int(match[1], 8)), fields[1])
-        if (real == point or real.startswith(point.rstrip("/") + "/")) and len(point) >= len(mount):  # a later mount on a point hides earlier ones
-            mount, kind = point, fields[2]
-    if kind not in LOCAL_TYPES:
-        allowed = ", ".join(sorted(LOCAL_TYPES))
-        msg = f"{folder} lies on {kind or 'no known'} file system at {mount or '?'}; a start, apply or recover runs only on {allowed}"
-        raise RuntimeError(msg)
-
-
 @contextlib.contextmanager
 def _in_process() -> Iterator[None]:
     """Hold the process lock: a second start, apply or recover in this process refuses."""
@@ -278,34 +255,17 @@ def _in_process() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _locked(path: Path, held: str) -> Iterator[os.stat_result]:
-    """Hold the POSIX record lock of a permanent lock file through one descriptor and yield its status; a held one refuses."""
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)  # created once, never removed
-    try:
-        try:
-            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno not in {errno.EACCES, errno.EAGAIN}:
-                raise
-            msg = f"{path} is held: {held}"
-            raise RuntimeError(msg) from error
-        yield os.fstat(descriptor)
-    finally:
-        os.close(descriptor)  # releases the lock
-
-
-@contextlib.contextmanager
 def _mutex(project: Path, run: Path) -> Iterator[_Locks]:
-    """Hold the process lock, then the POSIX record locks of `<project>/.review.lock` and `<run>/.apply.lock`, for the whole call.
+    """Hold the process lock, then the `flock` locks of `<project>/.review.lock` and `<run>/.apply.lock`, for the whole call.
 
     Both folders must lie on a local file system, and a held lock refuses; yields the status of both lock files.
     """
-    _require_local(project)
-    _require_local(run)
+    common.locks.require_local(project)
+    common.locks.require_local(run)
     with (
         _in_process(),
-        _locked(project / LOCK, "another apply or recover runs on the project") as project_lock,
-        _locked(run / RUN_LOCK, _RUN_HELD) as run_lock,
+        common.locks.hold(project / common.locks.PROJECT_LOCK, _PROJECT_HELD) as project_lock,
+        common.locks.hold(run / RUN_LOCK, _RUN_HELD) as run_lock,
     ):
         yield project_lock, run_lock
 
@@ -327,7 +287,8 @@ def _file(root: Path, path: str, locks: _Locks) -> Path:
         msg = f"{root / path} is missing or no regular file"
         raise ValueError(msg)
     if any(os.path.samestat(found, lock) for lock in locks):
-        msg = f"{root / path} is a lock file of the call ({LOCK} or {RUN_LOCK}) under another name; reading it would release that lock"
+        names = f"{common.locks.PROJECT_LOCK} or {RUN_LOCK}"
+        msg = f"{root / path} is a lock file of the call ({names}) under another name; a lock file is never read or replaced as a record"
         raise ValueError(msg)
     return root / path
 
@@ -344,21 +305,17 @@ def _snapshot(project: Path, locks: _Locks) -> dict[str, str]:
     return {path: _digest(_file(project, path, locks).read_bytes()) for path in paths}
 
 
-def _inventory(run: Path, group: str, locks: _Locks) -> list[Path]:
-    """Return every file of a group folder in name order, each checked by `_file` and none opened."""
-    return [_file(run, f"{group}/{path.name}", locks) for path in sorted((run / group).iterdir())]
-
-
 def _group_files(run: Path, group: str, locks: _Locks) -> dict[str, bytes]:
-    """Return the bytes of every file of a group folder by name, each checked by `_file` first."""
-    return {path.name: path.read_bytes() for path in _inventory(run, group, locks)}
+    """Return the bytes of every file of a group folder by name, the whole inventory checked by `_file` before any is opened."""
+    paths = [_file(run, f"{group}/{path.name}", locks) for path in sorted((run / group).iterdir())]
+    return {path.name: path.read_bytes() for path in paths}
 
 
 def _unchanged(project: Path, run: Path, locks: _Locks, state: _Run) -> None:
-    """Refuse a project file other than at the load or than the stages saw, and group files other than right after their verification."""
+    """Refuse a project file other than at the load or than any stage record saw, and group files other than right after their verification."""
     now = _snapshot(project, locks)
     moved = {path for path in state.snapshot.keys() | now.keys() if state.snapshot.get(path) != now.get(path)}
-    moved |= {path for path, sha256 in state.owners.items() if now.get(path) != sha256}
+    moved |= {path for record in state.records for path, sha256 in record.owners.items() if now.get(path) != sha256}
     if moved:
         msg = f"project records changed since the stages or this apply read them: {', '.join(sorted(moved))}"
         raise ValueError(msg)
@@ -409,12 +366,7 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, names: Seque
     if repeated := sorted({key for key in keys if keys.count(key) > 1}):
         msg = f"works {repeated} are in more than one group of run {run}; a run reviews each work, so each path, once"
         raise ValueError(msg)
-    owners: dict[str, str] = {}
-    for record in records:
-        if clashes := [path for path, sha256 in record.owners.items() if owners.setdefault(path, sha256) != sha256]:
-            msg = f"group {record.group} saw other owner records than an earlier group: {', '.join(clashes)}"
-            raise ValueError(msg)
-    state = _Run(snapshot, loaded, outcomes, files, records, owners)
+    state = _Run(snapshot, loaded, outcomes, files, records)
     _unchanged(project, run, locks, state)
     return state
 
@@ -721,12 +673,12 @@ def _preflight(project: Path, run: Path, journal: _Journal, locks: _Locks, *, st
         folder, name = PurePosixPath(entry.path).parts
         try:
             text = data.decode("utf-8")
-            record = _RECORDS[folder].model_validate(store.read_yaml(staged))
+            record = _RECORDS[folder].model_validate(store.parse_yaml(text))  # the bytes verified above, read once
         except (ValueError, yaml.YAMLError) as error:  # invalid UTF-8 and a schema violation are ValueErrors
             msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: {error}; nothing was replaced"
             raise ValueError(msg) from error
-        if record.key != name.removesuffix(".yaml") or staged.read_bytes() != data:
-            msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: another key, or changed while read"
+        if record.key != name.removesuffix(".yaml"):
+            msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: another key"
             raise ValueError(msg)
         current = _digest((project / entry.path).read_bytes())
         if current != entry.old and not (started and current == entry.new):
@@ -772,19 +724,19 @@ def groups(run: Path) -> list[str]:
 
 @contextlib.contextmanager
 def hold_run(run: Path) -> Iterator[None]:
-    """Hold the mutex of a run for a whole start of the runner: the process lock and the POSIX record lock of `<run>/.apply.lock`.
+    """Hold the mutex of a run for a whole start of the runner: the process lock and the `flock` lock of `<run>/.apply.lock`.
 
     These are the locks `apply` and `recover` take, so no start, apply or recover of a run overlaps another.
 
     Raises
     ------
     RuntimeError
-        If the run folder lies on a file system type outside `LOCAL_TYPES`, or a start, apply or recover runs in this
-        process or holds the run's lock in another one.
+        If the run folder lies on a file system type outside `common.locks.LOCAL_TYPES`, or a start, apply or recover
+        runs in this process or holds the run's lock in another one.
 
     """
-    _require_local(run)
-    with _in_process(), _locked(run / RUN_LOCK, _RUN_HELD):
+    common.locks.require_local(run)
+    with _in_process(), common.locks.hold(run / RUN_LOCK, _RUN_HELD):
         yield
 
 
@@ -794,7 +746,7 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
     Parameters
     ----------
     project : Path
-        Project folder on a local file system (`LOCAL_TYPES`).
+        Project folder on a local file system (`common.locks.LOCAL_TYPES`).
     run : Path
         Run folder outside the project; every folder in it but a hidden one, `apply/` and `apply.abandoned.<n>/` is a
         finished group (`review_stages.finish`), and with the runner's plan `run.yaml` every group it plans is one.

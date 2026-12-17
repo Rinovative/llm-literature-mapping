@@ -23,8 +23,9 @@ This module does NOT:
 
 Notes:
   Folder layout: `project.yaml`, `taxonomy/<seven files>.yaml`, `works/<key>.yaml`, `resources/<key>.yaml`,
-  `reports/migration.md` (`migration_report.render_report`), `reports/pdf_sources.tsv` (work key, PDF name, legacy
-  path relative to the PDF root, sha256; one row per work whose legacy PDF exists) and `reports/legacy_unmapped.json`
+  `reports/migration.md` (`migration_report.render_report`), `reports/pdf_sources.tsv` (`project_store.PDF_SOURCES`
+  with work key, PDF name, legacy path relative to the PDF root and sha256; one row per work whose legacy PDF exists,
+  each line by `project_store.pdf_sources_row`) and `reports/legacy_unmapped.json`
   (`MigratedProject.unmapped` in legacy order: the legacy values the data model has no field for, by legacy path).
 
 """
@@ -55,7 +56,6 @@ from . import migration_report as report
 from . import migration_rules as rules
 from . import migration_workbook as workbook
 
-_TSV_HEADER = ("key", "pdf_name", "legacy_path", "sha256")
 _UNREADABLE = (InvalidFileException, zipfile.BadZipFile, PackageNotFoundError)  # a reader's refusal of a file that is no such document
 
 
@@ -242,16 +242,12 @@ def migrate(config: MigrationConfig) -> records.MigratedProject:
 
 
 def _pdf_sources(project: records.MigratedProject, pdf_root: Path) -> str:
-    """Return the TSV of the legacy PDF behind each work's PDF name."""
-    lines = ["\t".join(_TSV_HEADER)]
+    """Return the TSV of the legacy PDF behind each work's PDF name, in the store's format (`project_store.pdf_sources_row`)."""
+    rows = [store.PDF_SOURCES_HEADER]
     for key, path in project.pdf_sources.items():
         pdf = project.works[key].metadata.pdf
-        row = (key, pdf.name if pdf else "", path.relative_to(pdf_root).as_posix(), (pdf.sha256 if pdf else None) or "")
-        if any(char in value for value in row for char in "\t\r\n"):
-            msg = f"work {key}: a PDF source field holds a tab or line break: {row}"
-            raise ValueError(msg)
-        lines.append("\t".join(row))
-    return "\n".join(lines) + "\n"
+        rows.append((key, pdf.name if pdf else "", path.relative_to(pdf_root).as_posix(), (pdf.sha256 if pdf else None) or ""))
+    return "".join(map(store.pdf_sources_row, rows))
 
 
 def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path) -> None:
@@ -295,7 +291,7 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
     for key, resource in project.resources.items():
         store.write_record(partial / "resources" / f"{key}.yaml", resource)
     common.files.write_new_text(partial / "reports" / "migration.md", report.render_report(project))
-    common.files.write_new_text(partial / "reports" / "pdf_sources.tsv", _pdf_sources(project, pdf_root))
+    common.files.write_new_text(partial / store.PDF_SOURCES, _pdf_sources(project, pdf_root))
     unmapped = json.dumps(dict(project.unmapped), ensure_ascii=False, indent=2) + "\n"
     common.files.write_new_text(partial / "reports" / "legacy_unmapped.json", unmapped)
     store.load_project(partial)

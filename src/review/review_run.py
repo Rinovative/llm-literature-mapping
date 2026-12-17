@@ -26,7 +26,10 @@ Design principles:
     meanwhile, and SIGTERM or SIGINT end it with status 128 plus the signal number
   - Each call's evidence is written once: a call whose evidence was published before an interruption reached its
     deregistration (a SIGTERM noted during the write) is only deregistered at the end of the start, and a recording
-    that fails there keeps no other call from its evidence; the first failure propagates once every call is recorded
+    that fails there keeps no other call from its evidence; once every call is recorded, any failure ends the start
+    before a signal's exit (a `SystemExit` without cause whose code is the int 128 plus SIGTERM or SIGINT): first the
+    error that left the main loop, then the recording failures in call order, else the first signal's exit, one noted
+    during the recordings last
   - One start, apply or recover of a run at a time: a start holds the run's mutex (`review_apply.hold_run`) throughout
 
 This module does NOT:
@@ -300,6 +303,11 @@ def _deferred() -> Iterator[None]:
         raise SystemExit(128 + noted[0])
 
 
+def _signalled(error: BaseException) -> bool:
+    """Whether an error is a signal's exit: a SystemExit without cause whose code is the int 128 + SIGTERM or SIGINT; any other is a failure."""
+    return isinstance(error, SystemExit) and error.__cause__ is None and type(error.code) is int and error.code - 128 in _SIGNALS
+
+
 # ---------------------------------------------------------------- group state
 def _aside(path: Path, run: Path, stem: str, reason: str | None = None) -> None:
     """Move a group file to `<run>/<stem>.<n>.yaml` (n the first free number), a refused answer's reason first to `<stem>.<n>.reason.txt`.
@@ -529,6 +537,7 @@ def _publish(run: _Run, call: _Call, message: str) -> None:
 def _drive(run: _Run, groups: Sequence[_Group]) -> None:
     """Advance the groups in plan order, at most `parallel` agent calls at once, until each is finished or stopped (module design principles)."""
     waiting, running = deque(groups), dict[str, _Call]()
+    errors: list[BaseException] = []  # what may end the start: the main loop's, the recording failures in call order, a signal noted meanwhile
     try:
         while waiting or running:
             while waiting and len(running) < run.parallel:
@@ -546,18 +555,21 @@ def _drive(run: _Run, groups: Sequence[_Group]) -> None:
                     _publish(run, call, message)
                 if not call.group.stopped:
                     waiting.appendleft(call.group)
-    finally:
+    except BaseException as error:  # noqa: BLE001 - raised below, once every registered call is killed, reaped and recorded
+        errors.append(error)
+    try:
         with _deferred():  # a second SIGTERM or SIGINT keeps no registered call from being killed, reaped and recorded
             calls = list(running.values())
             _kill(calls)
-            failures: list[BaseException] = []
             for call in calls:
                 try:
                     _record(run, call, running, interrupted=True)
                 except BaseException as error:  # noqa: BLE001 - raised below, once every other call is recorded
-                    failures.append(error)
-            if failures:
-                raise failures[0]
+                    errors.append(error)
+    except BaseException as error:  # noqa: BLE001 - the signal `_deferred` noted meanwhile, raised below
+        errors.append(error)
+    if errors:  # any failure before a signal's exit, in this order (module design principles)
+        raise next((error for error in errors if not _signalled(error)), errors[0])
 
 
 # ---------------------------------------------------------------- proposals and report
@@ -704,7 +716,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     ------
     RuntimeError
         Before anything is written: a call off the main thread. Before anything runs: a run folder on a file system type
-        outside `review_apply.LOCAL_TYPES`, or a start, apply or recover of the run that holds its mutex.
+        outside `common.locks.LOCAL_TYPES`, or a start, apply or recover of the run that holds its mutex.
     ValueError
         Before anything runs: a bound out of range, a run or cache folder inside the project, an unknown model id, works
         that are not distinct works of the project, a `run.yaml` of another plan, a first plan in a run folder that

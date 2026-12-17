@@ -22,10 +22,12 @@ Responsibilities:
     on every candidate as noted alternatives with the canonical cells unchanged)
   - Check that equal readings of distinct rows or slides stay separate alternatives
   - Check each catalogue branch (slug collision, price amount versus status, currency from the number format, reference
-    matched by label or short form, a short form narrowed to one work by a method name (also multiword, never one the short
-    form itself spells) or a slide cited after `,` or `(` at the reference's end, or left ambiguous when a fact fits no
-    candidate or the other one (a slide of a list included), when it names only keywords or specific terms or when a
-    slide mention is no citation (a word or a line start before it, more after it or a line break inside it),
+    matched by label or short form, a short form linked to one work only by the slide cited after `,` or `(` at the
+    reference's end (a list of deck and detail slide included), where a method name (`method`, `method_short` or an
+    implementation name; also multiword, never one the short form itself spells) can only veto the one candidate; left
+    ambiguous when the slides leave several candidates (a shared slide included) or none, when a method name fits no
+    candidate or only the other one, when it names only keywords or specific terms or when a slide mention is no
+    citation (a word or a line start before it, more after it or a line break inside it),
     unmatched, duplicate of a graph resource, a row without model with its cells and their number formats in the issue,
     model and reference hyperlinks as links after the datasheet link with a repeated target added once, a DOI by its DOI
     and another target as written)
@@ -674,14 +676,19 @@ def test_catalogue_reference_short_forms(project: records.MigratedProject) -> No
 @pytest.mark.parametrize(
     ("reference", "linked"),
     [
-        ("Alpha et al. (2020) zeta, Sec. 2", [W3]),  # the method of one candidate, case-insensitive
-        ("Alpha et al. (2020) Idea B3", [W3]),  # a multiword implementation name, its words in a row
+        ("Alpha et al. (2020) zeta, Sec. 2", []),  # a method name alone links nothing, however unique
+        ("Alpha et al. (2020) Idea B3", []),  # nor does an implementation name
+        ("Alpha et al. (2020) Zeta", []),  # nor a method name at the end of the reference
         ("Alpha et al. (2020) Sec. 2, slide 5", [W1]),  # the slide of one candidate, cited after a comma
         ("Alpha et al. (2020) (slide 7)", [W3]),  # cited in parentheses
+        ("Alpha et al. (2020) zeta, Idea B3, slide 7", [W3]),  # the citation picks W3, which carries every method name named (case-insensitive)
+        ("Alpha et al. (2020) Eta, slide 7", []),  # the citation picks W3, but `Eta` only W1 carries: the veto
+        ("Alpha et al. (2020) Theta, slide 7", []),  # the same veto by a `method_short` only W1 carries
+        ("Alpha et al. (2020) Idea B1, slide 7", []),  # and by an implementation name only W1 carries
         ("Alpha et al. (2020) see slide 5", []),  # after `see`: no citation, which follows `,`, `;`, `:` or `(`
         ("Alpha et al. (2020)\nslide 7", []),  # at a line's start: no citation either
-        ("Alpha et al. (2020) Eta, slide 9", []),  # every fact must hold: a slide of no candidate
-        ("Alpha et al. (2020) Zeta and Eta, slide 5", []),  # a method of the other candidate
+        ("Alpha et al. (2020) Eta, slide 9", []),  # a slide of no candidate
+        ("Alpha et al. (2020) Zeta and Eta, slide 5", []),  # the citation picks W1, but `Zeta` only W3 carries: the veto
         ("Alpha et al. (2020) Eta, slides 5 and 7", []),  # each slide of a list, one of the other candidate
         ("Alpha et al. (2020) LiDAR field trial", []),  # keywords and specific terms name no method
         ("Alpha et al. (2020) linear slide 5 mm travel", []),  # a measurement cites no slide
@@ -691,15 +698,16 @@ def test_catalogue_reference_short_forms(project: records.MigratedProject) -> No
         ("Alpha et al. (2020) Idea B3, slide\n7", []),  # a mention across a line break cites nothing
         ("Alpha et al. (2020) Idea B3, slide\r7", []),  # a lone carriage return inside it too
         ("Alpha et al. (2020) Idea B3, slide 7 and slide 5", []),  # every mention must be a citation: the first is none
+        ("Alpha et al. (2020) linear slide 5, slide 7", []),  # the terminal citation is valid, the extra mention is none
         ("Alpha et al. (2020) Sec. 2, slides 5, and 9", []),  # `, and` joins the list too: slide 9 is no candidate's
         ("Alpha et al. (2020) the slide 5 shows", []),  # a word before and after it
         ("Alpha et al. (2020) Eta, slide 7 (detail)", []),  # a slide mention that is no citation keeps the issue
     ],
 )
-def test_catalogue_short_form_is_narrowed_by_method_and_slide(project: records.MigratedProject, reference: str, linked: list[str]) -> None:
+def test_catalogue_short_form_links_by_slide_and_methods_only_veto(project: records.MigratedProject, reference: str, linked: list[str]) -> None:
     w1, w3 = project.works[W1], project.works[W3]  # both `Alpha (2020)`: W1 on slide 5 with `Idea B1`, W3 with `Idea B3` and `Idea B4`
     display = {"deck_slide": 7, "keywords": ["LiDAR"], "display_keywords": ["LiDAR"], "specific_terms": ["Field trial"]}
-    seeded = _replaced(project, W1, classification=w1.classification.model_copy(update={"method": "Eta"}))
+    seeded = _replaced(project, W1, classification=w1.classification.model_copy(update={"method": "Eta", "method_short": "Theta"}))
     zeta = w3.classification.model_copy(update={"method": "Zeta"})
     seeded = _replaced(seeded, W3, classification=zeta, display=w3.display.model_copy(update=display))
     result = merge.merge_catalogue(seeded, [_row(5, model="Cam", reference=reference)], CATALOGUE, sheet="Cat")
@@ -708,6 +716,25 @@ def test_catalogue_short_form_is_narrowed_by_method_and_slide(project: records.M
     if not linked:
         assert W1 in result.issues[0].detail
         assert W3 in result.issues[0].detail
+
+
+def test_catalogue_short_form_on_a_shared_slide_stays_ambiguous_whatever_a_method_names(project: records.MigratedProject) -> None:
+    w1, w3 = project.works[W1], project.works[W3]  # both on slide 5: the citation leaves two candidates, and `Eta` (only W1's) cannot pick one
+    seeded = _replaced(project, W1, classification=w1.classification.model_copy(update={"method": "Eta"}))
+    seeded = _replaced(seeded, W3, display=w3.display.model_copy(update={"deck_slide": 5}))
+    result = merge.merge_catalogue(seeded, [_row(5, model="Cam", reference="Alpha et al. (2020) Eta, slide 5")], CATALOGUE, sheet="Cat")
+    assert result.resources["cam"].work_links == []
+    assert _kinds(result) == ["catalogue-reference-ambiguous"]
+    assert W1 in result.issues[0].detail
+    assert W3 in result.issues[0].detail
+
+
+def test_catalogue_short_form_links_by_a_slide_list_of_deck_and_detail_slide(project: records.MigratedProject) -> None:
+    w3 = project.works[W3]  # W1 sits on deck slide 5 only; W3 on deck slide 7 and detail slide 9
+    seeded = _replaced(project, W3, display=w3.display.model_copy(update={"deck_slide": 7, "detail_slide": 9}))
+    result = merge.merge_catalogue(seeded, [_row(5, model="Cam", reference="Alpha et al. (2020) Sec. 2, slides 7 and 9")], CATALOGUE, sheet="Cat")
+    assert [link.work for link in result.resources["cam"].work_links] == [W3]
+    assert _kinds(result) == []
 
 
 def test_the_short_form_itself_names_no_method(project: records.MigratedProject) -> None:

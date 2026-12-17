@@ -6,9 +6,10 @@ Responsibilities:
     that the report lists the alternatives of a resource that names no work, and that a hidden folder in the run folder
     (an interrupted preparation's) is no group
   - Check that apply refuses, writing nothing: a work in two groups of the run, an owner path decided twice, an owner
-    record or a group file changed during the verification (before any staging), a group file aliasing the project or
-    the run lock file (before `verify_chain` runs), an edited outcome, a target, another record or a group file
-    changed during the staging, a page text the chain used that no longer loads, an applied value other than the
+    record or a group file changed during the verification, the stage records of two groups that saw an owner record
+    at different sha256 while the project files are at the load again (each before any staging), a group file aliasing
+    the project or the run lock file (before `verify_chain` runs), an edited outcome, a target, another record or a
+    group file changed during the staging, a page text the chain used that no longer loads, an applied value other than the
     verified one, a project lock held by another process or by a call in the same process, a run lock held by another
     process (apply and recover, the staging untouched), a file system type outside the list (of the project or only of
     the run folder), an existing crash marker or temporary file, a journal of the run that names another project
@@ -23,12 +24,13 @@ Responsibilities:
   - Check that `recover` refuses before any replacement: a journal whose sha256 differs from the marker's or that names
     another project, a target outside the project or aliasing the lock file (symbolic or hard link), a staged path
     outside `<run>/apply/` or a staging reached through a symbolic link, and a staged payload that no longer matches
-    its journaled sha256, is no UTF-8 or is no record
+    its journaled sha256, is no UTF-8, is no record or is the record of another key
 
 Design principles:
   - The project and page cache of test_review_stages (fake PDFs, hand-written page texts), with a claim to correct, a
     relation to remove, an earlier check of a cell and a resource link of the reviewed work added before the chains
-  - The chains are built once per module through the stage functions; each test copies them
+  - The chains are built once per module through the stage functions; each test copies them, and the test of two
+    groups owning one resource adds a group over ALPHA to its copy
   - The mount table is a test file naming the root as ext4, so the local file system check passes wherever tests run
   - A crash is an exception injected at a publication step; a killed process is one whose cleanup is suppressed as well
 
@@ -36,24 +38,22 @@ This module does NOT:
   - Judge candidates (test_review_gate) or test the stages and `verify_chain` themselves (test_review_stages)
 """
 
-import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
-import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from test_common_locks import held
 from test_review_manifest import ALPHA, BETA, BINDING, GRAPH, UNVERIFIED
 from test_review_stages import ADDITION, CONTACT, MODELS, SEARCH, _write_project
 
-from src.common import common_files
+from src.common import common_files, common_locks
 from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
@@ -112,11 +112,11 @@ class Root:
         """Return the crash marker of the run."""
         return self.project / f".review.pending.{RUN}"
 
-    def stage(self, group: str, stage: str, answer: Callable[[Mapping[str, Any]], dict[str, Any]]) -> None:
-        """Prepare a stage of the group, write the answer built from its task and ingest it."""
+    def stage(self, group: str, stage: str, answer: Callable[[Mapping[str, Any]], dict[str, Any]], works: Sequence[str] = (BETA,)) -> None:
+        """Prepare a stage of the group (of the works, for the worker), write the answer built from its task and ingest it."""
         folder = self.run / group
         if stage == "worker":
-            stages.prepare_worker(self.project, [BETA], self.run, group, self.cache, MODELS)
+            stages.prepare_worker(self.project, works, self.run, group, self.cache, MODELS)
         else:
             getattr(stages, f"prepare_{stage}")(self.project, self.run, group, self.cache)
         task = store.read_yaml(folder / f"{stage}.task.yaml")
@@ -145,14 +145,27 @@ def _edit_project(project: Path) -> None:
     store.write_record(path, schema.Resource.model_validate(rig))
 
 
-def _verdicts(task: Mapping[str, Any], objected: str | None, additions: list[dict[str, Any]]) -> dict[str, Any]:
+def _verdicts(task: Mapping[str, Any], objected: str | None, additions: list[dict[str, Any]], work: str = BETA) -> dict[str, Any]:
     verdicts = [
         {"work": entry["work"], "item": entry["item"], "ref": entry["ref"], "verdict": "ok", "reason": "holds"}
         | ({"verdict": "objection", "reason": "the code is missing"} if entry["item"] == objected else {})
         for entry in task["positions"]
     ]
-    completeness = [{"work": BETA, "slot": slot, "proposals": additions if slot == "relations" else []} for slot in manifest.SLOTS]
+    completeness = [{"work": work, "slot": slot, "proposals": additions if slot == "relations" else []} for slot in manifest.SLOTS]
     return {"verdicts": verdicts, "completeness": completeness}
+
+
+def _keep_every_item(folder: Path) -> dict[str, Any]:
+    """Return the worker answer that keeps every item of the group's manifests and rejects every proposal (it takes no keep)."""
+    manifests = store.read_yaml(folder / "manifest.yaml")
+    assert isinstance(manifests, list)
+    rejected = {"action": "reject", "reason": "not reviewed here"}
+    return {
+        "candidates": {
+            entry["key"]: [{"item": item["id"]} | (rejected if item["kind"] == "proposal" else {"action": "keep"}) for item in entry["items"]]
+            for entry in manifests
+        },
+    }
 
 
 def _replies(task: Mapping[str, Any]) -> dict[str, Any]:
@@ -201,7 +214,7 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point the mount table at a test file naming the root as ext4."""
     mounts = tmp_path / "mounts"
     mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
-    monkeypatch.setattr(review_apply, "MOUNTS", mounts)
+    monkeypatch.setattr(common_locks, "MOUNTS", mounts)
     return mounts
 
 
@@ -346,6 +359,36 @@ def test_a_file_changed_during_the_verification_refuses_before_the_staging(
     assert (root.records(), root.marker().exists(), list(root.run.glob("apply*"))) == (changed[0], False, [])
 
 
+def test_stage_records_that_saw_an_owner_record_at_different_sha256_refuse_before_the_staging(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """g1 (BETA) and g2 (ALPHA) both own the rig; g2's stages saw it renamed, back at g1's state only while g1 is verified.
+
+    Every chain verifies and the project files are at the load again after the verification: only the sha256 the stage
+    records saw tell the two states apart.
+    """
+    root, rig = at("single"), "demo/resources/rig.yaml"
+    rename, restore = _edit(rig, "name: Rig", "name: Bench"), _edit(rig, "name: Bench", "name: Rig")
+    rename(root)
+    root.stage("g2", "worker", lambda _: _keep_every_item(root.run / "g2"), [ALPHA])
+    root.stage("g2", "checker", lambda task: _verdicts(task, None, [], ALPHA))
+    stages.finish(root.project, root.run, "g2", root.cache)
+    before, verify = root.records(), stages.verify_chain
+
+    def verifying(project: Path, run: Path, group: str, cache: Path) -> model.GroupOutcome:
+        if group == "g1":
+            restore(root)
+        found = verify(project, run, group, cache)
+        if group == "g1":
+            rename(root)
+        return found
+
+    monkeypatch.setattr(stages, "verify_chain", verifying)
+    with pytest.raises(ValueError, match=r"changed since the stages or this apply read them: resources/rig\.yaml"):
+        root.apply()
+    assert (root.records(), root.marker().exists(), list(root.run.glob("apply*"))) == (before, False, [])
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -414,7 +457,7 @@ def test_a_group_file_aliasing_a_lock_file_refuses_before_its_chain_is_verified(
     alias = root.run / "g1" / "manifest.yaml"
     alias.unlink()
     if lock == "project":
-        alias.symlink_to(root.project / ".review.lock")  # opening it would release the call's lock
+        alias.symlink_to(root.project / ".review.lock")  # the call's project lock file under another name
     else:
         (root.run / ".apply.lock").touch()
         os.link(root.run / ".apply.lock", alias)
@@ -435,28 +478,10 @@ def test_an_edited_outcome_refuses_the_run(at: Callable[[str], Root]) -> None:
     _unchanged(root, before)
 
 
-@contextlib.contextmanager
-def _held(path: Path) -> Iterator[None]:
-    """Hold the POSIX record lock of a file in another process while the block runs."""
-    code = (
-        "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.lockf(fd, fcntl.LOCK_EX); "
-        "print('locked', flush=True); sys.stdin.read()"
-    )
-    holder = subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)  # noqa: S603 - the test's own interpreter and code
-    try:
-        assert holder.stdout is not None
-        assert holder.stdout.readline().strip() == "locked"
-        yield
-    finally:
-        assert holder.stdin is not None
-        holder.stdin.close()
-        holder.wait(timeout=30)
-
-
 def test_a_lock_held_by_another_process_refuses(at: Callable[[str], Root]) -> None:
     root = at("single")
     before = root.records()
-    with _held(root.project / ".review.lock"), pytest.raises(RuntimeError, match=r"\.review\.lock is held"):
+    with held(root.project / ".review.lock"), pytest.raises(RuntimeError, match=r"\.review\.lock is held"):
         root.apply()
     _unchanged(root, before)
 
@@ -470,7 +495,7 @@ def test_a_run_lock_held_by_another_process_refuses_before_the_staging_is_touche
         _die_at(root, monkeypatch, ".review.pending.")  # a staging this apply would otherwise move aside
     else:
         _crash(root, monkeypatch, 0)  # a staging this recover would otherwise replace the records from
-    with _held(root.run / ".apply.lock"):
+    with held(root.run / ".apply.lock"):
         before = (root.records(), _files(root.run), root.marker().exists())
         with pytest.raises(RuntimeError, match=r"\.apply\.lock is held"):
             getattr(root, call)()
@@ -745,6 +770,11 @@ def _second_payload(data: bytes) -> Callable[[Root], None]:
     return change
 
 
+def _other_key(root: Root) -> None:
+    """Stage the project's shop-rig record, a valid resource of another key, for the second target (the rig), its sha256 journaled."""
+    _second_payload((root.project / "resources" / "shop-rig.yaml").read_bytes())(root)
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -758,6 +788,7 @@ def _second_payload(data: bytes) -> Callable[[Root], None]:
         (_edit_staged, "no longer matches its journaled sha256"),
         (_second_payload(b"\xff\xfe no UTF-8"), "does not load as the record"),
         (_second_payload(b"key: rig\n"), "does not load as the record"),
+        (_other_key, "does not load as the record of resources/rig.yaml: another key"),
     ],
     ids=[
         "journal-sha256",
@@ -770,6 +801,7 @@ def _second_payload(data: bytes) -> Callable[[Root], None]:
         "staged-changed",
         "payload-no-utf8",
         "payload-no-record",
+        "payload-of-another-key",
     ],
 )
 def test_recover_refuses_a_journal_or_payload_that_is_not_the_marked_one(

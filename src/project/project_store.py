@@ -6,6 +6,8 @@ Responsibilities:
   - Check the references between the files and refuse the folder with one error that lists every violation; the same
     checks on records in memory (`validate_records`), for a producer that validates a composed project before writing it
   - Dump a record as deterministic YAML and replace its file atomically
+  - Own the PDF source list `reports/pdf_sources.tsv` (`PDF_SOURCES`), which the migration writes and the import of PDFs
+    extends: its header and the line of a row (`pdf_sources_row`)
 
 Design principles:
   - Fail closed: a stray file in `taxonomy/`, `works/` or `resources/`, a repeated YAML key, a YAML constructor error (a
@@ -38,6 +40,8 @@ from src import common
 
 from . import project_schema as schema
 
+PDF_SOURCES = Path("reports") / "pdf_sources.tsv"  # the file a project's PDFs were taken from, per work
+PDF_SOURCES_HEADER: tuple[str, ...] = ("key", "pdf_name", "legacy_path", "sha256")
 _NO_WRAP = 10**9  # a width no string reaches, so the dumper never folds a long string
 # Data that references point into, by the name `_check_references` gives its source, and what the skipped checks are called.
 _REFERENCE_TARGETS: Mapping[str, str] = MappingProxyType(
@@ -537,3 +541,18 @@ def dump_record(record: BaseModel | Sequence[BaseModel]) -> str:
 def write_record(path: Path, record: BaseModel | Sequence[BaseModel]) -> None:
     """Replace the file with the dump of the record, atomically; a new file is created."""
     common.files.replace_text(path, dump_record(record))
+
+
+def pdf_sources_row(values: Sequence[str]) -> str:
+    """Return one line of the PDF source list: the values (`PDF_SOURCES_HEADER` order) joined by tabs, then a line break.
+
+    Raises
+    ------
+    ValueError
+        If a value holds a tab or a line break, which would split the row.
+
+    """
+    if any(char in value for value in values for char in "\t\r\n"):
+        msg = f"a PDF source field holds a tab or line break: {values}"
+        raise ValueError(msg)
+    return "\t".join(values) + "\n"

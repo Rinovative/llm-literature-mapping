@@ -10,8 +10,8 @@ Responsibilities:
     alternatives, the readings of a detail slide whose citation names several works on each of them
   - Turn every product-catalogue row into an industrial resource with its product, its price (currency from the text or
     the cell's number format), setup statement, the work links its reference names by citation label or short form (a
-    short form that fits several works is narrowed by the method names and slide numbers the reference names) and its
-    links: the datasheet link, then the hyperlinks of the model, price and reference cells
+    short form that fits several works links to one only through the slide citation, which method names can only veto)
+    and its links: the datasheet link, then the hyperlinks of the model, price and reference cells
   - Offer the comparisons the migration rules reuse: `collapse` (whitespace) and `link_key` (a work's link targets)
   - List every reading that ends neither in a value nor in an alternative as a migration issue: unassigned deck cells,
     every cell of a heading or unmatched workbook row and of a catalogue row without model, and every cell part of a
@@ -31,12 +31,13 @@ Design principles:
     (`10.<registrant>/<suffix>`) compares by that DOI with ASCII letters case-folded, query and fragment ignored; any
     other target compares as written, a workbook link without its fragment, a catalogue link whole; the stored target
     keeps its spelling, among a resource's links that of the first
-  - A catalogue short form links only to the one candidate work every fact the reference names after the short form
-    holds for: each method name of a candidate it holds as whole words in a row (`method`, `method_short` or an
-    implementation name, never a keyword or specific term) and each number of the slide citation (`deck_slide` or
-    `detail_slide`), which follows `,`, `;`, `:` or `(` and closes the whole reference; otherwise (no fact, facts that
-    leave several candidates or none, any other slide mention, such as `linear slide 67`, `stage, slide 67, with 5 mm
-    travel`, `slide 67 mm` or one across a line break) it stays an ambiguity issue
+  - A catalogue short form that fits several works links only through its slide citation: every cited number (`deck_slide`
+    or `detail_slide`; the citation follows `,`, `;`, `:` or `(` and closes the whole reference) must be that of one
+    candidate, which must also carry every method name (`method`, `method_short` or an implementation name, never a
+    keyword or specific term) the reference holds as whole words in a row and any candidate carries; a method name
+    never links, it only vetoes; otherwise (no citation, numbers that leave several candidates or none, a vetoing method
+    name, any other slide mention, such as `linear slide 67`, `stage, slide 67, with 5 mm travel`, `slide 67 mm` or one
+    across a line break) it stays an ambiguity issue
   - Column roles arrive as parameters, so no header of a real file lives here; every new locator is `unverified`
   - Each function returns a new project; every edited record is validated again by its schema model
 
@@ -744,13 +745,14 @@ def _words(text: str | None) -> tuple[str, ...]:
 
 
 def _narrowed(reference: str, keys: list[str], works: Mapping[str, schema.Work]) -> list[str]:
-    """Return the one candidate every fact the reference names holds for, else all candidates.
+    """Return the one candidate the slide citation picks, if no method name vetoes it, else all candidates.
 
-    A fact is each method name of a candidate (`classification.method`, `method_short` or an implementation name, never
-    a keyword or specific term) whose words the reference holds in a row, which the candidate must carry, and each
-    number of the slide citation (`_SLIDES`), which must be its `display.deck_slide` or `detail_slide`. Every mention of
-    `slide` must be that citation: any other (as in `linear slide 67`, `stage, slide 67, with`, `slide 67 mm` or one
-    across a line break) leaves all candidates. `reference` is the text after the short form.
+    Only the slide citation (`_SLIDES`) links: every cited number must be the candidate's `display.deck_slide` or
+    `detail_slide`, and the numbers must leave exactly one candidate. Every mention of `slide` must be that citation: any
+    other (as in `linear slide 67`, `stage, slide 67, with`, `slide 67 mm` or one across a line break) leaves all
+    candidates. A method name (`classification.method`, `method_short` or an implementation name of any candidate, never
+    a keyword or specific term) whose words the reference holds in a row never links, it only vetoes: the picked
+    candidate must carry every such name. `reference` is the text after the short form.
     """
     words = _words(reference)
 
@@ -763,8 +765,10 @@ def _narrowed(reference: str, keys: list[str], works: Mapping[str, schema.Work])
     citations = list(_SLIDES.finditer(reference))
     cited = len(citations) == len(_SLIDE_WORD.findall(reference))  # every mention of a slide is the citation
     slides = {int(number) for citation in citations for number in re.findall(r"[0-9]+", citation["numbers"])}
-    kept = [key for key in keys if named <= carried[key] and slides <= {works[key].display.deck_slide, works[key].display.detail_slide}]
-    return kept if len(kept) == 1 and cited else keys
+    if not (cited and slides):
+        return keys
+    kept = [key for key in keys if slides <= {works[key].display.deck_slide, works[key].display.detail_slide}]
+    return kept if len(kept) == 1 and named <= carried[kept[0]] else keys
 
 
 def _referenced(reference: str, works: Mapping[str, schema.Work], authors: Mapping[str, tuple[str, int | None]]) -> tuple[list[str], bool]:
@@ -772,8 +776,8 @@ def _referenced(reference: str, works: Mapping[str, schema.Work], authors: Mappi
 
     The short form `<Family> et al. (<year>)`, `<Family> (<year>)` or `<Family> and|& <Family> (<year>)` at the start of
     the reference is read only when no citation label occurs in it, and compared with each work's first author and year;
-    several works left are narrowed by the method names and slide numbers the text after the short form names
-    (`_narrowed`).
+    several works left are narrowed by the slide citation in the text after the short form, which the method names it
+    holds can only veto (`_narrowed`).
     """
     collapsed = collapse(reference)
     named = [key for key, work in works.items() if collapse(work.metadata.citation_label) and collapse(work.metadata.citation_label) in collapsed]

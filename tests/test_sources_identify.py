@@ -23,10 +23,17 @@ Responsibilities:
     as not applied; a cache folder inside the project; a network error and a failed report publication (`reports` a
     regular file, a failing write), which leave every record unchanged
   - Check that a declared PDF that is not filed is reported missing
+  - Check the identification proposals: a proposed DOI is the route of a work without record DOI and merges only with
+    PDF check `match`, keeping the proposed DOI when the answer names none; a contradicting PDF DOI is reported with the
+    DOI used and the path; a work with a record DOI keeps it and the proposal is reported unused; a proposal for a key
+    that is no work of the run or without a DOI is refused before any request; and the script's `--proposals` reads the
+    review's file
+  - Check that a project lock another process holds refuses the run before any request, and that the script reports it in one line
 
 Design principles:
   - The project folder is written by `write_record` from small dictionaries and the PDFs are built in the test, so no
     fixture file and no real content is versioned
+  - The mount table is a file of the test naming the root as local, so the project lock is taken on any machine
 
 This module does NOT:
   - Test the HTTP cache, retries and key hygiene or the parsing of OpenAlex objects (test_sources_openalex)
@@ -35,11 +42,14 @@ This module does NOT:
 import hashlib
 import json
 import re
+import runpy
+import sys
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_common_locks import held
 
 from src import common
 from src.project import project_schema as schema
@@ -145,6 +155,14 @@ def _work(key: str, title: str, *, doi: str | None = None, pdf: str | None = Non
         "display": {"title": title},
         "relations": relations or [],
     }
+
+
+@pytest.fixture(autouse=True)
+def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the mount table at a file of the test naming the root as ext4, so the project lock is taken on any machine."""
+    mounts = tmp_path / "mounts"
+    mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
+    monkeypatch.setattr(common.locks, "MOUNTS", mounts)
 
 
 @pytest.fixture
@@ -276,6 +294,13 @@ def test_a_pdf_doi_of_a_cited_paper_falls_through_to_the_title_search(project: P
 def _set_metadata(project: Path, key: str, **fields: Any) -> None:  # noqa: ANN401 - metadata field values of any type
     work = store.load_project(project).works[key]
     store.write_record(project / "works" / f"{key}.yaml", work.model_copy(update={"metadata": work.metadata.model_copy(update=fields)}))
+
+
+def _file_pdf(project: Path, key: str, pages: list[str]) -> None:
+    """File a PDF of the page texts as the work's PDF and name it in the work's record."""
+    data = _pdf(pages)
+    (project / "pdfs" / f"{key}.pdf").write_bytes(data)
+    _set_metadata(project, key, pdf=schema.PdfFile(name=f"{key}.pdf", sha256=hashlib.sha256(data).hexdigest()))
 
 
 def test_a_first_identification_replaces_every_differing_field_with_the_answer_of_the_doi_it_stores(project: Path) -> None:
@@ -512,3 +537,107 @@ def test_a_cache_folder_inside_the_project_is_refused(project: Path) -> None:
     with pytest.raises(ValueError, match="must lie outside the project folder"):
         identify.identify_works(project, project / "works", env={}, transport=api)
     assert api.calls == []
+
+
+@pytest.mark.parametrize(
+    ("page", "status", "reason"),
+    [("Beta Method by C. Brown.", "match", ""), ("Another Paper by D. White.", "mismatch", "identity not evidenced: mismatch")],
+    ids=["match", "mismatch"],
+)
+def test_a_proposed_doi_is_the_route_of_a_work_without_record_doi_and_merges_only_with_a_pdf_match(
+    project: Path, page: str, status: str, reason: str
+) -> None:
+    _file_pdf(project, BETA, [page])  # no DOI in the PDF text: the proposal is the only route besides the title search
+    before = _records(project)[f"{BETA}.yaml"]
+    proposals = {BETA: "https://doi.org/10.1000/BETA"}
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=FakeApi(answers()))
+    (result,) = report.works
+    assert (result.route, result.pdf and result.pdf.status, result.reason) == ("proposal_doi", status, reason)
+    metadata = store.load_project(project).works[BETA].metadata
+    if status == "match":
+        assert (metadata.doi, metadata.identified_from) == ("10.1000/beta", schema.SourceRef(artifact="openalex", ref="W2"))
+        assert report.counts()["proposal_doi: identified"] == 1
+    else:
+        assert _records(project)[f"{BETA}.yaml"] == before
+
+
+def test_a_matched_proposal_keeps_the_proposed_doi_when_the_answer_names_none(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown."])
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/beta": (200, oa_work(2, "Beta Method", 2021, ("Cy Brown",)))})  # an answer without DOI
+    proposals = {BETA: "https://doi.org/10.1000/BETA"}
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=api)
+    assert (report.works[0].reason, store.load_project(project).works[BETA].metadata.doi) == ("", "10.1000/beta")
+
+
+def test_a_pdf_doi_that_contradicts_a_used_proposal_is_reported_with_the_doi_used_and_the_path(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown, preprint doi 10.1000/preprint."])
+    api = FakeApi(answers())
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: "10.1000/beta"}, env={}, transport=api)
+    assert report.works[0].doi_contradiction == ("10.1000/beta", "10.1000/preprint")
+    table = f"| Work | Path | DOI used | PDF DOI |\n| --- | --- | --- | --- |\n| {BETA} | proposal_doi | 10.1000/beta | 10.1000/preprint |"
+    assert table in report.path.read_text(encoding="utf-8").partition("## DOI contradictions")[2]
+
+
+def test_a_proposal_for_a_work_with_a_record_doi_is_unused_and_reported(project: Path) -> None:
+    api = FakeApi(answers())
+    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA], proposals={ALPHA: "10.1000/proposed"}, env={}, transport=api)
+    (result,) = report.works
+    assert (result.route, result.found and result.found.id, result.unused_proposal) == ("record_doi", "W1", "10.1000/proposed")
+    assert not any("proposed" in call for call in api.calls)
+    text = report.path.read_text(encoding="utf-8").partition("## Unused identification proposals")[2]
+    assert f"| {ALPHA} | 10.1000/proposed | the record DOI is used |" in text
+
+
+@pytest.mark.parametrize(
+    ("chosen", "proposals", "refusal"),
+    [
+        (ALPHA, {GAMMA: "10.1000/gamma", "2099_Unknown_Work": "10.1000/u"}, r"no work of the run: \['2019_Gamma_Model', '2099_Unknown_Work'\]"),
+        (BETA, {BETA: " doi: "}, r"no DOI for works without record DOI: \['2021_Beta_Method'\]"),  # Beta's PDF names its DOI
+    ],
+    ids=["no-work-of-the-run", "no-doi"],
+)
+def test_a_proposal_for_no_work_of_the_run_or_without_a_doi_is_refused_before_any_request(
+    project: Path, chosen: str, proposals: dict[str, str], refusal: str
+) -> None:
+    api = FakeApi(answers())
+    with pytest.raises(ValueError, match=refusal):
+        identify.identify_works(project, project.parent / "cache", keys=[chosen], proposals=proposals, env={}, transport=api)
+    assert (api.calls, (project / "reports").exists()) == ([], False)
+
+
+def test_a_held_project_lock_refuses_the_run_before_any_request(project: Path) -> None:
+    api = FakeApi(answers())
+    with held(project / ".review.lock"), pytest.raises(RuntimeError, match=r"\.review\.lock is held"):
+        identify.identify_works(project, project.parent / "cache", env={}, transport=api)
+    assert (api.calls, (project / "reports").exists()) == ([], False)
+
+
+def test_the_script_passes_the_proposed_dois_of_a_review_run(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = project.parent / "identification_proposals.yaml"
+    entry = f"- work: {BETA}\n  doi: 10.1000/beta\n  title: Beta Method\n  group: g1\n  ref: {'a' * 64}\n"
+    path.write_text(f"run: r1\nproposals:\n{entry}", encoding="utf-8")
+    seen: dict[str, object] = {}
+
+    def record_options(folder: Path, cache: Path, **options: object) -> identify.IdentifyReport:
+        seen.update(options, cache=cache)
+        return identify.IdentifyReport((), (), folder / "reports" / "identify.md")
+
+    monkeypatch.setattr(identify, "identify_works", record_options)
+    argv = ["identify_works.py", "--project", str(project), "--cache", str(project.parent / "cache"), "--proposals", str(path)]
+    monkeypatch.setattr(sys, "argv", argv)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "identify_works.py"), run_name="__main__")
+    assert seen["proposals"] == {BETA: "10.1000/beta"}
+
+
+def test_the_script_reports_a_held_project_lock_in_one_line(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(http.KEY_VARIABLE, "test-key")  # no key warning on stderr
+    monkeypatch.setattr(sys, "argv", ["identify_works.py", "--project", str(project), "--cache", str(project.parent / "cache")])
+    with held(project / ".review.lock"), pytest.raises(SystemExit) as caught:  # a RuntimeError would reach the interpreter as a traceback
+        runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "identify_works.py"), run_name="__main__")
+    lines = capsys.readouterr().err.splitlines()
+    assert caught.value.code == 1
+    assert len(lines) == 1
+    assert lines[0].startswith("identification failed: ")
+    assert ".review.lock is held" in lines[0]

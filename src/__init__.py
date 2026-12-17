@@ -2,7 +2,7 @@
 Root package of llm-literature-mapping.
 
 Provides:
-- common: shared file infrastructure (atomic publication of new and replaced files)
+- common: shared file infrastructure (atomic publication of new and replaced files, `flock` locks of a project)
 - evidence: PDF page text and quote verification (docs/PLAN.md section 4.5)
 - extraction: agent steps in two halves, the quote back-fill of legacy statements and the judgement extraction of new
   works (docs/PLAN.md sections 4.3, 4.8)

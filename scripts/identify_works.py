@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Read the OpenAlex API key from the environment, or from `--env-file` lines `NAME=value`, and warn in one line without it
+  - Read the proposed DOIs of `--proposals` (a review run's `identification_proposals.yaml`) with the review's reader
   - Run the identification of the chosen works and print the counts and the report path
 
 Design principles:
@@ -13,7 +14,7 @@ This module does NOT:
 
 Notes:
   Usage (from the checkout):
-    python scripts/identify_works.py --project P --cache C [--works K [K ...]] [--env-file F]
+    python scripts/identify_works.py --project P --cache C [--works K [K ...]] [--proposals FILE] [--env-file F]
 
 """
 
@@ -22,7 +23,7 @@ import os
 import sys
 from pathlib import Path
 
-from src import sources
+from src import common, review, sources
 
 
 def _arguments() -> argparse.Namespace:
@@ -30,6 +31,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--project", type=Path, required=True, help="project folder")
     parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside the project folder")
     parser.add_argument("--works", nargs="+", help="work keys (default: every work)")
+    parser.add_argument("--proposals", type=Path, help="identification_proposals.yaml of a review run (proposed DOI per work)")
     parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")
     return parser.parse_args()
 
@@ -41,8 +43,9 @@ def main() -> None:
         env = dict(os.environ) | (sources.http.read_env_file(args.env_file) if args.env_file else {})
         if not env.get(sources.http.KEY_VARIABLE):
             print(f"warning: {sources.http.KEY_VARIABLE} is not set; the shared OpenAlex quota without a key is small", file=sys.stderr)
-        report = sources.identify.identify_works(args.project, args.cache, keys=args.works, env=env)
-    except (ValueError, OSError, sources.http.SourceError) as error:
+        proposals = {key: value.doi for key, value in review.run.read_proposals(args.proposals).items()} if args.proposals else None
+        report = sources.identify.identify_works(args.project, args.cache, keys=args.works, proposals=proposals, env=env)
+    except (ValueError, OSError, sources.http.SourceError, common.locks.LockError) as error:
         print(f"identification failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     for name, count in report.counts().items():

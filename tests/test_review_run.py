@@ -16,8 +16,11 @@ Responsibilities:
     finishes, a timeout, a codex call without final message and one whose message cannot be read, and SIGTERM between a
     launch and its registration, while a timed-out call is killed and while calls run (every call killed and recorded,
     no answer); a SIGTERM noted while a call's evidence is written (one evidence per call), and a failed recording or a
-    second SIGTERM at the end of a start (every other call still killed, reaped and recorded); an unknown model id and a
-    start off the main thread refused before anything is written
+    second SIGTERM at the end of a start (every other call still killed, reaped and recorded; a failed recording after
+    the SIGTERM propagates instead of the signal's exit, also one raised as a `SystemExit` of an unhashable code and the
+    writer's exit chained from a link that failed after a second SIGTERM); a failed recording that ended the start
+    propagating over a SIGTERM or SIGINT noted while the end of the start records another call; an unknown model id and
+    a start off the main thread refused before anything is written
   - Check the run lock shared with apply (a start refuses while another process holds it; an apply in another process
     and in this one refuses while a start holds it), an apply after the runner finished every planned group, which
     applies them all, `identification_proposals.yaml` and `report.md` (exact sums,
@@ -56,11 +59,11 @@ from typing import IO, Any
 
 import pytest
 import yaml
-from test_review_apply import _held
+from test_common_locks import held
 from test_review_manifest import BETA, EPSILON, GAMMA
 from test_review_stages import IDENTITY, WORKER, _write_project
 
-from src.common import common_files
+from src.common import common_files, common_locks
 from src.project import project_store as store
 from src.review import review_apply, review_run
 from src.review import review_manifest as manifest
@@ -99,8 +102,8 @@ USAGE = {"input_tokens": 10, "cache_read_input_tokens": 5, "cache_creation_input
 CLAUDE_REPORT = {"total_cost_usd": 0.25, "usage": USAGE}  # what the fake claude reports besides its result
 CLAUDE = ["claude", "-p", "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob"]
 APPLY = (  # an apply in another process, with the test's mount table
-    "import sys; from pathlib import Path; from src.review import review_apply; "
-    "review_apply.MOUNTS = Path(sys.argv[1]); review_apply.apply(*map(Path, sys.argv[2:]))"
+    "import sys; from pathlib import Path; from src.common import common_locks; from src.review import review_apply; "
+    "common_locks.MOUNTS = Path(sys.argv[1]); review_apply.apply(*map(Path, sys.argv[2:]))"
 )
 
 
@@ -239,7 +242,7 @@ def local_mounts(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     mounts = tmp_path_factory.mktemp("mounts") / "mounts"
     mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(review_apply, "MOUNTS", mounts)
+        patch.setattr(common_locks, "MOUNTS", mounts)
         yield mounts
 
 
@@ -711,12 +714,15 @@ def test_sigterm_noted_while_a_call_evidence_is_written_leaves_one_evidence_per_
     assert (ended["interrupted"], ended["exit_status"], running["interrupted"], running["exit_status"]) == (False, 0, True, -signal.SIGKILL)
 
 
-@pytest.mark.parametrize("failure", ["recording", "second-sigterm"])
+@pytest.mark.parametrize("failure", ["recording", "unhashable-exit", "second-sigterm", "sigterm-then-recording", "sigterm-then-failed-link"])
 def test_a_failure_at_the_end_of_a_start_still_kills_reaps_and_records_every_other_call(
     fresh: Root, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     fake, launched = fresh.fake(lambda _group, _stage, _index: {"sleep": 30}), []
-    write, killpg = common_files.write_new_text, os.killpg
+    write, killpg, link = common_files.write_new_text, os.killpg, os.link
+    first, second = "g001.worker.call.1.json", "g002.worker.call.1.json"
+    failed = None if failure == "second-sigterm" else first if failure in {"recording", "unhashable-exit"} else second  # its recording fails
+    injected = SystemExit([]) if failure == "unhashable-exit" else OSError(errno.EIO, "recording failed")  # an exit code no set can hold
 
     def launcher(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
         launched.append(fake(argv, cwd, stdin, stdout, stderr))
@@ -724,9 +730,9 @@ def test_a_failure_at_the_end_of_a_start_still_kills_reaps_and_records_every_oth
             signal.raise_signal(signal.SIGTERM)  # the start ends with both calls registered
         return launched[-1]
 
-    def failing(path: Path, text: str) -> None:  # the recording of the first call fails
-        if path.name == "g001.worker.call.1.json":
-            raise OSError(errno.EIO, "recording failed")
+    def failing(path: Path, text: str) -> None:  # the recording of one call fails
+        if path.name == failed:
+            raise injected
         write(path, text)
 
     def signalling(group: int, number: int) -> None:  # a second SIGTERM while the end of the start kills the first call
@@ -734,15 +740,64 @@ def test_a_failure_at_the_end_of_a_start_still_kills_reaps_and_records_every_oth
             signal.raise_signal(signal.SIGTERM)
         killpg(group, number)
 
-    if failure == "recording":
-        monkeypatch.setattr(common_files, "write_new_text", failing)
-    else:
-        monkeypatch.setattr(os, "killpg", signalling)
-    with pytest.raises(OSError if failure == "recording" else SystemExit):
+    def terminating(source: Any, target: Any, **options: Any) -> None:  # noqa: ANN401 - os.link's arguments
+        link(source, target, **options)
+        if Path(target).name == first:  # a second SIGTERM noted while the first call's evidence is written
+            signal.raise_signal(signal.SIGTERM)
+
+    def breaking(source: Any, target: Any, **options: Any) -> None:  # noqa: ANN401 - os.link's arguments
+        if Path(target).name == failed:  # the real writer notes a second SIGTERM, then its link fails: SystemExit from the OSError
+            signal.raise_signal(signal.SIGTERM)
+            raise injected
+        link(source, target, **options)
+
+    patches: dict[str, list[tuple[object, str, Callable[..., None]]]] = {
+        "recording": [(common_files, "write_new_text", failing)],
+        "unhashable-exit": [(common_files, "write_new_text", failing)],
+        "second-sigterm": [(os, "killpg", signalling)],
+        "sigterm-then-recording": [(os, "link", terminating), (common_files, "write_new_text", failing)],
+        "sigterm-then-failed-link": [(os, "link", breaking)],
+    }
+    for owner, name, patched in patches[failure]:
+        monkeypatch.setattr(owner, name, patched)
+    with pytest.raises(SystemExit if failure in {"second-sigterm", "sigterm-then-failed-link"} else type(injected)) as stopped:
         fresh.start(launcher, works=[GAMMA, EPSILON], group_size=1)
     assert [process.poll() for process in launched] == [-signal.SIGKILL, -signal.SIGKILL]  # both killed and reaped
-    recorded = {"g002.worker.call.1.json"} | ({"g001.worker.call.1.json"} if failure == "second-sigterm" else set())
-    assert {path.name for path in fresh.run.glob("*.call.*.json")} == recorded
+    assert {path.name for path in fresh.run.glob("*.call.*.json")} == {first, second} - {failed}
+    if failure == "sigterm-then-failed-link":  # an exit chained from a failure is a failure: it takes precedence over the signal's
+        assert stopped.value.__cause__ is injected
+    elif failure != "second-sigterm":  # the recording failure itself, never a signal's exit or a TypeError
+        assert stopped.value is injected
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "sigint"])
+def test_a_failed_recording_that_ended_the_start_takes_precedence_over_a_signal_noted_while_the_other_calls_are_recorded(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch, number: signal.Signals
+) -> None:
+    fake, launched, failed = fresh.fake(lambda group, _stage, _index: {"sleep": 30} if group == "g002" else {}), [], []
+    write, link = common_files.write_new_text, os.link
+
+    def launcher(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        launched.append(fake(argv, cwd, stdin, stdout, stderr))
+        return launched[-1]
+
+    def failing(path: Path, text: str) -> None:  # the first recording of the call that ended fails, in the main loop
+        if path.name == "g001.worker.call.1.json" and not failed:
+            failed.append(path)
+            raise OSError(errno.EIO, "recording failed")
+        write(path, text)
+
+    def signalling(source: Any, target: Any, **options: Any) -> None:  # noqa: ANN401 - os.link's arguments
+        link(source, target, **options)
+        if Path(target).name == "g002.worker.call.1.json":  # noted while the end of the start records the other call
+            signal.raise_signal(number)
+
+    monkeypatch.setattr(common_files, "write_new_text", failing)
+    monkeypatch.setattr(os, "link", signalling)
+    with pytest.raises(OSError, match="recording failed"):
+        fresh.start(launcher, works=[GAMMA, EPSILON], group_size=1)
+    assert [process.poll() for process in launched] == [0, -signal.SIGKILL]  # the ended call reaped, the other killed and reaped
+    assert sorted(path.name for path in fresh.run.glob("*.call.*.json")) == ["g001.worker.call.1.json", "g002.worker.call.1.json"]
 
 
 def test_an_unknown_model_id_is_refused_before_anything_runs(fresh: Root) -> None:
@@ -763,7 +818,7 @@ def test_a_start_off_the_main_thread_is_refused_before_it_writes(fresh: Root) ->
 def test_a_start_refuses_while_another_process_holds_the_run_lock(fresh: Root) -> None:
     fresh.run.mkdir(parents=True)
     fake = fresh.fake()
-    with _held(fresh.run / review_apply.RUN_LOCK), pytest.raises(RuntimeError, match=r"\.apply\.lock is held"):
+    with held(fresh.run / review_apply.RUN_LOCK), pytest.raises(RuntimeError, match=r"\.apply\.lock is held"):
         fresh.start(fake, works=[GAMMA])
     assert (fake.calls, [path.name for path in fresh.run.iterdir()]) == ([], [review_apply.RUN_LOCK])
 
