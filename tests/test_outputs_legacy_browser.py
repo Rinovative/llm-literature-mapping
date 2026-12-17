@@ -11,9 +11,14 @@ Responsibilities:
     screenshot folder are refused before any browser starts
   - Check that a screenshot file is created exclusively: one that already exists raises `FileExistsError` and
     keeps its content
+  - Check on a stand-in map page with the embedded map script, by what the browser displays, that node labels and
+    their hit rectangles follow every camera change (zoom, fit) and every highlight: hidden below 8 px on screen
+    except the chosen node's and the ends of its or the focused edge, in the topic-cluster map and the compact view;
+    that cluster captions stay, labels carry the wide halo in the map colour and there is no rectangle layer; and
+    that a visible dimmed node keeps an opaque halo with its ink at .6, at full strength during a legend preview
 
 Design principles:
-  - The fake pages are test-owned HTML strings that define only the globals the module reads
+  - The fake pages are test-owned HTML strings that define only the globals the module reads or wraps
   - Browser tests use one width and one scheme and skip with the launch error when Chromium cannot start
   - The exclusive screenshot write is tested on a stand-in page that returns fixed bytes, so it runs without Chromium
 
@@ -30,9 +35,88 @@ from typing import Any
 import pytest
 
 from src import layout
-from src.outputs import legacy_browser
+from src.outputs import legacy_browser, legacy_map
 
 _PLAYWRIGHT_BROWSERS = Path(__file__).resolve().parents[2] / "runtime" / "playwright"
+_WEIGHTS = {"task": 3}
+_MAP_LAYOUT = {"positions": {"a": [0, 0]}, "regions": {"g1": {"x": 0, "y": 0, "rx": 1, "ry": 1}}, "paths": {}}
+# The engine globals that the map script wraps or reads, as small stand-ins: n1 and n2 share the edge e1, n3 stands
+# alone, every label is 10 px at scale 1. The camera sets the scale, the fit view is at 50 %, and the style holds the
+# page's legend-preview rules.
+_MAP_PAGE = """<!doctype html><html><head><style>:root{--graph-bg:#123456}
+#network[data-legend-preview] .node{opacity:.15!important}#network[data-legend-preview] .node.legendHit{opacity:1!important}
+</style></head><body>
+<button id="localMode"></button><button id="localCompact"></button>
+<svg id="network" width="400" height="300"><g id="clusterBands"><text>Caption</text></g><g id="nodes">
+@@NODES@@
+</g></svg>
+<script>
+const clusterAtlas={"positions":{"a":[0,0]},"groups":{"g1":{"x":0,"y":0,"rx":1,"ry":1,"label":"G"}}};
+const clusterCoordinates=new Map();
+const $=s=>document.querySelector(s),svg=$('#network');
+let mapLayoutMode='clusters';
+const S={hover:null,sel:null,hoverEdge:null,edge:null,localMode:false,localCompact:false,cameraScale:1};
+const scene={nodes:[],edges:[{id:'e1',a:'n1',b:'n2',t:'task'}],wires:[]},pathEls=new Map();
+const nodeEls=new Map(Array.from($('#nodes').children).map(el=>[el.dataset.id,el]));
+function physicalScale(){return S.cameraScale}
+function applyCamera(){}
+function cameraTo(z,x,y){S.cameraScale=z;S.cam={x,y};applyCamera()}
+function highlight(){
+ const chosen=S.hover||S.sel,edgeFocus=S.hoverEdge||S.edge,lit=new Set(chosen?[chosen]:[]);
+ for(const e of scene.edges)if(e.id===edgeFocus||(!edgeFocus&&chosen&&(e.a===chosen||e.b===chosen))){lit.add(e.a);lit.add(e.b)}
+ for(const [id,el] of nodeEls)el.style.opacity=(chosen||edgeFocus)&&!lit.has(id)&&(!S.localMode||edgeFocus)?.60:1;
+}
+function drawClusterRegions(){}
+function fitBounds(){}
+function fitAll(){fitBounds();cameraTo(.5,0,0)}
+function frameLocalNodes(){}
+function toggleLocalMode(){}
+function toggleLocalCompact(){}
+function initDepthInput(){}
+function wireGeometry(signature){
+if(signature===lastGeometry){scene.wires=scene.edges.map(e=>({e,route:wireCache.get(e.id)}));return false}
+}
+$('#localMode').onclick=toggleLocalMode;initDepthInput();$('#localCompact').onclick=toggleLocalCompact;
+</script></body></html>""".replace(
+    "@@NODES@@",
+    "\n".join(
+        f'<g class="node" data-id="{node}"><circle cx="{i * 30}" cy="20" r="5"/><rect class="labelhit" width="9" height="9"/>'
+        f'<text class="nlabel" font-size="10">{node}</text></g>'
+        for i, node in enumerate(("n1", "n2", "n3"), start=1)
+    ),
+)
+# One step after another; only the steps that call highlight() repaint the focus, the others move the camera alone,
+# as the zoom buttons, the minimap and the fit button do. Each step reads what the browser displays.
+_MAP_PROBE = """() => {
+  const ids = [...nodeEls.keys()], part = (id, selector) => nodeEls.get(id).querySelector(selector);
+  const shown = selector => ids.filter(id => getComputedStyle(part(id, selector)).display !== 'none');
+  const labels = () => ({labels: shown('.nlabel'), hits: shown('.labelhit')});
+  const look = id => ({group: getComputedStyle(nodeEls.get(id)).opacity, shape: getComputedStyle(part(id, 'circle')).opacity,
+                       ink: getComputedStyle(part(id, '.nlabel')).fillOpacity});
+  const halo = id => {
+    const s = getComputedStyle(part(id, '.nlabel'));
+    return [s.strokeWidth, s.stroke, s.strokeOpacity, s.paintOrder.split(' ')[0]];
+  };
+  const preview = on => { svg.toggleAttribute('data-legend-preview', on); nodeEls.get('n3').classList.toggle('legendHit', on); };
+  const out = {};
+  S.cameraScale = 0.5; highlight(); out.start = labels();
+  cameraTo(2, 0, 0); out.zoomed = labels();
+  fitAll(); out.fit = labels();
+  cameraTo(0.8, 0, 0); out.at8 = labels();
+  cameraTo(0.79, 0, 0); out.below8 = labels();
+  out.caption = getComputedStyle(document.querySelector('#clusterBands text')).display !== 'none';
+  S.hover = 'n1'; highlight(); out.chosen = labels();
+  cameraTo(2, 0, 0); out.dimmed = {...labels(), n3: look('n3')}; out.halo = halo('n3');
+  preview(true); out.preview = look('n3');
+  preview(false); out.after = look('n3');
+  S.hover = null; S.edge = 'e1'; highlight(); cameraTo(0.5, 0, 0); out.edge = labels();
+  S.edge = null; S.sel = 'n1'; S.localMode = S.localCompact = true; mapLayoutMode = 'radial';
+  highlight(); out.compact = {...labels(), n3: look('n3')};
+  S.sel = null; S.localMode = S.localCompact = false; S.hover = 'n1'; highlight(); out.other = {...labels(), n3: look('n3')};
+  out.layer = document.getElementById('r2halos') !== null;
+  document.documentElement.dataset.theme = 'dark'; mapLayoutMode = 'clusters'; highlight(); out.dark = halo('n1')[1];
+  return out;
+}"""
 _EXPORT_PAGE = """<!doctype html><html><body><script>
 const resourceById = {r1: {}};
 const papers = {p1: {}, p2: {}};
@@ -96,6 +180,43 @@ def _check(tmp_path: Path, bad: str = "", *, architecture: bool = True, replace:
     out_dir = tmp_path / "shots"
     out_dir.mkdir()
     return legacy_browser.check_page(page, out_dir, widths=(800,), schemes=("light",), selections=selections)
+
+
+@pytest.mark.usefixtures("chromium")
+def test_map_labels_follow_the_zoom_and_dimmed_nodes_keep_an_opaque_halo(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415 (importable only once the fixture has set the browser path)
+
+    page = tmp_path / "map.html"
+    page.write_text(legacy_map.embed_map_layout(_MAP_PAGE, _MAP_LAYOUT, _WEIGHTS), encoding="utf-8")
+    errors: list[str] = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        tab = browser.new_page()
+        tab.on("pageerror", lambda error: errors.append(str(error)))
+        tab.goto(page.as_uri())
+        state = tab.evaluate(_MAP_PROBE)
+        browser.close()
+    assert errors == []
+    every, focus, full = ["n1", "n2", "n3"], ["n1", "n2"], {"group": "1", "shape": "1", "ink": "1"}
+    dimmed = {"group": "1", "shape": "0.6", "ink": "0.6"}  # opaque group, so the halo stays opaque; shapes and ink at .6
+    assert state == {
+        "start": {"labels": [], "hits": []},  # 10 px at 50 % are 5 px on screen
+        "zoomed": {"labels": every, "hits": every},  # a zoom of the camera alone shows them at 20 px
+        "fit": {"labels": [], "hits": []},  # and the fit view hides them again
+        "at8": {"labels": every, "hits": every},  # exactly 8 px on screen
+        "below8": {"labels": [], "hits": []},
+        "caption": True,  # a cluster caption is no node label
+        "chosen": {"labels": focus, "hits": focus},  # the chosen node and the other end of its edge keep their labels
+        "dimmed": {"labels": every, "hits": every, "n3": dimmed},  # a visible dimmed label
+        "halo": ["9px", "rgb(247, 250, 245)", "1", "stroke"],  # paint-order: stroke first (the computed value omits the implied fill)
+        "preview": full,  # a legend preview highlights the dimmed node at full strength
+        "after": dimmed,
+        "edge": {"labels": focus, "hits": focus},  # the ends of the focused edge keep their labels
+        "compact": {"labels": focus, "hits": focus, "n3": full},  # labels by zoom in the compact view, which dims nothing
+        "other": {"labels": every, "hits": every, "n3": {"group": "0.6", "shape": "1", "ink": "1"}},  # elsewhere the page's own
+        "layer": False,  # no rectangle layer
+        "dark": "rgb(18, 52, 86)",  # --graph-bg
+    }
 
 
 @pytest.mark.usefixtures("chromium")

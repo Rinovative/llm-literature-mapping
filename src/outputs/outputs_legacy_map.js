@@ -1,27 +1,45 @@
 /* Map page script (embedded by outputs_legacy_map.py before the page's start-up calls, inside the main script):
-   label halos, overview edge strength by type weight, overview captions outside the ellipses,
+   label halos and labels by zoom, overview edge strength by type weight, overview captions outside the ellipses,
    and a radial compact neighbour view with annular theme wedges and bundled inter-sector edges. */
 const r2Weight=__EDGE_TYPE_WEIGHTS__; // edge type -> weight, substituted by the embedding function
-// Halos: one borderless rectangle per label in the map background colour (#f7faf5 light, --graph-bg dark), in a
-// layer between the edges and the nodes, so edges end at the label. Opaque white rectangles look foreign on the dotted
-// map background, and a glyph-only halo lets thick edges show between the letters.
-document.head.insertAdjacentHTML('beforeend','<style>#r2halos rect{fill:#f7faf5;fill-opacity:.88;stroke:#f7faf5;stroke-opacity:.88;stroke-width:10px;stroke-linejoin:round;vector-effect:non-scaling-stroke}'+
- ':root[data-theme="dark"] #r2halos rect{fill:var(--graph-bg);stroke:var(--graph-bg)}#network[data-legend-preview] #r2halos{display:none}'+
- '#network.r2halo .nlabel{paint-order:stroke fill;stroke:var(--graph-cluster-halo,#fff);stroke-width:3px;stroke-linejoin:round}</style>');
-const r2Halos=document.createElementNS('http://www.w3.org/2000/svg','g');r2Halos.id='r2halos';r2Halos.setAttribute('pointer-events','none');$('#nodes').before(r2Halos);
+const r2LabelPx=8; // smallest on-screen label font size (px) that is drawn
+// Halos: a wide stroke in the map background colour (#f7faf5 light, --graph-bg dark) around the glyphs of each label,
+// opaque so edges and tinted cluster areas do not show between letters. A dimmed node keeps its halo opaque: its
+// shapes and ink dim (class r2dim) instead of the whole group, whose opacity the page sets to .60. A legend preview
+// sets the group opacities itself, so r2dim rests while the preview lasts.
+document.head.insertAdjacentHTML('beforeend','<style>#network.r2halo .nlabel{paint-order:stroke fill;stroke:#f7faf5;stroke-opacity:1;stroke-width:9px;stroke-linejoin:round}'+
+ ':root[data-theme="dark"] #network.r2halo .nlabel{stroke:var(--graph-bg)}#network .nlabel.r2lodHidden{display:none}'+
+ '#network:not([data-legend-preview]) .node.r2dim :is(circle,path,polygon,rect:not(.labelhit)){opacity:.6}'+
+ '#network:not([data-legend-preview]) .node.r2dim .nlabel{fill-opacity:.6}</style>');
 
-// 1 + 2: halos follow the topic-cluster map and the compact view; overview edges get their type weight.
+// 1 + 2: halos and labels by zoom follow the topic-cluster map and the compact view; overview edges get their type weight.
+// Labels follow every highlight and every camera change (zoom buttons, wheel, minimap, fit button). A camera change
+// that keeps the scale over the same node elements skips the walk, so a pan stays cheap; the tolerance absorbs the
+// rounding by which cameraTo, deriving the scale from the zoom, can move an unchanged scale.
+const r2Halo=()=>mapLayoutMode==='clusters'||Boolean(S.localMode&&S.localCompact);
+let r2Walked=null; // node elements and scale of the last label walk
+function r2Labels(){
+ const edgeFocus=S.hoverEdge||S.edge,chosen=S.hover||S.sel,lit=new Set(chosen?[chosen]:[]),px=physicalScale(),halo=r2Halo();
+ r2Walked={els:nodeEls,px};
+ for(const e of scene.edges)if(e.id===edgeFocus||(!edgeFocus&&chosen&&(e.a===chosen||e.b===chosen))){lit.add(e.a);lit.add(e.b)}
+ for(const [id,el] of nodeEls){
+  const text=el.querySelector('.nlabel'),hit=el.querySelector('.labelhit');
+  const hide=halo&&!lit.has(id)&&Number(text?.getAttribute('font-size'))*px<r2LabelPx;
+  text?.classList.toggle('r2lodHidden',hide);if(hit)hit.style.display=hide?'none':'';
+ }
+}
+const r2BaseCamera=applyCamera;
+applyCamera=function(){
+ r2BaseCamera();
+ if(r2Walked?.els!==nodeEls||Math.abs(physicalScale()-r2Walked.px)>1e-9*r2Walked.px)r2Labels();
+};
 const r2BaseHighlight=highlight;
 highlight=function(){
  r2BaseHighlight();
- const halo=mapLayoutMode==='clusters'||Boolean(S.localMode&&S.localCompact),drawn=halo&&$('#nodes').firstElementChild;
- svg.classList.toggle('r2halo',halo);
- if(r2Halos.r2nodes!==drawn){
-  r2Halos.r2nodes=drawn;
-  r2Halos.innerHTML=drawn?scene.nodes.map(n=>{const l=scene.labelMap?.get(n.id);return l?'<rect x="'+l.box.x+'" y="'+l.box.y+'" width="'+l.w+'" height="'+l.h+'"/>':''}).join(''):'';
- }
+ const halo=r2Halo(),edgeFocus=S.hoverEdge||S.edge;
+ svg.classList.toggle('r2halo',halo);r2Labels();
+ for(const el of nodeEls.values()){const dim=halo&&el.style.opacity==='0.6';el.classList.toggle('r2dim',dim);if(dim)el.style.opacity=''}
  if(mapLayoutMode!=='clusters'||S.localMode)return;
- const edgeFocus=S.hoverEdge||S.edge;
  if(S.hover||S.sel||scene.edges.some(e=>e.id===edgeFocus))return; // a selection keeps the page's full-strength focus
  const scale=physicalScale();
  for(const w of scene.wires){

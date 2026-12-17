@@ -4,9 +4,12 @@ Responsibilities:
   - Check the derived stage fields (cumulative modules, added, visible and reference choices with a fixed choice)
   - Check the rewritten detail flows, drawings, variants, masters, text replacements, overall description, engine
     patches and the position of the page script, determinism, unchanged inputs and the syntax of the embedded script
+  - Check that a manual figure replaces its module's drawing in place and that the revision script reads figure
+    paths only inside the data document's folder and refuses a malformed document or a path outside that folder
+    with the validation error before it reads any figure
   - Check one refusal per contract branch of the document, its agreement with the page, the variant region, the
-    availability rule, the figures, the text replacements, the masters, the anchors, stale old stage ids and a page
-    already embedded
+    availability rule, the figures (also the manual ones), the text replacements, the masters, the anchors, stale
+    old stage ids and a page already embedded
 
 Design principles:
   - One small page string with a minimal version of every literal and anchor of the legacy engine; assertions
@@ -18,11 +21,14 @@ This module does NOT:
 """
 
 import copy
+import importlib.util
 import json
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -227,6 +233,62 @@ def test_text_replacements_overall_description_and_engine_patches() -> None:
     assert "'B06'" not in output
 
 
+def test_manual_figure_replaces_the_modules_drawing() -> None:
+    manual = _FIGURE.replace('width="5"', 'width="7"')
+    output = _embed(document=_changed(("manual_figures",), {"B04": "B04.svg"}), figures=_FIGURES | {"B04": manual})
+    drawings = _json_after(output, "const functionDrawings=")
+    assert list(drawings) == ["B04", "S1", "S2", "S3"]  # replaced in place, no new key
+    assert drawings["B04"] == manual.replace("<svg ", '<svg class="archFigure" ', 1)
+    assert drawings["S1"] == _json_after(_embed(), "const functionDrawings=")["S1"]
+    assert _json_after(output, "const archDetailFlows=") == _json_after(_embed(), "const archDetailFlows=")
+
+
+def _script() -> ModuleType:
+    """Load the revision script as a module."""
+    spec = importlib.util.spec_from_file_location("revise_legacy_graph", Path(__file__).resolve().parents[1] / "scripts" / "revise_legacy_graph.py")
+    assert spec is not None
+    assert spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+def test_scripts_figure_paths_stay_inside_the_documents_folder(tmp_path: Path) -> None:
+    script = _script()
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "S1.svg").write_text("s1", encoding="utf-8")
+    (folder / "B04.svg").write_text("b04", encoding="utf-8")
+    (tmp_path / "outside.svg").write_text("outside", encoding="utf-8")
+    document = {"stages": [{"id": "S1", "figure": "S1.svg"}], "manual_figures": {"B04": "B04.svg"}}
+    assert script._figures(document, folder) == {"S1": "s1", "B04": "b04"}
+    assert script._figures({"stages": document["stages"]}, folder) == {"S1": "s1"}  # no manual figures
+    for manual in ("../outside.svg", str(tmp_path / "outside.svg")):
+        with pytest.raises(ValueError, match=r"figure 'B04': path .* is not a relative path inside the folder"):
+            script._figures(document | {"manual_figures": {"B04": manual}}, folder)
+
+
+@pytest.mark.parametrize(
+    ("manual", "token"),
+    [
+        pytest.param(None, "manual_figures must be an object of manual-only module id to figure path string", id="not-an-object"),
+        pytest.param({"B04": 7}, "manual_figures must be an object of manual-only module id to figure path string", id="path-not-a-string"),
+        pytest.param({"B05": "B05.svg"}, r"manual_figures \['B05'\] are not in manual_only", id="not-manual-only"),
+        pytest.param({"B04": "../B04.svg"}, r"figure 'B04': path '\.\./B04\.svg' is not a relative path inside the folder", id="outside-the-folder"),
+    ],
+)
+def test_script_refuses_a_malformed_document_before_it_reads_a_figure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual: object, token: str
+) -> None:
+    (tmp_path / "architecture.json").write_text(json.dumps(_changed(("manual_figures",), manual)), encoding="utf-8")
+    (tmp_path / "graph.json").write_text("{}", encoding="utf-8")
+    names = {"--page": "page.html", "--layout-input": "graph.json", "--architecture": "architecture.json", "--output": "out.html"}
+    monkeypatch.setattr(sys, "argv", ["revise_legacy_graph.py", *(part for flag, name in names.items() for part in (flag, str(tmp_path / name)))])
+    # No figure file exists, so a figure read before the refusal would raise FileNotFoundError instead.
+    with pytest.raises(ValueError, match=token):
+        _script().main()
+
+
 def test_page_script_precedes_the_stage_picker() -> None:
     output = _embed()
     marker = "const archDocBaseSummary=renderArchStageSummary;"
@@ -346,6 +408,26 @@ _REPLACEMENT = _DOCUMENT["text_replacements"][0]  # kept next to a refused repla
             id="manual-flow",
         ),
         pytest.param(lambda: _embed(figures={"S1": _FIGURE, "S2": _FIGURE}), r"figure keys \['S1', 'S2'\] must equal", id="figure-keys"),
+        pytest.param(
+            lambda: _embed(document=_changed(("manual_figures",), {"B04": "B04.svg"})),
+            r"figure keys .* must equal the stage ids and manual",
+            id="manual-figure-missing",
+        ),
+        pytest.param(
+            lambda: _embed(document=_changed(("manual_figures",), {"B05": "B05.svg"}), figures=_FIGURES | {"B05": _FIGURE}),
+            r"manual_figures \['B05'\] are not in manual_only",
+            id="manual-figure-not-manual",
+        ),
+        pytest.param(
+            lambda: _embed(document=_changed(("manual_figures",), {"B04": 7}), figures=_FIGURES | {"B04": _FIGURE}),
+            "manual_figures must be an object of manual-only module id to figure path string",
+            id="manual-figure-path",
+        ),
+        pytest.param(
+            lambda: _embed(document=_changed(("manual_figures",), {"B04": "B04.svg"}), figures=_FIGURES | {"B04": "<g/>"}),
+            r"figures\['B04'\] must begin with its root <svg>",
+            id="manual-figure-svg",
+        ),
         pytest.param(
             lambda: _embed(figures=_FIGURES | {"S1": "<!-- <svg> -->" + _FIGURE}), "must begin with its root <svg> start tag", id="figure-start"
         ),

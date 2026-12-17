@@ -1,9 +1,10 @@
 """Replace the stage model of a legacy literature-network page's architecture tab with the stages of a data document.
 
 Responsibilities:
-  - Validate the data document (closed key lists, stage ids, choice groups, variants, text replacements, overall
-    description, masters) and check it against the page's modules, variants, core, requires, availability rule,
-    flow and drawing keys and stage masters
+  - Validate the data document on its own (`check_document`: closed key lists, stage ids, choice groups, variants,
+    manual figures, text replacements, overall description), which the revision script also runs before it reads
+    the figures, and check it against the page's modules, variants, core, requires, availability rule, flow and
+    drawing keys and stage masters
   - Derive the legacy stage objects and rewrite the page's stage config, detail flows, function drawings, variants,
     the overall view's description and, when given, stage masters; patch the engine's hard-coded first and last
     stage ids, its manual-only modules and its legacy base fallback
@@ -45,6 +46,7 @@ Notes:
     base: stays for the engine's subtractive fallback
     manual-only modules: the overall view's rows and signals follow `archStageConfig.manual_only`
     manual-only flows: each manual-only module keeps its own detail flow
+    manual-only figures: `manual_figures` replaces a manual-only module's drawing by a figure marked like a stage's
 
 """
 
@@ -91,7 +93,7 @@ _MANUAL_PATCHES = (
     ),
 )
 _REQUIRED_KEYS = frozenset({"schema", "manual_only", "variants", "stages", "text_replacements", "all_description"})
-_OPTIONAL_KEYS = frozenset({"note", "masters", "lanes", "state_module", "state_inputs"})
+_OPTIONAL_KEYS = frozenset({"note", "masters", "lanes", "state_module", "state_inputs", "manual_figures"})
 _TEXT_KEYS = ("id", "label", "question", "important_when", "description", "copy")
 _STAGE_KEYS = frozenset({*_TEXT_KEYS, "added", "choice_groups", "fixed_choices", "figure", "source_slides"})
 _GROUP_KEYS = frozenset({"title", "options", "reference"})
@@ -173,40 +175,6 @@ def _check_stage(stage: object, index: int, seen: set[str]) -> None:
             _fail(f"{where}.choice_groups: title and reference must be strings")
     if not isinstance(stage["figure"], str) or not isinstance(slides, list) or not all(type(slide) is int for slide in slides):
         _fail(f"{where}: figure must be a string and source_slides a list of integers")
-
-
-def _check_document(document: Mapping[str, Any]) -> None:
-    if not isinstance(document, Mapping):
-        _fail("the data document must be an object")
-    unknown, missing = sorted(set(document) - _REQUIRED_KEYS - _OPTIONAL_KEYS), sorted(_REQUIRED_KEYS - set(document))
-    if unknown or missing:
-        _fail(f"data document: unknown top-level keys {unknown}, missing top-level keys {missing}")
-    if document["schema"] != _SCHEMA:
-        _fail(f"data document: schema must be {_SCHEMA!r}, got {document['schema']!r}")
-    if not isinstance(document.get("note", ""), str):
-        _fail("note must be a string")
-    _strings(document["manual_only"], "manual_only")
-    variants = document["variants"]
-    if not isinstance(variants, dict):
-        _fail("variants must be an object of module id to variant list")
-    for module, entries in variants.items():
-        if not isinstance(entries, list) or not entries or not all(_is_strings(entry, _VARIANT_FIELDS) for entry in entries):
-            _fail(f"variants[{module!r}] must be a non-empty list of [short, long, papers] strings")
-    stages = document["stages"]
-    if not isinstance(stages, list) or not stages:
-        _fail("stages must be a non-empty list")
-    seen: set[str] = set()
-    for index, stage in enumerate(stages):
-        _check_stage(stage, index, seen)
-    pairs = document["text_replacements"]
-    if not isinstance(pairs, list) or not all(_is_strings(pair, _PAIR) for pair in pairs):
-        _fail("text_replacements must be a list of [old, new] string pairs")
-    for old, new in pairs:
-        if not old or not _plain(old) or not _plain(new):
-            _fail(f"text replacement {old!r}: old is empty, or old or new holds a control or forbidden character {list(_FORBIDDEN)}")
-    description = document["all_description"]
-    if not isinstance(description, str) or not description or not _plain(description):
-        _fail(f"all_description must be a non-empty string without control characters and {list(_FORBIDDEN)}")
 
 
 def _index_once(text: str, needle: str, what: str) -> int:
@@ -511,8 +479,9 @@ def _validated_page(page: str, document: Mapping[str, Any], figures: Mapping[str
     if flowless := sorted(set(manual) - set(flows).difference(old_ids)):
         _fail(f"manual_only modules {flowless} have no archDetailFlows entry besides the old stages")
     _check_availability(page, derived)
-    if set(figures) != set(stage_ids):
-        _fail(f"figure keys {sorted(figures)} must equal the stage ids {sorted(stage_ids)}")
+    figure_ids = stage_ids + list(document.get("manual_figures", {}))
+    if set(figures) != set(figure_ids):
+        _fail(f"figure keys {sorted(figures)} must equal the stage ids and manual_figures ids {sorted(figure_ids)}")
     choices = {f"{module}-{index}" for module, count in counts.items() for index in range(count)}
     label, effective = ("masters", document["masters"]) if "masters" in document else ("archStageMasters", masters)
     _check_masters(masters, masters, "archStageMasters", modules, choices)
@@ -522,7 +491,62 @@ def _validated_page(page: str, document: Mapping[str, Any], figures: Mapping[str
         slots = [{slot[0] for section in master["sections"] for slot in section[kind]} for kind in ("items", "variants")]
         if missing := sorted(modules - slots[0]) + sorted(shown - slots[1]):
             _fail(f"{label}[{name!r}] lacks slots for {missing}; every module and every visible or reference choice needs one")
-    return config | {"stages": derived, "manual_only": list(manual)}, old_ids, {key: _figure(key, figures[key]) for key in stage_ids}
+    return config | {"stages": derived, "manual_only": list(manual)}, old_ids, {key: _figure(key, figures[key]) for key in figure_ids}
+
+
+def check_document(document: Mapping[str, Any]) -> None:
+    """Refuse a data document that breaks its closed schema; the checks that need the page or the figures follow later.
+
+    Parameters
+    ----------
+    document : Mapping[str, Any]
+        Parsed data document of schema ``legacy-architecture-1``.
+
+    Raises
+    ------
+    ValueError
+        The document is not an object, a top-level key is unknown or missing, the schema differs, or a field has
+        the wrong shape: the note, ``manual_only``, ``manual_figures`` (not an object of path strings, or naming a
+        module outside ``manual_only``), the variants, a stage (closed key list, texts, reserved or repeated id,
+        choice groups, figure, source slides), the text replacements or the overall description.
+
+    """
+    if not isinstance(document, Mapping):
+        _fail("the data document must be an object")
+    unknown, missing = sorted(set(document) - _REQUIRED_KEYS - _OPTIONAL_KEYS), sorted(_REQUIRED_KEYS - set(document))
+    if unknown or missing:
+        _fail(f"data document: unknown top-level keys {unknown}, missing top-level keys {missing}")
+    if document["schema"] != _SCHEMA:
+        _fail(f"data document: schema must be {_SCHEMA!r}, got {document['schema']!r}")
+    if not isinstance(document.get("note", ""), str):
+        _fail("note must be a string")
+    _strings(document["manual_only"], "manual_only")
+    manual_figures = document.get("manual_figures", {})
+    if not isinstance(manual_figures, dict) or not all(isinstance(path, str) for path in manual_figures.values()):
+        _fail("manual_figures must be an object of manual-only module id to figure path string")
+    if outside := sorted(set(manual_figures) - set(document["manual_only"])):
+        _fail(f"manual_figures {outside} are not in manual_only")
+    variants = document["variants"]
+    if not isinstance(variants, dict):
+        _fail("variants must be an object of module id to variant list")
+    for module, entries in variants.items():
+        if not isinstance(entries, list) or not entries or not all(_is_strings(entry, _VARIANT_FIELDS) for entry in entries):
+            _fail(f"variants[{module!r}] must be a non-empty list of [short, long, papers] strings")
+    stages = document["stages"]
+    if not isinstance(stages, list) or not stages:
+        _fail("stages must be a non-empty list")
+    seen: set[str] = set()
+    for index, stage in enumerate(stages):
+        _check_stage(stage, index, seen)
+    pairs = document["text_replacements"]
+    if not isinstance(pairs, list) or not all(_is_strings(pair, _PAIR) for pair in pairs):
+        _fail("text_replacements must be a list of [old, new] string pairs")
+    for old, new in pairs:
+        if not old or not _plain(old) or not _plain(new):
+            _fail(f"text replacement {old!r}: old is empty, or old or new holds a control or forbidden character {list(_FORBIDDEN)}")
+    description = document["all_description"]
+    if not isinstance(description, str) or not description or not _plain(description):
+        _fail(f"all_description must be a non-empty string without control characters and {list(_FORBIDDEN)}")
 
 
 def embed_architecture(html: str, architecture: Mapping[str, Any], figures: Mapping[str, str]) -> str:
@@ -534,9 +558,11 @@ def embed_architecture(html: str, architecture: Mapping[str, Any], figures: Mapp
         Text of a legacy literature-network page whose architecture tab has not been embedded before.
     architecture : Mapping[str, Any]
         Parsed data document of schema ``legacy-architecture-1``: stages, manual-only modules, added variants,
-        text replacements, the description of the overall view and optional stage masters.
+        text replacements, the description of the overall view, optional stage masters and optional
+        ``manual_figures`` (manual-only module id to figure path, read by the caller).
     figures : Mapping[str, str]
-        Stage id to the SVG text of the stage's figure.
+        Stage id to the SVG text of the stage's figure, plus the module id of each ``manual_figures`` entry to the
+        SVG text that replaces the module's drawing.
 
     Returns
     -------
@@ -550,14 +576,16 @@ def embed_architecture(html: str, architecture: Mapping[str, Any], figures: Mapp
         its stage config, variant region or availability rule has an unknown shape; the document breaks its closed
         schema or disagrees with the page (unknown or uncovered modules, core, requires, options offered twice,
         fixed choices not visible before, choices gated by an absent module, variants, masters shape or slots,
-        manual-only modules without a detail flow); a figure is not admitted SVG; a text replacement does not
-        match exactly once inside the unescaped text of a string value of archData, moduleGuidance or
-        implementation, or overlaps another; or an old stage id remains in a module text or in all_description.
+        manual-only modules without a detail flow, ``manual_figures`` that are not an object of strings or name a
+        module outside ``manual_only``); the figure keys differ from the stage and manual figure ids; a figure is
+        not admitted SVG; a text replacement does not match exactly once inside the unescaped text of a string
+        value of archData, moduleGuidance or implementation, or overlaps another; or an old stage id remains in a
+        module text or in all_description.
 
     """
     if _EMBEDDED_MARKER in html:
         _fail(f"the page is already embedded (it contains {_EMBEDDED_MARKER!r})")
-    _check_document(architecture)
+    check_document(architecture)
     page = _replace_texts(html, architecture["text_replacements"])
     config, old_ids, svgs = _validated_page(page, architecture, figures)
     stage_ids, old = [stage["id"] for stage in architecture["stages"]], set(old_ids)
