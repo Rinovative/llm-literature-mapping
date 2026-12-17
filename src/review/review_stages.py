@@ -1,7 +1,8 @@
 """File protocol of one review group: the stages worker, checker, correction and arbiter, their records and the chain check.
 
 Responsibilities:
-  - Prepare a group folder of at most four works in a run folder outside the project: the page files, `manifest.yaml`,
+  - Prepare a group folder of at most four works (twenty candidates in the screening pass) in a run folder outside the
+    project: the page files, `manifest.yaml`,
     `models.yaml` and the worker task, written into a hidden `.prepare-*` folder of the run folder that becomes the
     group folder only complete (`prepare_worker`); prepare the checker, correction and arbiter tasks from the stages
     before them
@@ -161,6 +162,7 @@ from . import review_model as model
 PREPARING = ".prepare-"  # the hidden folder `prepare_worker` fills in the run folder before it renames it to its group
 IMAGE_STAGES: tuple[model.Stage, ...] = ("image_worker", "image_checker", "image_arbiter")  # the readers of the title-page images
 _MAX_WORKS = 4
+_MAX_CANDIDATES = 20  # a screening group's: a unit is a title and an abstract (`review_run.MAX_SCREENING_GROUP_SIZE`)
 _STAGES: tuple[model.Stage, ...] = ("worker", "checker", "correction", "arbiter", *IMAGE_STAGES, "outcome")
 _RELATION_ROLES: Mapping[str, str] = MappingProxyType(
     {
@@ -1559,8 +1561,9 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
         raise FileExistsError(msg)
     loaded = store.load_project(project)
     unknown = [key for key in keys if key not in loaded.works and items != "screening"]  # a candidate is checked by its manifest
-    if not keys or len(keys) > _MAX_WORKS or unknown or len(set(keys)) != len(keys):
-        msg = f"a group holds 1 to {_MAX_WORKS} distinct works of the project: given {list(keys)}, unknown {unknown}"
+    limit = _MAX_CANDIDATES if items == "screening" else _MAX_WORKS
+    if not keys or len(keys) > limit or unknown or len(set(keys)) != len(keys):
+        msg = f"a group holds 1 to {limit} distinct works of the project: given {list(keys)}, unknown {unknown}"
         raise ValueError(msg)
     texts = _texts(project, loaded, keys, cache)
     models_given = model.Models.model_validate(dict(models))

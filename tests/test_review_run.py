@@ -36,14 +36,20 @@ Responsibilities:
     identity reject the checker confirms in either pass (no proposal, an accepted item named with its reason in the
     outcome and in both reports, in the metadata pass the work's version unresolved with its reasons, a restart that
     makes no call and an apply that replaces no record and writes no check), `read_proposals` refusing a repeated work
-    and each malformed field, and that the script's three subcommands parse and delegate, `--items`, `--rescreen` and
-    `--rescreen-all` included (the two refused together)
+    and each malformed field, and that the script's three subcommands parse and delegate, `--items`, `--rescreen`,
+    `--rescreen-all` (the two refused together) and `--search-run` included, `--group-size` left to the pass's default
   - Check the metadata pass: a group without items finishes without a call, a work not identified gets its proposal
     while its metadata stays unresolved and a fresh run admits it once identified, an unchanged restart makes no call,
     another pass and a changed owner record are refused, and apply takes the pass from the plan
   - Check the screening pass: the default, forced and named selections (owner exclusion, a work holding a candidate by
-    OpenAlex id and by DOI, awaiting abstracts, a current and a stale decision) pinned in the plan; the refusals of an
-    unknown, repeated or no name, works, a selection outside screening and empty criteria before anything is written; a
+    OpenAlex id and by DOI, awaiting abstracts, a current and a stale decision) pinned in the plan; a selection scoped
+    to one search run (its hits alone, default and forced, by support with ties in ledger order, the run's result
+    digest and each candidate's support pinned, none of them in an unscoped plan, the support named in the report, also
+    as pinned after a later discovery on a resume), refused before the plan for an unknown or stopped run and one whose
+    chain does not hold (its own result digest, or a round whose query run's folder is lost), and a resume with another
+    or no search run refused; screening groups of ten by default and the maximum group size of each pass;
+    the refusals of an unknown, repeated or no name, a search run with names, works, a selection outside screening
+    and empty criteria before anything is written; a
     run without unit reporting, resuming and applying without a call; both roles shown the frozen abstract and the
     criteria with no PDF read, the ledger written only by apply with quotes, digest, run and models (history kept), a
     candidate file byte-equal to what `project_candidates.decide` writes; a checker proposal accepted by the
@@ -94,7 +100,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 import pytest
 import yaml
@@ -111,6 +117,7 @@ from src.review import review_apply, review_run
 from src.review import review_manifest as manifest
 from src.review import review_model as model
 from src.review import review_stages as stages
+from src.sources import sources_search as search
 
 MODELS = {
     "worker": model.ModelConfig(model="claude-test-worker", effort="high"),
@@ -1365,12 +1372,134 @@ def test_a_screening_run_plans_its_selection_once(  # noqa: PLR0913 - the fixtur
     assert plan.screening is not None
     assert ([group.works for group in plan.groups], list(plan.screening.awaiting), plan.screening.skipped) == (planned, awaiting, skipped)
     assert (plan.screening.policy, list(plan.screening.manifests), fake.stages()) == (policy, planned[0], [("g001", "worker")])
+    assert not {"search_run", "search_result_sha256", "support"} & _yaml(screening.run / model.PLAN)["screening"].keys()  # unscoped as before
+
+
+SCOPED = {  # the hits of search run r1: W2 from two includes, W6 from one, W7 from one by two routes, W1 a query hit
+    "W1": [{"route": "query", "question": "Q1", "query": "neural operator", "level": 0}],
+    "W2": [{"route": "reference", "parent": "W100", "level": 1}, {"route": "citation", "parent": "W200", "level": 1}],
+    "W6": [{"route": "citation", "parent": "W300", "level": 1}],
+    "W7": [{"route": "reference", "parent": "W100", "level": 1}, {"route": "citation", "parent": "W100", "level": 1}],
+}
+SUPPORT = {"W1": 0, "W2": 2, "W6": 1, "W7": 1}  # the distinct parents among each candidate's hits of r1
+
+
+def _search_run(project: Path, status: Literal["complete", "stopped"] = "complete", result: str | None = None) -> None:
+    """Add the hits of search run r1 to the ledger and write its record, its result digest the ledger's unless `result` is given."""
+    for key, hits in SCOPED.items():
+        _rewrite_candidate(project, key, discoveries=[_discovery(), *({"run": "r1"} | hit for hit in hits)])
+    digest = result or search.result_sha256(search.run_discoveries(candidates.load(project), "r1"))
+    complete = status == "complete"
+    record = schema.SearchRun(
+        run="r1",
+        plan_sha256="0" * 64,
+        settings=schema.SearchSettings(),
+        status=status,
+        reason=None if complete else "connection reset",
+        result_sha256=digest if complete else None,
+    )
+    path = project / "candidates" / "runs" / "r1" / "run.yaml"
+    path.parent.mkdir(parents=True)
+    store.write_record(path, record)
+
+
+def _lost_query_run(project: Path) -> None:
+    """Write round r2 after search run r1, without a hit, so its own result holds and so does its chain; then remove r1's folder."""
+    _search_run(project)
+    runs = project / "candidates" / "runs"
+    pin = {"level": 1, "predecessor": "r1", "predecessor_sha256": search.load_run(project, "r1").result_sha256, "screening": "rq1"}
+    pin["predecessor_record_sha256"] = hashlib.sha256((runs / "r1" / "run.yaml").read_bytes()).hexdigest()
+    pin |= {"includes": {}, "parents": [], "overflow": []}
+    pin |= dict.fromkeys(["screening_plan_sha256", "screening_apply_sha256", "criteria_sha256"], "0" * 64)  # only a repeat of r2 checks them
+    snowball, settings = schema.SnowballRound.model_validate(pin), schema.SearchSettings()
+    record = schema.SearchRun(run="r2", snowball=snowball, settings=settings, status="complete", result_sha256=search.result_sha256([]))
+    (runs / "r2").mkdir()
+    store.write_record(runs / "r2" / "run.yaml", record)
+    assert len(search.check_chain(project, record, candidates.load(project))) == 2  # the chain holds until r1's folder goes
+    shutil.rmtree(runs / "r1")
+
+
+@pytest.mark.parametrize(("rescreen", "planned"), [(False, ["W2", "W7", "W1"]), (True, ["W2", "W6", "W7", "W1"])], ids=["default", "all"])
+def test_a_screening_scoped_to_a_search_run_plans_its_hits_alone_by_support(
+    screening: Root,
+    rescreen: bool,  # noqa: FBT001 - parametrised
+    planned: list[str],
+) -> None:
+    _search_run(screening.project)
+    fake = screening.fake(lambda _group, _stage, _index: {"exit": 1})
+    result = screening.start(fake, items="screening", rescreen=rescreen, search_run="r1", attempts=1)
+    plan = model.RunPlan.model_validate(_yaml(screening.run / model.PLAN))
+    assert plan.screening is not None
+    assert ([group.works for group in plan.groups], plan.screening.search_run, plan.screening.awaiting) == ([planned], "r1", {})
+    pinned = _yaml(screening.run / model.PLAN)["screening"]  # the mapping a round reads (`sources_search`)
+    scope = (pinned["search_result_sha256"], pinned["support"])
+    assert scope == (search.load_run(screening.project, "r1").result_sha256, {key: SUPPORT[key] for key in planned})
+    assert "- W2 (support 2): undecided, group g001 stopped" in result.report.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("change", "search_run", "message"),
+    [
+        pytest.param(lambda _project: None, "r9", "has no search run r9", id="unknown-run"),
+        pytest.param(lambda project: _search_run(project, status="stopped"), "r1", "search run r1 of .* is stopped", id="stopped-run"),
+        pytest.param(lambda project: _search_run(project, result="9" * 64), "r1", "do not give its result digest", id="chain-broken"),
+        pytest.param(_lost_query_run, "r2", "run r2 pins predecessor run r1 by its record and result digest", id="query-run-lost"),
+    ],
+)
+def test_a_screening_scoped_to_no_complete_search_run_whose_chain_holds_is_refused_before_the_plan(
+    screening: Root, change: Callable[[Path], object], search_run: str, message: str
+) -> None:
+    change(screening.project)
+    fake = screening.fake()
+    with pytest.raises(ValueError, match=message):
+        screening.start(fake, items="screening", search_run=search_run)
+    assert (fake.calls, screening.run.exists()) == ([], False)
+
+
+@pytest.mark.parametrize("other", [None, "r2"], ids=["missing", "another"])
+def test_a_scoped_screening_resume_with_another_or_no_search_run_is_refused(screening: Root, other: str | None) -> None:
+    _search_run(screening.project)
+    screening.start(screening.fake(lambda _group, _stage, _index: {"exit": 1}), items="screening", search_run="r1", attempts=1)
+    fake = screening.fake()
+    with pytest.raises(ValueError, match="selection or search run than this start"):
+        screening.start(fake, items="screening", search_run=other)
+    assert fake.calls == []
+
+
+def test_a_resumed_scoped_screening_reports_the_support_its_plan_pinned(screening: Root) -> None:
+    _search_run(screening.project)
+    failing = screening.fake(lambda _group, _stage, _index: {"exit": 1})
+    screening.start(failing, items="screening", search_run="r1", attempts=1)
+    hits = [*SCOPED["W2"], {"route": "citation", "parent": "W400", "level": 1}]  # a third include cites W2 after the plan: live support 3
+    _rewrite_candidate(screening.project, "W2", discoveries=[_discovery(), *({"run": "r1"} | hit for hit in hits)])
+    result = screening.start(failing, items="screening", search_run="r1", attempts=1)
+    assert "- W2 (support 2): undecided, group g001 stopped" in result.report.read_text(encoding="utf-8")
+
+
+def test_a_screening_run_takes_groups_of_ten_by_default(screening: Root) -> None:
+    for number in range(11, 19):  # eight more units beside W1, W2 and W7
+        data = {"id": f"W{number}", "title": f"Title W{number}", "abstract": "A neural operator.", "discoveries": [_discovery()]}
+        store.write_record(screening.project / "candidates" / f"W{number}.yaml", schema.Candidate.model_validate(data))
+    fake = screening.fake(lambda _group, _stage, _index: {"exit": 1})
+    screening.start(fake, items="screening", attempts=1)
+    plan = model.RunPlan.model_validate(_yaml(screening.run / model.PLAN))
+    assert (plan.group_size, [len(group.works) for group in plan.groups]) == (10, [10, 1])
+    assert fake.stages() == [("g001", "worker"), ("g002", "worker")]  # a group of ten is prepared and called
+
+
+@pytest.mark.parametrize(("items", "size", "bound"), [("screening", 21, 20), ("metadata", 5, 4)])
+def test_a_group_size_beyond_the_maximum_of_its_pass_is_refused(screening: Root, items: model.ItemMode, size: int, bound: int) -> None:
+    fake = screening.fake()
+    with pytest.raises(ValueError, match=f"group size 1 to {bound},"):
+        screening.start(fake, items=items, group_size=size)
+    assert (fake.calls, screening.run.exists()) == ([], False)
 
 
 @pytest.mark.parametrize(
     ("given", "message"),
     [
         pytest.param({"rescreen": ["W1", "W99"]}, r"unknown \['W99'\]", id="unknown-name"),
+        pytest.param({"rescreen": ["W1"], "search_run": "r1"}, "never the named candidates of --rescreen", id="search-run-with-names"),
         pytest.param({"rescreen": ["W1", "W1"]}, "distinct candidates", id="repeated-name"),
         pytest.param({"rescreen": []}, "distinct candidates", id="no-name"),
         pytest.param({"works": [GAMMA]}, "never works", id="works"),
@@ -1551,7 +1680,7 @@ def test_a_screening_resume_keeps_its_selection_and_an_unrelated_discovery_refus
         pytest.param(lambda project: _rewrite_candidate(project, "W2", abstract="A survey."), {}, "changed their title, abstract", id="abstract"),
         pytest.param(lambda project: _rewrite_candidate(project, "W2", title="Retitled"), {}, "changed their title, abstract", id="title"),
         pytest.param(lambda project: _settings(project, CRITERIA[:1]), {}, "changed their title, abstract or criteria", id="criteria"),
-        pytest.param(lambda _project: None, {"rescreen": True}, "another project, group size or selection", id="selection"),
+        pytest.param(lambda _project: None, {"rescreen": True}, "another project, group size, selection or search run", id="selection"),
     ],
 )
 def test_a_screening_resume_with_changed_input_or_selection_is_refused_before_a_launch(
@@ -1795,14 +1924,15 @@ def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pyte
     assert script.main(["recover", *places]) == 0
     assert script.main(["run", *places, "--cache", "C", "--items", "metadata"]) == 0
     assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen", "W2", "W1"]) == 0
-    assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all"]) == 0
+    assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--search-run", "q1"]) == 0
     with pytest.raises(SystemExit):  # the two selections exclude each other
         script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--rescreen", "W1"])
     paths = (Path("P"), Path("R"), Path("C"))
     models = {**review_run.DEFAULT_MODELS, "checker": model.ModelConfig(model="gpt-x", effort="low")}
     options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models, "items": "statements"}
-    options |= {"rescreen": False}
-    metadata = options | {"works": None, "group_size": 4, "models": review_run.DEFAULT_MODELS, "items": "metadata"}
-    named, every = metadata | {"items": "screening", "rescreen": ["W2", "W1"]}, metadata | {"items": "screening", "rescreen": True}
+    options |= {"rescreen": False, "search_run": None}
+    metadata = options | {"works": None, "group_size": None, "models": review_run.DEFAULT_MODELS, "items": "metadata"}  # the pass's default
+    named = metadata | {"items": "screening", "rescreen": ["W2", "W1"]}
+    every = metadata | {"items": "screening", "rescreen": True, "search_run": "q1"}
     calls = [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {}), ("run", paths, metadata)]
     assert seen == [*calls, ("run", paths, named), ("run", paths, every)]

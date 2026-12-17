@@ -6,7 +6,9 @@ Responsibilities:
     a query and of more than ten seeds
   - Check a query run on a fixture API: query paging by cursor with ranks across pages, a seed by id and an unresolved
     seed by DOI, everything at level 0 with no snowball request, the rebuilt abstract (None for a gap or for no
-    position), the candidate fields and a hit without title counted unusable
+    position), the candidate fields and a hit without title counted unusable; a seed answered by another work (another
+    id, another DOI) counted `unrequested`, listed unresolved and not recorded, one answered with its DOI in another
+    spelling recorded, and the run complete
   - Check a snowball round: parents are the current includes without owner exclusions, held candidates and non-includes,
     in OpenAlex id order by number with the cap and the overflow, the parent lookup mapped by id and read only for the
     parents of its own batch (51 parents, the second lookup answering a parent of the first), every hit recorded at
@@ -14,7 +16,10 @@ Responsibilities:
     parent (another list, none, a string) counted, not recorded, and the pins; a parent's references read in batches of
     50 up to `references_per_parent` and its citation pages by cursor up to `citation_pages_per_parent`, each cut listed;
     a second round leaves earlier parents out at level 2, a screening used before and a third round beyond the depth are
-    refused, and an empty parent set completes with no request and refuses a further round
+    refused, and an empty parent set completes with no request and refuses a further round; a round follows the search
+    run its screening scoped also beside another complete unfollowed query run, and a screening without search run,
+    scoped to an unknown run or to a run a round follows already refuses a new round before any request, as does one of
+    another result of its run (an empty run captured again under its id with a hit), before anything is written
   - Check pinning and replay: a repeat after a later decision change reproduces the round offline; a changed criteria
     digest, an unfinished round, missing or incomplete screening evidence, a candidate file restored to its copy before
     the screening's apply and a predecessor whose result the ledger no longer gives (a candidate file lost) refuse a new
@@ -45,9 +50,9 @@ Design principles:
   - The API is a dictionary of answers keyed by `sources_http.request_url`; any other request fails the test, so the
     request list is checked exactly; a kill, at a request or injected right after a ledger write, raises what no handler
     of the search takes, as a SIGKILL ends the process there; the project is a small folder in a temporary directory
-  - A screening run is a folder of the three files the round reads (`run.yaml`, `apply.journal.json`,
-    `apply_report.md`) with only the fields it reads, and the staged payloads its journal names; decisions are written
-    by `project_candidates.decide`
+  - A screening run is a folder of the three files the round reads (`run.yaml`, scoped to a search run with the result
+    digest its record holds then, `apply.journal.json`, `apply_report.md`) with only the fields it reads, and the staged
+    payloads its journal names; decisions are written by `project_candidates.decide`
 
 This module does NOT:
   - Test the HTTP client's cache, pacing or key handling (test_sources_openalex and test_sources_identify use it) or the
@@ -315,6 +320,22 @@ def test_a_query_run_pages_queries_and_resolves_seeds_at_level_0_without_snowbal
     assert [ledger.candidates[key].abstract for key in ("W3", "W4")] == [None, None]  # a gap, no position at all
 
 
+def test_a_seed_answered_by_another_work_is_counted_listed_unresolved_and_not_recorded(tmp_path: Path) -> None:
+    project = make_project(tmp_path / "project", DEPTH_1)
+    answers = {
+        http.request_url(HOST, "/works/W1"): (200, work(8)),  # a merged id answered under its canonical one
+        http.request_url(HOST, "/works/doi:10.1/abc"): (200, work(9, doi="https://doi.org/10.1/other")),
+        http.request_url(HOST, "/works/doi:10.1/ok"): (200, work(10, doi="https://doi.org/10.1/OK")),  # the seed's DOI in another spelling
+        query_url("alpha", "*"): page([work(3)]),
+        query_url("beta", "*"): page([]),
+    }
+    seeds = ["W1", "10.1/abc", "10.1/ok"]
+    record = search.run_search(project, "s1", plan([("Q1", "alpha"), ("Q2", "beta")], seeds), client(tmp_path / "cache" / "s1", Api(answers)))
+    assert (record.status, record.seeds_unresolved) == ("complete", ["W1", "10.1/abc"])
+    assert record.counts == {"unrequested": 2, "seed level 0": 1, "query level 0": 1, "new": 2}
+    assert sorted(candidates.load(project).candidates) == ["W10", "W3"]
+
+
 # ---------------------------------------------------------------- snowball rounds
 ROUNDS = {"depth": 2, "pages_per_query": 1, "parents_per_level": 2, "references_per_parent": 50, "citation_pages_per_parent": 1}
 ROUND_1 = {  # parents W10 and W20 (answered in another order); W60 found as a reference of W10 and a citation of W20
@@ -340,12 +361,19 @@ def decide(project: Path, keys: Sequence[str], screening: str, outcome: str = "i
         ledger = candidates.decide(project, ledger, key, decision)
 
 
-def screened(tmp_path: Path, project: Path, name: str, **changes: Any) -> Path:  # noqa: ANN401 - field values of any type
-    """Write a screening run folder whose apply completed: its plan, its journal and its published report, with changed fields."""
+def screened(tmp_path: Path, project: Path, name: str, search_run: str | None = "q1", **changes: Any) -> Path:  # noqa: ANN401 - field values of any type
+    """Write a screening run folder whose apply completed, scoped to the search run (None: unscoped): plan, journal, report, changed fields.
+
+    The scope pins the result digest the run's record holds now, none without a record.
+    """
     folder = tmp_path / "screenings" / name
     folder.mkdir(parents=True)
     report = "# Apply of review run\n"
-    plan_data = {"project": project.name, "items": "screening", "screening": {"criteria_sha256": criteria(project)}}
+    scope: dict[str, Any] = {"criteria_sha256": criteria(project)}
+    if search_run is not None:
+        result = run_record(project, search_run).result_sha256 if run_file(project, search_run).is_file() else None
+        scope |= {"search_run": search_run, "search_result_sha256": result}
+    plan_data = {"project": project.name, "items": "screening", "screening": scope}
     report_sha256 = hashlib.sha256(report.encode()).hexdigest()
     journal = {"project": str(project.resolve()), "run": name, "screening": True, "files": [], "report": {"sha256": report_sha256}}
     (folder / "run.yaml").write_text(yaml.safe_dump(plan_data | changes.get("plan", {})), encoding="utf-8")
@@ -421,13 +449,13 @@ def test_a_second_round_leaves_earlier_parents_out_and_a_third_exceeds_the_depth
         citations_url("W60"): page([]),
         citations_url("W100"): page([work(63, refs=[100])]),
     }
-    record = search.run_round(project, "s2", screened(tmp_path, project, "rq2"), client(tmp_path / "cache" / "s2", Api(answers)))
+    record = search.run_round(project, "s2", screened(tmp_path, project, "rq2", "s1"), client(tmp_path / "cache" / "s2", Api(answers)))
     assert record.snowball is not None
     assert (record.snowball.level, record.snowball.predecessor, record.snowball.parents, record.snowball.overflow) == (2, "s1", ["W60", "W100"], [])
     assert [(d.route, d.parent, d.level) for d in candidates.load(project).candidates["W63"].discoveries] == [("citation", "W100", 2)]
     decide(project, ["W63"], "rq3")
     with pytest.raises(ValueError, match="level 3, beyond the project's search depth 2"):
-        search.run_round(project, "s3", screened(tmp_path, project, "rq3"), client(tmp_path / "cache" / "s3", api))
+        search.run_round(project, "s3", screened(tmp_path, project, "rq3", "s2"), client(tmp_path / "cache" / "s3", api))
     assert (api.calls, (project / "candidates" / "runs" / "s3").exists()) == ([], False)
 
 
@@ -440,8 +468,48 @@ def test_a_round_without_parents_completes_with_no_request_and_ends_the_chain(tm
     assert record.snowball is not None
     assert (record.status, record.requests, record.snowball.parents, record.snowball.includes, api.calls) == ("complete", [], [], {}, [])
     with pytest.raises(ValueError, match="round s1 had no parent and ends the chain"):
-        search.run_round(project, "s2", screened(tmp_path, project, "rq2"), client(tmp_path / "cache" / "s2", api))
+        search.run_round(project, "s2", screened(tmp_path, project, "rq2", "s1"), client(tmp_path / "cache" / "s2", api))
     assert (api.calls, (project / "candidates" / "runs" / "s2").exists()) == ([], False)
+
+
+def test_a_round_follows_the_search_run_its_screening_scoped_beside_another_unfollowed_run(tmp_path: Path) -> None:
+    project = rounds_project(tmp_path)
+    search.run_search(project, "q2", plan([("Q1", "gamma")]), client(tmp_path / "cache" / "q2", Api({query_url("gamma", "*"): page([work(7)])})))
+    record = search.run_round(project, "s1", screened(tmp_path, project, "rq1", "q1"), client(tmp_path / "cache" / "s1", Api(ROUND_1)))
+    assert record.snowball is not None
+    assert (record.status, record.snowball.predecessor, record.snowball.parents) == ("complete", "q1", ["W10", "W20"])
+
+
+@pytest.mark.parametrize(
+    ("search_run", "match"),
+    [
+        (None, "screening run rq2 names no search run; screen again with --search-run <the predecessor run>"),
+        ("q9", "screening run rq2 screened search run q9, which is no complete search run"),
+        ("q1", "search run q1, which screening run rq2 screened, is followed by a round already"),
+    ],
+    ids=["unscoped", "unknown-run", "followed-run"],
+)
+def test_a_new_round_refuses_a_screening_that_scopes_no_complete_unfollowed_run(tmp_path: Path, search_run: str | None, match: str) -> None:
+    project = rounds_project(tmp_path)
+    search.run_round(project, "s1", screened(tmp_path, project, "rq1"), client(tmp_path / "cache" / "s1", Api(ROUND_1)))
+    decide(project, ["W60"], "rq2")
+    api = Api({})
+    with pytest.raises(ValueError, match=match):
+        search.run_round(project, "s2", screened(tmp_path, project, "rq2", search_run), client(tmp_path / "cache" / "s2", api))
+    assert (api.calls, (project / "candidates" / "runs" / "s2").exists()) == ([], False)
+
+
+def test_a_new_round_refuses_a_screening_of_another_result_of_its_search_run(tmp_path: Path) -> None:
+    project = make_project(tmp_path / "project", ROUNDS)
+    query = plan([("Q1", "alpha")])
+    search.run_search(project, "q1", query, client(tmp_path / "cache" / "q1", Api({query_url("alpha", "*"): page([])})))
+    rq1 = screened(tmp_path, project, "rq1")  # q1 has no hit, so its applied screening decided nothing
+    shutil.rmtree(run_file(project, "q1").parent)  # no discovery names q1, so the search captures it afresh
+    search.run_search(project, "q1", query, client(tmp_path / "fresh" / "q1", Api({query_url("alpha", "*"): page([work(10)])})))
+    kept, api = candidate_tree(project), Api({})
+    with pytest.raises(ValueError, match="screening run rq1 screened another result of search run q1; screen run q1 again with --search-run q1"):
+        search.run_round(project, "s1", rq1, client(tmp_path / "cache" / "s1", api))
+    assert (api.calls, candidate_tree(project)) == ([], kept)
 
 
 def test_a_repeat_of_a_round_keeps_its_pinned_parents_after_a_decision_changed(tmp_path: Path) -> None:
@@ -501,7 +569,7 @@ def test_an_unfinished_round_blocks_a_new_one_and_then_resumes(tmp_path: Path) -
     decide(project, ["W62"], "rq2")
     api = Api({})
     with pytest.raises(ValueError, match=r"round s1 of .* is unfinished"):
-        search.run_round(project, "s2", screened(tmp_path, project, "rq2"), client(tmp_path / "cache" / "s2", api))
+        search.run_round(project, "s2", screened(tmp_path, project, "rq2", "s1"), client(tmp_path / "cache" / "s2", api))
     assert api.calls == []
     rest = Api(ROUND_1)
     record = search.run_round(project, "s1", rq1, client(tmp_path / "cache" / "s1", rest))
@@ -535,7 +603,7 @@ def test_a_round_whose_chain_lost_its_query_run_record_is_refused_before_anythin
     project = rounds_project(tmp_path)
     search.run_round(project, "s1", screened(tmp_path, project, "rq1"), client(tmp_path / "cache" / "s1", Api(ROUND_1)))
     decide(project, ["W60"], "rq2")
-    rq2, cache = screened(tmp_path, project, "rq2"), tmp_path / "cache" / "s2"
+    rq2, cache = screened(tmp_path, project, "rq2", "s1"), tmp_path / "cache" / "s2"
     answers = {parents_url([60, 100]): page([work(60), work(100)]), citations_url("W60"): page([]), citations_url("W100"): page([])}
     if start == "resume":  # round s2 stopped at its last request
         with pytest.raises(http.SourceError, match="connection reset"):

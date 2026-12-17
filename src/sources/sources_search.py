@@ -6,18 +6,20 @@ Responsibilities:
     error lists every violation
   - Run a query run (`run_search`) under the project lock (`common.locks.hold_project`, refused while a review apply is
     pending recovery): the seeds by OpenAlex id or DOI and the query pages by cursor, all at level 0
-  - Run a snowball round (`run_round`) under the same lock after an applied screening: pin its predecessor, the
-    screening's apply evidence, the criteria digest, the current includes and the parents before the first request,
-    then read the parents' references (in batches) and citations (by cursor) at the predecessor's level plus one
+  - Run a snowball round (`run_round`) under the same lock after an applied screening: pin its predecessor (the search
+    run that screening scoped), the screening's apply evidence, the criteria digest, the current includes and the
+    parents before the first request, then read the parents' references (in batches) and citations (by cursor) at the
+    predecessor's level plus one
   - Record every hit in the candidate ledger with its route (`project_candidates.record`), the hits of a page before the
     next page is requested, and keep the run's record in `candidates/runs/<run>/`, each folder of that path synced into
     its parent first, existing ones too: a query run's `plan.yaml` before the first request, `run.yaml` with status
     `running` then and again with each request before a hit of its answer is recorded, at the end `complete` with the
     result digest (`result_sha256` of `run_discoveries`) or `stopped` with the reason of the `sources_http.SourceError`
     that ended it (re-raised once the record is written); an existing `run.yaml` pins its run (Notes: Replay)
-  - Give `sources_recall` the search's own checks of a chain: a run's result digest against the ledger (`check_result`),
-    a round's link to its pinned predecessor record (`pinned_predecessor`), the walk over both from a run back to its
-    query run (`check_chain`) and a round's pinned includes and parents against the ledger (`unpinned`)
+  - Give `sources_recall` and the screening the search's own checks of a chain: a run's record (`load_run`), its result
+    digest against the ledger (`check_result`), a round's link to its pinned predecessor record (`pinned_predecessor`),
+    the walk over both from a run back to its query run (`check_chain`) and a round's pinned includes and parents
+    against the ledger (`unpinned`)
   - Build the request client of a run (`run_client`): the cache folder `<cache>/<run>`, outside the project folder
 
 Design principles:
@@ -46,18 +48,25 @@ Notes:
   Rounds:
     a query run records level 0: the seeds (route `seed`) and the query hits (route `query`, rank = 1-based position
     across the pages of its query). A snowball round is a run of its own, started after the screening of its
-    predecessor's hits was applied; its level is the predecessor's plus one, at most `depth`. Its predecessor is the one
-    complete search run of the project that no round follows yet; another unfinished round, a screening another round
-    used, another number of such runs, a predecessor round without parents, a predecessor whose chain back to its query
-    run does not hold (`check_chain`: a run whose result digest the ledger's discoveries of that run no longer give, or a
-    record below it missing or other than the one its round pinned) and a screening criteria digest other than the
-    current one refuse a new round. Parents are the candidates whose latest decision under the current criteria
-    digest is `include`, without owner exclusions, candidates a work holds (`project_candidates.held`) and parents of an
-    earlier round, in OpenAlex id order (by number), at most `parents_per_level`; the rest is the overflow. An empty
-    parent set completes the round with no request and ends the chain.
+    predecessor's hits was applied; its level is the predecessor's plus one, at most `depth`. Its predecessor is the
+    search run that screening scoped (`screening.search_run`), which must be a complete search run of the project that
+    no round follows yet and whose record still holds the result digest that screening pinned
+    (`screening.search_result_sha256`); another unfinished round, a screening another round used, a screening without
+    `search_run` (screen again with `--search-run`), a scoped run without complete record or followed by a round, one
+    whose record holds another result (the run captured again under its id since: screen it again with
+    `--search-run`), a predecessor round without parents, a predecessor whose chain back to its query run does not hold
+    (`check_chain`: a run whose result digest the ledger's discoveries of that run no longer give, or a record below it
+    missing or other than the one its round pinned) and a screening criteria digest other than the current one refuse
+    a new round; a repeat or resume checks the screening by its pinned digests, which cover its `search_run` and its
+    result digest. Parents are the candidates whose latest decision under the current criteria digest is `include`,
+    without owner exclusions, candidates a work holds (`project_candidates.held`) and parents of an earlier round, in
+    OpenAlex id order (by number), at most `parents_per_level`; the rest is the overflow. An empty parent set completes
+    the round with no request and ends the chain.
   Screening evidence (written by `src/review`, read here as plain files of the screening run folder):
-    `run.yaml` (`review_model.RunPlan`, written by `review_run._settle`) with `items` `screening` and
-    `screening.criteria_sha256` the current criteria digest; `apply.journal.json` (written by `review_apply._stage`)
+    `run.yaml` (`review_model.RunPlan`, written by `review_run._settle`) with `items` `screening`,
+    `screening.criteria_sha256` the current criteria digest, `screening.search_run` the scoped search run (absent for
+    an unscoped screening, which starts no round) and `screening.search_result_sha256` that run's result digest at the
+    screening's first start; `apply.journal.json` (written by `review_apply._stage`)
     with `screening` true, `run` the folder's name, `project` the project's real path, `report.sha256` the sha256 of
     the published `apply_report.md` (written by `review_apply._complete` after every replacement) and the list `files`,
     whose entries name a staged payload `staged` (the candidate with the decision the apply appended) and its sha256
@@ -66,7 +75,9 @@ Notes:
     the round. A pending crash marker refuses through the project lock. A successful apply with no decision counts.
   Requests (all `GET https://api.openalex.org`):
     query `/works?search=…&per_page=100&select=…&cursor=…` (`*`, then `meta.next_cursor`), at most `pages_per_query`
-    pages; seed `/works/<W id>` or `/works/doi:<doi>` (a 404 is an unresolved seed); parents
+    pages; seed `/works/<W id>` or `/works/doi:<doi>` (a 404 is an unresolved seed, and so is an answer that is not the
+    requested work: another short id, or a DOI other than the seed after `project_schema.normalize_doi`, counted as
+    `unrequested` and not recorded, so a merged id answered under its canonical one is listed, never a stop); parents
     `/works?filter=openalex:W1|W2|…&per_page=50&select=id,referenced_works` in batches of 50; then per parent in order its references
     `/works?filter=openalex:W1|W2|…&per_page=50&select=…`, the first `references_per_parent` of its `referenced_works`
     in batches of 50, and its citations `/works?filter=cites:<W id>&sort=cited_by_count:desc&per_page=100&select=…&
@@ -419,9 +430,15 @@ class _Run:
         self.results.add((candidate.id, discovery))
 
     def seed(self, seed: str) -> None:
-        """Resolve a seed by OpenAlex id or DOI and record it; an unresolved one (404) is listed."""
-        data = self.get("seed", f"/works/{seed}" if re.fullmatch(schema.OPENALEX_ID_PATTERN, seed) else f"/works/doi:{seed}")
+        """Resolve a seed by OpenAlex id or DOI and record it; an unresolved one (404, or another work answered) is listed (Notes: Requests)."""
+        by_id = re.fullmatch(schema.OPENALEX_ID_PATTERN, seed) is not None
+        data = self.get("seed", f"/works/{seed}" if by_id else f"/works/doi:{seed}")
         if data is None:
+            self.unresolved.append(seed)
+            return
+        doi = _text(data.get("doi"))
+        if (openalex.short_id(data.get("id")) if by_id else doi and schema.normalize_doi(doi)) != seed:  # not the requested work
+            self.counts["unrequested"] += 1
             self.unresolved.append(seed)
             return
         self.hit(data, schema.Discovery(run=self.run, route="seed", level=0))
@@ -494,10 +511,21 @@ def _records(folder: Path) -> list[schema.SearchRun]:
     return [_record(path) for path in sorted((folder / candidates.FOLDER / candidates.RUNS).glob(f"*/{RUN_FILE}"))]
 
 
-def _screening(folder: Path, screening: Path) -> tuple[str, str, str, list[Any]]:
-    """Return the sha256 of a screening run's `run.yaml` and journal, its criteria digest and journal entries; refuse an incomplete apply.
+def load_run(folder: Path, run: str) -> schema.SearchRun:
+    """Return the record of a search run of the project, which names its own run (`_record`), refusing a malformed run id or a run without record."""
+    _check_run(run)
+    path = folder / candidates.FOLDER / candidates.RUNS / run / RUN_FILE
+    if not path.is_file():
+        msg = f"project {folder} has no search run {run}: {path} is missing"
+        raise ValueError(msg)
+    return _record(path)
 
-    Module Notes: Screening evidence.
+
+def _screening(folder: Path, screening: Path) -> tuple[str, str, str, list[Any], str | None, object]:
+    """Return the sha256 of a screening run's `run.yaml` and journal, its criteria digest, journal entries, scoped run and its result.
+
+    The scoped run is None for a screening without `--search-run`, its result the value the plan holds as the result
+    digest it screened (None without one); an incomplete apply is refused (module Notes: Screening evidence).
     """
     paths = [screening / name for name in SCREENING_FILES]
     if missing := [path.name for path in paths if not path.is_file()]:
@@ -510,6 +538,8 @@ def _screening(folder: Path, screening: Path) -> tuple[str, str, str, list[Any]]
         data = written = None
     pinned = data.get("screening") if isinstance(data, dict) and data.get("items") == "screening" else None
     criteria = pinned.get("criteria_sha256") if isinstance(pinned, dict) else None
+    scoped = pinned.get("search_run") if isinstance(pinned, dict) else None
+    result = pinned.get("search_result_sha256") if isinstance(pinned, dict) else None
     applied = (
         isinstance(written, dict)
         and written.get("screening") is True
@@ -521,7 +551,7 @@ def _screening(folder: Path, screening: Path) -> tuple[str, str, str, list[Any]]
     if not isinstance(criteria, str) or not applied or not isinstance(entries, list):
         msg = f"screening run {screening} holds no completed screening apply of {folder}: a screening plan, its journal for this project, its report"
         raise ValueError(msg)
-    return _sha256_bytes(plan), _sha256_bytes(journal), criteria, entries
+    return _sha256_bytes(plan), _sha256_bytes(journal), criteria, entries, scoped if isinstance(scoped, str) else None, result
 
 
 def _check_applied(screening: Path, entries: list[Any], ledger: candidates.Ledger) -> None:
@@ -552,12 +582,24 @@ def _pin(folder: Path, screening: Path, project: store.Project, ledger: candidat
             f" refused, remove its folder under {runs} and start the round under a new run id"
         )
         raise ValueError(msg)
-    followed = {pin.predecessor for pin in pins.values()}
-    tips = [(record, digest) for record in records if (digest := record.result_sha256) is not None and record.run not in followed]
-    if len(tips) != 1:
-        msg = f"a round follows the one complete search run of {folder} that no round follows yet, found {[record.run for record, _ in tips]}"
+    name = screening.resolve().name
+    if used := [run for run, pin in pins.items() if pin.screening == name]:
+        msg = f"screening run {name} started round {used[0]} already; a new round follows a new screening"
         raise ValueError(msg)
-    (predecessor, digest), name = tips[0], screening.resolve().name
+    plan_sha256, apply_sha256, screened, entries, scoped, result = _screening(folder, screening)
+    if scoped is None:
+        msg = f"screening run {name} names no search run; screen again with --search-run <the predecessor run> before a new round"
+        raise ValueError(msg)
+    predecessor = next((record for record in records if record.run == scoped), None)
+    if predecessor is None or (digest := predecessor.result_sha256) is None:
+        msg = f"screening run {name} screened search run {scoped}, which is no complete search run of {folder}"
+        raise ValueError(msg)
+    if digest != result:  # the run's record holds another result than the one screened: a capture under its id since then
+        msg = f"screening run {name} screened another result of search run {scoped}; screen run {scoped} again with --search-run {scoped}"
+        raise ValueError(msg)
+    if scoped in {pin.predecessor for pin in pins.values()}:
+        msg = f"search run {scoped}, which screening run {name} screened, is followed by a round already; no second round follows it"
+        raise ValueError(msg)
     check_chain(folder, predecessor, ledger)
     if predecessor.snowball is not None and not predecessor.snowball.parents:
         msg = f"round {predecessor.run} had no parent and ends the chain of {folder}; no round follows it"
@@ -566,10 +608,6 @@ def _pin(folder: Path, screening: Path, project: store.Project, ledger: candidat
     if level > project.settings.search.depth:
         msg = f"a round after run {predecessor.run} would be level {level}, beyond the project's search depth {project.settings.search.depth}"
         raise ValueError(msg)
-    if used := [run for run, pin in pins.items() if pin.screening == name]:
-        msg = f"screening run {name} started round {used[0]} already; a new round follows a new screening"
-        raise ValueError(msg)
-    plan_sha256, apply_sha256, screened, entries = _screening(folder, screening)
     criteria = candidates.criteria_sha256(project.settings)
     if screened != criteria:
         msg = f"screening run {name} screened under criteria {screened}, the current ones are {criteria}; screen again before a new round"
@@ -808,7 +846,8 @@ def run_round(folder: Path, run: str, screening: Path, client: http.JsonClient) 
     run : str
         Run id (`schema.SEARCH_RUN_PATTERN`) of the round, the folder `candidates/runs/<run>/` and every discovery's run.
     screening : Path
-        The screening run folder whose apply decided the includes; a repeat names the one its record pins.
+        The screening run folder whose apply decided the includes, scoped to the predecessor (`--search-run`); a repeat
+        names the one its record pins.
     client : http.JsonClient
         The request client; its cache folder decides between replay and a fresh capture.
 
@@ -826,11 +865,12 @@ def run_round(folder: Path, run: str, screening: Path, client: http.JsonClient) 
         a predecessor record other than the pinned one or whose result the ledger no longer gives (`pinned_predecessor`),
         a link below it back to the query run that does not hold so (`check_chain`), or includes and parents the ledger
         no longer gives (`unpinned`), or it does not reproduce its requests and answers or the ledger's discoveries of
-        the run, as `run_search`; for a new round, if another round is unfinished, not exactly one complete run is left
-        to follow, that run is a round without parents or one whose chain back to its query run does not hold
-        (`check_chain`), the level would exceed the depth, the screening started a round already,
-        holds no completed apply of this project or one whose decisions the ledger no longer holds (module Notes:
-        Screening evidence) or screened under other criteria than the current ones.
+        the run, as `run_search`; for a new round, if another round is unfinished, the screening started a round
+        already, holds no completed apply of this project or one whose decisions the ledger no longer holds (module
+        Notes: Screening evidence), names no search run, or names one without complete record, whose record holds
+        another result digest than the screening pinned, or followed by a round already, that run is a round without
+        parents or one whose chain back to its query run does not hold (`check_chain`), the level would exceed the
+        depth, or the screening screened under other criteria than the current ones.
     common.locks.LockError
         As `run_search`.
     http.SourceError

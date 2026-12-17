@@ -140,12 +140,13 @@ def screening(folder: Path, name: str) -> Path:
     return folder.parent / f"{folder.name}-screenings" / name
 
 
-def screened(folder: Path, name: str) -> Path:
-    """Write the folder of a screening run of the project whose apply completed: the plan, journal and report a round reads."""
+def screened(folder: Path, name: str, search_run: str) -> Path:
+    """Write a screening run of the search run as its record is now, whose apply completed: the plan, journal and report a round reads."""
     path = screening(folder, name)
     path.mkdir(parents=True)
     report = "# Apply of review run\n"
-    plan = {"project": folder.name, "items": "screening", "screening": {"criteria_sha256": criteria()}}
+    scope = {"criteria_sha256": criteria(), "search_run": search_run, "search_result_sha256": digest(folder, search_run)}
+    plan = {"project": folder.name, "items": "screening", "screening": scope}
     report_sha256 = hashlib.sha256(report.encode()).hexdigest()
     journal = {"project": str(folder.resolve()), "run": name, "screening": True, "files": [], "report": {"sha256": report_sha256}}
     (path / "run.yaml").write_text(yaml.safe_dump(plan), encoding="utf-8")
@@ -179,7 +180,7 @@ def make_search(folder: Path, hits: Sequence[tuple[str, str | None, str, str]], 
         lookup = works_url([parent], search.PARENT_SELECT)
         api = Api({lookup: [answer(parent, None, "Parent", numbers)], works_url(numbers, search.SELECT): works}, fail=lookup if stopped else None)
         with pytest.raises(http.SourceError) if stopped else contextlib.nullcontext():
-            search.run_round(folder, run, screened(folder, f"rq{level}"), client(folder, run, api))
+            search.run_round(folder, run, screened(folder, f"rq{level}", chain[level - 1]), client(folder, run, api))
     for run in dict.fromkeys(at for *_, at in hits if at not in chain):  # the runs outside the chain, after it
         works = [answer(int(key[1:]), doi, title) for key, doi, title, at in hits if at == run]
         search.run_search(folder, run, PLAN, client(folder, run, Api({QUERY_URL: works})))
@@ -349,15 +350,15 @@ def test_a_predecessor_record_restored_to_an_older_copy_of_its_id_level_and_dige
 
     decide("W8", "exclude", "rq1")
     decide("W9", "exclude", "rq1")
-    search.run_round(folder, "r1", screened(folder, "rq1"), client(folder, "r1", Api({})))  # no include, so no parent: the chain ends
+    search.run_round(folder, "r1", screened(folder, "rq1", "r0"), client(folder, "r1", Api({})))  # no include, so no parent: the chain ends
     older = run_path(folder, "r1").read_bytes()
     shutil.rmtree(run_path(folder, "r1").parent)  # no discovery names round r1, so its id starts afresh
     decide("W9", "include", "rq2")
     lookup = {works_url([9], search.PARENT_SELECT): [answer(9, None, "Nine")]}  # W9 references nothing: again no discovery
-    search.run_round(folder, "r1", screened(folder, "rq2"), client(folder, "r1", Api(lookup)))
+    search.run_round(folder, "r1", screened(folder, "rq2", "r0"), client(folder, "r1", Api(lookup)))
     decide("W8", "include", "rq3")
     pages = {works_url([8], search.PARENT_SELECT): [answer(8, None, "Eight", [1])], works_url([1], search.SELECT): [answer(1, None, "Found")]}
-    search.run_round(folder, "r2", screened(folder, "rq3"), client(folder, "r2", Api(pages)))
+    search.run_round(folder, "r2", screened(folder, "rq3", "r1"), client(folder, "r2", Api(pages)))
     run_path(folder, "r1").write_bytes(older)  # round r1 again at level 1 with the empty result's digest, but without parent
     match = "run r2 pins predecessor run r1 by its record and result digest"
     with pytest.raises(ValueError, match=match):

@@ -1,11 +1,12 @@
 """Runner of a review run: every group driven through its stages by agent calls, resumable after any interruption.
 
 Responsibilities:
-  - Plan a run once in `run.yaml` (the project, the group size, groups `g001`, `g002`, ... of at most four works, the
-    first start's models, the pass: statements or metadata), never rewritten; refuse a later start whose plan differs
-    in anything but its models, a first plan in a run folder that holds a group, and a group folder that is no group
-    of the plan, a planned one that is no real directory (a symbolic link), or one that holds other works, another work
-    order or another recorded pass (`review_apply.unplanned`), all before anything moves
+  - Plan a run once in `run.yaml` (the project, the group size, groups `g001`, `g002`, ... of at most four works, by
+    default four, in a screening run of at most twenty candidates, by default ten, the first start's models and the
+    pass), never rewritten; refuse a later start whose plan differs in anything but its models, a first plan in a run
+    folder that holds a group, and a group folder that is no group of the plan, a planned one that is no real directory
+    (a symbolic link), or one that holds other works, another work order or another recorded pass
+    (`review_apply.unplanned`), all before anything moves
   - Let a resume name other models: they apply to every group whose worker stage is not recorded, whose folder holding
     other models is moved aside whole and prepared again with them; a group whose worker stage is recorded keeps the
     models of its `models.yaml`, which every call of the group runs once that file is found to be the one its worker
@@ -13,11 +14,12 @@ Responsibilities:
     every group folder
   - Answer the worker stage of a metadata group without any item locally with an empty answer, so it finishes without
     an agent call; list each work's version in the report of a metadata run
-  - Select the candidates of a screening run once and pin the selection in its plan (module notes); refuse a resume
+  - Select the candidates of a screening run once, optionally only one search run's hits by support, and pin the
+    selection in its plan (module notes); refuse a resume
     with other selection arguments and a planned candidate whose manifest changed, before any launch, again before its
     group is prepared and before each call of its group, whose prepared task is then checked as its ingest will check
-    it (`review_stages.verify_task`); report each candidate's decision or stopped group, the candidates awaiting an
-    abstract and the named ones skipped
+    it (`review_stages.verify_task`); report each candidate's decision or stopped group (with the support its plan
+    pinned in a run scoped to a search run), the candidates awaiting an abstract and the named ones skipped
   - Drive each group from its files alone: prepare a stage, call its agent, publish the final message as its answer,
     ingest it and finish the group; move a gated file without record and a refused answer, with its reason, aside
     before a retry
@@ -103,9 +105,15 @@ Notes:
   current criteria digest; `rescreen=True` drops only that last filter, named ids are taken exactly in their order (an
   unknown or repeated one refuses, an excluded or held one is listed as skipped). A selected candidate awaiting its
   abstract (`review_manifest.awaiting`) gets no unit and no call; the others form the groups in ledger (id) or named
-  order. A project without inclusion criterion refuses before anything is planned. A start in a run folder that holds
-  `run.yaml` makes no selection: the stored plan drives, and under the run's lock the start must repeat its project
-  folder name, group size, policy and named ids in order.
+  order. A project without inclusion criterion refuses before anything is planned. `search_run` Q (default or
+  `rescreen=True` only) keeps only the candidates holding a discovery of run Q, which must be a complete search run of
+  the project whose chain holds (`sources_search.load_run`, `sources_search.check_chain`), and orders them by their
+  support in Q, the number of distinct parents among their discoveries of Q (0 for a query or seed hit), most first,
+  ties in ledger order; the planned groups are the record of that order. Such a plan pins Q's result digest, which a
+  round after the screening requires Q's record to hold still, and each planned candidate's support, which the report
+  names as pinned (a later discovery changes no reported support). A start in a run folder that holds `run.yaml`
+  makes no selection and no check of Q: the stored plan drives, and under the run's lock the start must repeat its
+  project folder name, group size, policy, named ids in order and search run.
 
 """
 
@@ -138,6 +146,7 @@ from src.extraction import extraction_inputs as inputs
 from src.project import project_candidates as candidates
 from src.project import project_schema as schema
 from src.project import project_store as store
+from src.sources import sources_search as search
 
 from . import review_apply, review_manifest
 from . import review_model as model
@@ -146,7 +155,9 @@ from . import review_stages as stages
 PROPOSALS = "identification_proposals.yaml"
 REPORT = "report.md"
 SUPERSEDED = ".superseded-"  # `<run>/.superseded-<group>.<n>/`: a group folder moved aside for other models, hidden so no group
-MAX_GROUP_SIZE = 4
+MAX_GROUP_SIZE = 4  # also the default of the statements and metadata passes
+MAX_SCREENING_GROUP_SIZE = 20  # a screening unit is short: a title and an abstract
+SCREENING_GROUP_SIZE = 10  # the default of a screening run
 ROLES: tuple[model.Role, ...] = ("worker", "checker", "arbiter")
 DEFAULT_MODELS: Mapping[str, model.ModelConfig] = MappingProxyType(
     {
@@ -292,8 +303,13 @@ def _policy(rescreen: _Rescreen) -> tuple[Literal["default", "all", "named"], li
     return ("all" if rescreen else "default", []) if isinstance(rescreen, bool) else ("named", list(rescreen))
 
 
-def _selection(project: Path, loaded: store.Project, rescreen: _Rescreen) -> tuple[list[str], model.ScreeningPlan]:
-    """Return the candidates a first screening start plans, in ledger or named order, and the selection it pins (module notes)."""
+def _support(candidate: schema.Candidate, run: str) -> int:
+    """Return how many includes support a candidate in a search run: the distinct parents of its discoveries of the run (0 for query or seed)."""
+    return len({found.parent for found in candidate.discoveries if found.run == run and found.parent is not None})
+
+
+def _selection(project: Path, loaded: store.Project, rescreen: _Rescreen, search_run: str | None) -> tuple[list[str], model.ScreeningPlan]:
+    """Return the candidates a first screening start plans, in ledger, support or named order, and the selection it pins (module notes)."""
     settings, ledger = loaded.settings, candidates.load(project)
     if not settings.inclusion_criteria:
         msg = f"{project / 'project.yaml'} names no inclusion criterion; a screening run needs at least one"
@@ -304,6 +320,15 @@ def _selection(project: Path, loaded: store.Project, rescreen: _Rescreen) -> tup
     if policy == "named" and (not ids or unknown or len(set(ids)) != len(ids)):
         msg = f"--rescreen names distinct candidates of the ledger: given {ids}, unknown {unknown}"
         raise ValueError(msg)
+    result: str | None = None  # the scoped run's result digest, which a round after this screening requires its record to hold still
+    if search_run is not None:  # the run's hits alone, the most supported first, ties in ledger order (a stable sort)
+        if (record := search.load_run(project, search_run)).status != "complete":
+            msg = f"search run {search_run} of {project} is {record.status}; a screening scopes a complete search run"
+            raise ValueError(msg)
+        search.check_chain(project, record, ledger)
+        result = record.result_sha256
+        hits = [key for key in ids if any(found.run == search_run for found in ledger.candidates[key].discoveries)]
+        ids = sorted(hits, key=lambda key: -_support(ledger.candidates[key], search_run))
     digest, excluded = candidates.criteria_sha256(settings), {exclusion.candidate for exclusion in ledger.exclusions}
     keys: list[str] = []
     awaiting: dict[str, str] = {}
@@ -319,20 +344,38 @@ def _selection(project: Path, loaded: store.Project, rescreen: _Rescreen) -> tup
         elif why is None and not decided:
             keys.append(key)
     manifests = {key: review_manifest.manifest_sha256(review_manifest.build_screening_manifest(ledger.candidates[key], settings)) for key in keys}
-    return keys, model.ScreeningPlan(policy=policy, named=named, criteria_sha256=digest, awaiting=awaiting, skipped=skipped, manifests=manifests)
+    support = None if search_run is None else {key: _support(ledger.candidates[key], search_run) for key in keys}
+    return keys, model.ScreeningPlan(
+        policy=policy,
+        named=named,
+        criteria_sha256=digest,
+        awaiting=awaiting,
+        skipped=skipped,
+        manifests=manifests,
+        search_run=search_run,
+        search_result_sha256=result,
+        support=support,
+    )
 
 
 def _plan(  # noqa: PLR0913 - the run's project, works or selection, grouping, models and pass
-    project: Path, works: Sequence[str] | None, group_size: int, models: model.Models, items: model.ItemMode, rescreen: _Rescreen
+    project: Path,
+    works: Sequence[str] | None,
+    group_size: int,
+    models: model.Models,
+    items: model.ItemMode,
+    rescreen: _Rescreen,
+    search_run: str | None,
 ) -> model.RunPlan:
     """Return the plan of the given works (all of the project in key order when None) in groups of at most `group_size`.
 
-    A screening plan selects its candidates instead (`_selection`, by `rescreen`: the named ids, or with True all).
+    A screening plan selects its candidates instead (`_selection`, by `rescreen`: the named ids, or with True all; by
+    `search_run`: that run's hits alone).
     """
     loaded = store.load_project(project)
     pinned = None
     if items == "screening":
-        keys, pinned = _selection(project, loaded, rescreen)
+        keys, pinned = _selection(project, loaded, rescreen, search_run)
     else:
         keys = list(loaded.works) if works is None else list(works)
         unknown = [key for key in keys if key not in loaded.works]
@@ -364,13 +407,13 @@ def _models(folder: Path) -> model.Models:
     return model.Models.model_validate(store.read_yaml(folder / "models.yaml"))
 
 
-def _settle(run: Path, plan: model.RunPlan | None, selection: tuple[str, int, str, list[str]]) -> model.RunPlan:
+def _settle(run: Path, plan: model.RunPlan | None, selection: tuple[str, int, str, list[str], str | None]) -> model.RunPlan:
     """Write `run.yaml` on the first start, into a run folder without group; refuse another plan and a group that is not its plan's.
 
     The models are not compared, and the stored plan keeps the first start's: a later start may name others (module
-    responsibilities). A screening start keeps the stored plan, whose project folder name, group size, policy and named
-    ids (`selection`) it must repeat; one that found the plan before the lock made no selection (`plan` None). Returns
-    the plan the start drives.
+    responsibilities). A screening start keeps the stored plan, whose project folder name, group size, policy, named
+    ids and search run (`selection`) it must repeat; one that found the plan before the lock made no selection (`plan`
+    None). Returns the plan the start drives.
     """
     path, found = run / model.PLAN, review_apply.groups(run)
     if not os.path.lexists(path):
@@ -384,8 +427,9 @@ def _settle(run: Path, plan: model.RunPlan | None, selection: tuple[str, int, st
         return plan
     stored = model.RunPlan.model_validate(store.read_yaml(path))
     if (plan is None or plan.screening is not None) and stored.screening is not None:  # the selection pinned at the first start
-        if (stored.project, stored.group_size, stored.screening.policy, stored.screening.named) != selection:
-            msg = f"{path} plans another project, group size or selection than this start; a screening run keeps its selection"
+        pinned = stored.screening
+        if (stored.project, stored.group_size, pinned.policy, pinned.named, pinned.search_run) != selection:
+            msg = f"{path} plans another project, group size, selection or search run than this start; a screening run keeps its selection"
             raise ValueError(msg)
         plan = stored
     elif plan is None or stored.model_copy(update={"models": plan.models}) != plan:
@@ -837,13 +881,18 @@ def _report(  # noqa: PLR0913 - the run's name and the five parts it reports
 
 
 def _screening_report(outcomes: Sequence[model.GroupOutcome], pinned: model.ScreeningPlan, stopped: Sequence[_Group]) -> str:
-    """Return the screening sections: each candidate's state, outcome and reasons or its stopped group, then the awaiting and the skipped ones."""
-    lines = ["", f"## Screening decisions (selection {pinned.policy}; only accepted include and exclude are applied)", ""]
+    """Return the screening sections: each candidate's state, outcome and reasons or its stopped group, then the awaiting and the skipped ones.
+
+    A run scoped to a search run names each candidate's support in that run as its plan pinned it.
+    """
+    supported = {key: f" (support {count})" for key, count in (pinned.support or {}).items()}
+    scope = "" if pinned.search_run is None else f", search run {pinned.search_run} by support"
+    lines = ["", f"## Screening decisions (selection {pinned.policy}{scope}; only accepted include and exclude are applied)", ""]
     for entry in (entry for outcome in outcomes for entry in outcome.items):
         value = None if entry.value is None else model.ScreeningValue.model_validate(entry.value)
         decided = "" if value is None else f" {value.outcome}" + "".join(f"; criterion {reason.criterion}: {reason.text}" for reason in value.reasons)
-        lines.append(f"- {entry.work}: {entry.state}{decided}" + "".join(f"; {reason}" for reason in entry.reasons))
-    lines += [f"- {key}: undecided, group {group.name} stopped: {group.reason}" for group in stopped for key in group.works]
+        lines.append(f"- {entry.work}{supported.get(entry.work, '')}: {entry.state}{decided}" + "".join(f"; {reason}" for reason in entry.reasons))
+    lines += [f"- {key}{supported.get(key, '')}: undecided, group {group.name} stopped: {group.reason}" for group in stopped for key in group.works]
     lines += ["", "## Awaiting an abstract (no unit, no call)", "", *([f"- {key}: {title}" for key, title in pinned.awaiting.items()] or ["none"])]
     lines += ["", "## Named candidates skipped", "", *([f"- {key}: {why}" for key, why in pinned.skipped.items()] or ["none"])]
     return "\n".join(lines) + "\n"
@@ -856,7 +905,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     cache: Path,
     *,
     works: Sequence[str] | None = None,
-    group_size: int = MAX_GROUP_SIZE,
+    group_size: int | None = None,
     parallel: int = 2,
     attempts: int = 2,
     timeout_min: float = 60,
@@ -864,6 +913,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     launcher: Launcher = launch,
     items: model.ItemMode = "statements",
     rescreen: _Rescreen = False,
+    search_run: str | None = None,
 ) -> RunResult:
     """Run or resume a review run: every group through its stages, then its identification proposals and report.
 
@@ -878,8 +928,9 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         Existing page-text cache folder outside the project.
     works : Sequence[str] | None
         The work keys in group order; None reviews every work of the project in key order.
-    group_size : int
-        At most this many works per group, 1 to `MAX_GROUP_SIZE`.
+    group_size : int | None
+        At most this many works per group, 1 to `MAX_GROUP_SIZE` (a screening run: 1 to `MAX_SCREENING_GROUP_SIZE`);
+        None takes the pass's default, `MAX_GROUP_SIZE` (a screening run: `SCREENING_GROUP_SIZE`).
     parallel : int
         At most this many agent calls at once; the stages of a group run in order.
     attempts : int
@@ -901,6 +952,10 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         The selection of a screening run, pinned in its plan: False the default, True every candidate (`--rescreen-all`),
         else exactly the named candidate ids in their order (`--rescreen`); only a screening run takes another than False.
         A start in a run folder whose plan exists makes no selection and must name the pinned one.
+    search_run : str | None
+        A screening run's scope, pinned in its plan (`--search-run`) with that run's result digest and each planned
+        candidate's support: only that complete search run's hits, the most supported first (module notes); never with
+        named candidates. A resume must name the pinned one.
 
     Returns
     -------
@@ -914,9 +969,11 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         outside `common.locks.LOCAL_TYPES`, or a start, apply or recover of the run that holds its mutex.
     ValueError
         Before anything runs: a bound out of range, a run or cache folder inside the project, an unknown model id, works
-        that are not distinct works of the project, `works` with or `rescreen` without the screening pass, a screening
-        project without inclusion criterion or a `rescreen` naming no, an unknown or a repeated candidate (a first start
-        only), a screening `run.yaml` of another project, group size or selection, or a planned candidate whose manifest
+        that are not distinct works of the project, `works` with or `rescreen` or `search_run` without the screening
+        pass, `search_run` with named candidates, a screening project without inclusion criterion, a `rescreen` naming
+        no, an unknown or a repeated candidate, or a `search_run` that is no complete search run of the project whose
+        chain holds (`sources_search.check_chain`; these a first start only), a screening `run.yaml` of another project,
+        group size, selection or search run, or a planned candidate whose manifest
         differs from the digest the plan pinned (checked again before each group is prepared and before each of its
         calls, its prepared task then checked as its ingest checks it, `review_stages.verify_task`), a `run.yaml` that is no
         `review_model.RunPlan` (a group named twice included) or of another plan (its models aside), a first plan in a
@@ -940,12 +997,18 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         msg = "a start runs on the main thread only: its signal handlers and file writes need it"
         raise RuntimeError(msg)
     project, run, cache = project.resolve(), run.resolve(), cache.resolve()
-    if not (1 <= group_size <= MAX_GROUP_SIZE and parallel >= 1 and attempts >= 1 and math.isfinite(timeout_min) and timeout_min > 0):
-        given = f"{group_size}, {parallel}, {attempts}, {timeout_min}"
-        msg = f"group size 1 to {MAX_GROUP_SIZE}, parallel and attempts at least 1 and a positive time limit: given {given}"
+    screening = items == "screening"
+    size, bound = (SCREENING_GROUP_SIZE, MAX_SCREENING_GROUP_SIZE) if screening else (MAX_GROUP_SIZE, MAX_GROUP_SIZE)
+    size = size if group_size is None else group_size
+    if not (1 <= size <= bound and parallel >= 1 and attempts >= 1 and math.isfinite(timeout_min) and timeout_min > 0):
+        given = f"{size}, {parallel}, {attempts}, {timeout_min}"
+        msg = f"group size 1 to {bound}, parallel and attempts at least 1 and a positive time limit: given {given}"
         raise ValueError(msg)
-    if (items == "screening" and works is not None) or (items != "screening" and rescreen is not False):
-        msg = "a screening run selects candidates (default, --rescreen-all or --rescreen), never works; only it selects candidates"
+    if (screening and works is not None) or (not screening and (rescreen is not False or search_run is not None)):
+        msg = "a screening run selects candidates (default, --rescreen-all, --rescreen, --search-run), never works; only it selects candidates"
+        raise ValueError(msg)
+    if search_run is not None and not isinstance(rescreen, bool):
+        msg = "--search-run scopes the default or the --rescreen-all selection, never the named candidates of --rescreen"
         raise ValueError(msg)
     inputs.refuse_inside(project, run=run, cache=cache)
     configs = model.Models.model_validate({role: models[role] for role in ROLES})
@@ -953,11 +1016,11 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     if unknown:
         msg = f"model ids must start with claude- or gpt-: {unknown}"
         raise ValueError(msg)
-    resumed = items == "screening" and os.path.lexists(run / model.PLAN)  # its stored plan drives: no selection now
-    plan = None if resumed else _plan(project, works, group_size, configs, items, rescreen)
+    resumed = screening and os.path.lexists(run / model.PLAN)  # its stored plan drives: no selection now, nor a check of its search run
+    plan = None if resumed else _plan(project, works, size, configs, items, rescreen, search_run)
     run.mkdir(parents=True, exist_ok=True)
     with review_apply.hold_run(run), _signals():
-        plan = _settle(run, plan, (project.name, group_size, *_policy(rescreen)))
+        plan = _settle(run, plan, (project.name, size, *_policy(rescreen), search_run))
         _pinned(project, plan, [key for planned in plan.groups for key in planned.works])  # before any launch
         groups = [_Group(planned.name, list(planned.works)) for planned in plan.groups]
         by_role: dict[str, model.ModelConfig] = {role: getattr(configs, role) for role in ROLES}

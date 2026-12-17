@@ -695,7 +695,11 @@ class ScreeningPlan(_Strict):
 
     `policy` is `default` (no decision under the current criteria), `all` (`--rescreen-all`) or `named` (`--rescreen`,
     the ids in `named` order); `awaiting` the otherwise selected candidates without abstract (id: title), `skipped` the
-    named ones excluded by the owner or held by a work (id: why), `manifests` the sha256 of every planned unit's manifest.
+    named ones excluded by the owner or held by a work (id: why), `manifests` the sha256 of every planned unit's manifest;
+    `search_run` the search run whose hits alone were selected (`--search-run`), with `search_result_sha256` its result
+    digest at the first start, which a round after the screening requires that run's record to hold still
+    (`sources_search`), and `support` every planned unit's support in it, which the report names; the runner sets the
+    three together, and each is left out of the file when None.
     """
 
     policy: Literal["default", "all", "named"]
@@ -704,6 +708,9 @@ class ScreeningPlan(_Strict):
     awaiting: dict[str, str]
     skipped: dict[str, str]
     manifests: dict[str, schema.Sha256]
+    search_run: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    search_result_sha256: schema.Sha256 | None = Field(default=None, exclude_if=lambda value: value is None)
+    support: dict[str, Annotated[int, Field(ge=0)]] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RunPlan(_Strict):
