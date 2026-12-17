@@ -2,7 +2,8 @@
 
 Responsibilities:
   - Call `build_xlsx` of `src.outputs.outputs_xlsx` for one project folder, its page-text cache and a new output path
-  - Print the rows per sheet and the number of marked (not checked) cells
+  - Print the rows per sheet, each work whose bibliography is not checked with the reason, and the number of marked (not
+    checked) cells
 
 Design principles:
   - Thin orchestration: the sheets and their marking live in `src.outputs`; the file is published atomically and never replaces one
@@ -37,7 +38,9 @@ def main() -> None:
     summary = outputs.xlsx.build_xlsx(args.project, args.out, args.cache)
     for sheet, rows in summary.rows.items():
         print(f"{sheet}: {rows} rows")
-    print(f"marked cells: {summary.marked_cells}; workbook {args.out}")
+    for key, problem in summary.unchecked_bibliographies.items():
+        print(f"bibliography unchecked\t{key}\t{problem}")
+    print(f"marked cells: {summary.marked_cells}; unchecked bibliographies: {len(summary.unchecked_bibliographies)}; workbook {args.out}")
 
 
 if __name__ == "__main__":

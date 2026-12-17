@@ -10,6 +10,9 @@ Responsibilities:
     and an uncovered alternative listed as not reviewed
   - Check that a resource naming the work lists its alternatives no item of any work covers as not reviewed, but not
     one under another work's link nor a proposal naming another work
+  - Check that the metadata pass gives a work in scope its one `metadata.bibliography` item with the four current
+    values, keeps every scope reason and the identity item, and lists nothing as not reviewed; that it offers no
+    identity item for a PDF whose text stands only beyond the pages its task shows, while the statement pass does
   - Check that an out-of-scope work lists as not reviewed what its in-scope manifest would account for: its own
     alternative, one under a resource's `described_by` naming it, a resource proposal naming it and an alternative under
     no item path, while the in-scope manifest of the other work the resource names keeps only its own share
@@ -35,6 +38,7 @@ from src.review import review_manifest as manifest
 
 ALPHA, BETA, GAMMA = "2020_Alpha_Network", "2021_Beta_Contact", "2019_Gamma_Flow"
 DELTA, EPSILON, ZETA, ETA = "2018_Delta_Rig", "2017_Epsilon_Text", "2016_Zeta_Scan", "2015_Eta_Survey"
+KAPPA, MU = "2003_Kappa_Lattice", "2022_Mu_Surrogates"  # the works of the metadata pass
 PAGES: dict[str, tuple[str, ...]] = {
     ALPHA: (
         "Graph network for granular flow. Ada Alpha. The model conserves the total mass of all particles exactly.",
@@ -45,8 +49,20 @@ PAGES: dict[str, tuple[str, ...]] = {
     EPSILON: ("Some unidentified paper title with several words. Eve Epsilon.", "The second page describes the method in detail."),
     ZETA: (" ", "\n"),
     ETA: ("A survey without its own title here. Eta Author.", "Methods in detail.", "References: Eta, Survey of granular surrogates."),
+    KAPPA: (  # a published version's title page in capitals, with the publication and the submission year
+        "Journal of Lattice Studies 12 (2004) 1-9\nLATTICE MODELS OF GRANULAR FLOW: A REVIEW\nKarl Kappa1, Lena Lambda2 and Mia Mu*\n"
+        "1 Lattice Institute, 2 Flow Laboratory\nPublished online 12 March 2004, received 3 May 2003.\nAbstract. Lattice models "
+        "resolve granular flow on a grid.",
+        "Lattice models are reviewed in the second section of this paper.",
+        "References: Older lattice work from 1999.",
+    ),
+    MU: (  # a preprint whose byline spells an identified author with an umlaut
+        "Preprint, not peer reviewed.\nSurrogates for Granular Mixing\nMiriam Müller1, Maximilian Moser2\n1 Mixing Lab\n"
+        "Abstract. We learn surrogates of granular mixing.",
+        "Second page of the preprint.",
+    ),
 }
-SHA = {key: f"{index:x}" * 64 for index, key in enumerate((ALPHA, BETA, DELTA, EPSILON, ZETA, ETA), start=1)}
+SHA = {key: f"{index:x}" * 64 for index, key in enumerate((ALPHA, BETA, DELTA, EPSILON, ZETA, ETA, KAPPA, MU), start=1)}
 BINDING = schema.EvidenceBinding(pdf_sha256=SHA[ALPHA], pages_sha256="f" * 64, extractor="text-range/1 pypdfium2/1")
 GRAPH = {"artifact": "graph", "ref": "legacy"}
 UNVERIFIED = {"status": "unverified", "source": GRAPH}
@@ -83,6 +99,12 @@ def _work(key: str, title: str, author: str, *, identified: bool = True, pdf: bo
     if identified:
         metadata["identified_from"] = {"artifact": "openalex", "ref": "W1"}
     return {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": False}, "display": {"title": key}, **fields}
+
+
+def _metadata(work: dict[str, Any], **fields: object) -> dict[str, Any]:
+    """Return the work data with metadata fields replaced."""
+    work["metadata"] |= fields
+    return work
 
 
 def _implementation(legacy_id: str, *, transfer: bool) -> dict[str, Any]:
@@ -148,6 +170,13 @@ def build_project() -> store.Project:
         _work(EPSILON, "Epsilon text", "Eve Epsilon", identified=False),
         _work(ZETA, "Zeta scan", "Zoe Zeta"),
         _work(ETA, "Survey of granular surrogates", "Eta Author"),
+        _metadata(_work(KAPPA, "Lattice models of granular flow", "Karl Kappa"), year=2003, citation_label="Kappa (2003)"),
+        _metadata(
+            _work(MU, "Surrogates for granular mixing", "Miriam Muller"),
+            authors=["Miriam Muller", "Maximilian Moser"],
+            year=2022,
+            citation_label="Muller, Moser (2022)",
+        ),
     ]
     taxonomy = store.Taxonomy(
         guiding_questions=(schema.GuidingQuestion(id="Q1", name="How to keep mass?", task="Keep mass", description="d"),),
@@ -166,21 +195,38 @@ def build_project() -> store.Project:
 PROJECT = build_project()
 
 
-@pytest.mark.parametrize(
-    ("key", "given", "reason", "items"),
-    [
-        (GAMMA, None, "no PDF", []),
-        (DELTA, None, "PDF not filed", []),
-        (EPSILON, EPSILON, "not identified", ["identity"]),
-        (EPSILON, ZETA, "not identified", []),  # a filed PDF without text gets no identity item
-        (ZETA, ZETA, "no_text", []),
-        (ETA, ETA, "mismatch", []),  # the title stands only on page 3, beyond the identification's page window
-    ],
-)
+SCOPES = [
+    (GAMMA, None, "no PDF", []),
+    (DELTA, None, "PDF not filed", []),
+    (EPSILON, EPSILON, "not identified", ["identity"]),
+    (EPSILON, ZETA, "not identified", []),  # a filed PDF without text gets no identity item
+    (ZETA, ZETA, "no_text", []),
+    (ETA, ETA, "mismatch", []),  # the title stands only on page 3, beyond the identification's page window
+]
+
+
+@pytest.mark.parametrize(("key", "given", "reason", "items"), SCOPES)
 def test_a_work_out_of_scope_names_its_reason(key: str, given: str | None, reason: str, items: list[str]) -> None:
     pages = None if given is None else text.PageTexts(SHA[key], PAGES[given], BINDING.extractor, "f" * 64)
     found = manifest.build_manifest(PROJECT, key, pages)
     assert (found.in_scope, found.reason, [item.id for item in found.items], found.not_reviewed) == (False, reason, items, [])
+
+
+@pytest.mark.parametrize(("key", "given", "reason", "items"), [*SCOPES, (KAPPA, KAPPA, None, ["metadata.bibliography"])])
+def test_the_metadata_pass_admits_one_bibliographic_item_per_work_in_scope(key: str, given: str | None, reason: str | None, items: list[str]) -> None:
+    pages = None if given is None else text.PageTexts(SHA[key], PAGES[given], BINDING.extractor, "f" * 64)
+    found = manifest.build_manifest(PROJECT, key, pages, "metadata")
+    assert (found.in_scope, found.reason, [item.id for item in found.items], found.not_reviewed) == (reason is None, reason, items, [])
+    if reason is None:
+        (item,) = found.items
+        assert (item.kind, item.owner, item.path, item.quote_required, item.readings) == ("metadata", KAPPA, "metadata.bibliography", True, [])
+        assert item.value == {"title": "Lattice models of granular flow", "authors": ["Karl Kappa"], "year": 2003, "citation_label": "Kappa (2003)"}
+
+
+def test_the_metadata_pass_offers_no_identity_item_for_text_only_beyond_its_pages() -> None:
+    pages = text.PageTexts(SHA[EPSILON], (" ", "\n", PAGES[EPSILON][0]), BINDING.extractor, "f" * 64)  # text only on page 3
+    found = [manifest.build_manifest(PROJECT, EPSILON, pages, items) for items in ("statements", "metadata")]
+    assert [(entry.reason, [item.id for item in entry.items]) for entry in found] == [("not identified", ["identity"]), ("not identified", [])]
 
 
 def test_page_texts_of_another_pdf_and_an_unknown_key_are_refused() -> None:

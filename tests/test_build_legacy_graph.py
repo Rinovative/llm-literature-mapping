@@ -3,9 +3,12 @@
 Responsibilities:
   - Check a migration snapshot whose round trip passes: the page is written, the count of the explaining rule and
     `unexplained 0` are printed, the script exits 0 and `--report` writes the report
+  - Check a snapshot whose template titles lack the marker of the unchecked bibliographies: the rule `d2_marker`
+    explains it, and each work without checked bibliography is printed with its concrete reason (a declared PDF without
+    sha256, no PDF declared) and counted
   - Check a snapshot with an unexplained difference: the page is written and the script exits 1
   - Check a project that carries a check: the page is written, one line says that the round trip does not apply, the
-    script exits 0 and `--report` writes no file
+    bibliography diagnostics are still printed, the script exits 0 and `--report` writes no file
   - Check that a legacy sidecar that is no JSON object ends the script with a message naming it
   - Report the exit status as the process would have it: 0 for a normal return or `SystemExit(0)`, the code otherwise
 
@@ -30,10 +33,11 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-from test_outputs_legacy_dataset import _COLUMNS, _SIDECAR, _project, _project_payloads, _template, _with_checks
+from test_outputs_legacy_dataset import _COLUMNS, _KEYS, _SIDECAR, _project, _project_payloads, _template, _with_checks
 
 from src.migration import migration_records as records
 from src.migration import migration_run as run
+from src.outputs import outputs_legacy_dataset as dataset
 from src.outputs import outputs_legacy_page as page
 from src.project import project_store as store
 
@@ -55,6 +59,10 @@ def _old_pdf(paper: dict[str, Any]) -> None:
 
 def _changed_title(paper: dict[str, Any]) -> None:
     paper["title"] = "Another title"  # no rule explains it
+
+
+def _legacy_title(paper: dict[str, Any]) -> None:
+    paper["title"] = paper["title"].removesuffix(dataset.MARKERS["de"])  # the legacy page has no marker; `d2_marker` explains it
 
 
 def _arguments(
@@ -111,6 +119,18 @@ def test_a_round_trip_that_passes_writes_the_page_and_the_report_and_exits_0(
     assert "unexplained\t0" in printed
 
 
+def test_the_marker_of_an_unchecked_bibliography_is_explained_and_its_work_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    status = _run(_arguments(tmp_path, _project(), edit=_legacy_title), monkeypatch)
+    printed = capsys.readouterr().out
+    assert status == 0
+    assert "d2_marker\tpapers\t1\n" in printed
+    assert f"bibliography unchecked\t{_KEYS[0]}\tthe record of PDF {_KEYS[0]}.pdf has no sha256\n" in printed  # declared, not filed
+    assert f"bibliography unchecked\t{_KEYS[1]}\tno PDF declared\n" in printed
+    assert "unchecked bibliographies\t2\n" in printed
+
+
 def test_an_unexplained_difference_writes_the_page_and_exits_1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -130,6 +150,7 @@ def test_a_project_with_checks_skips_the_round_trip_and_writes_no_report(
     assert not (tmp_path / "report.md").exists()
     assert "the round trip (the migration's acceptance) does not apply" in printed
     assert "unexplained" not in printed
+    assert "unchecked bibliographies\t2\n" in printed  # the diagnostics stay without the round trip
 
 
 def test_a_legacy_sidecar_that_is_no_json_object_ends_the_script_with_a_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

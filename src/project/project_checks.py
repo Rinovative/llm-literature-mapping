@@ -10,7 +10,11 @@ Responsibilities:
 
 Design principles:
   - One closed list of value treatments: a list of id-bearing items is the list of its ids (a completeness slot), a
-    matrix cell is its code with label, locator and supporting quotes, any other path its resolved value in JSON mode
+    matrix cell is its code with label, locator and supporting quotes, a bibliographic field of a work
+    (`BIBLIOGRAPHIC_PATHS`) its value with the work's title-page bibliography, so a changed name part, locator or version
+    withdraws all four checks, any other path its resolved value in JSON mode
+  - The bibliography is digested without its locators' sources: the schema holds them to the declared PDF, whose bytes
+    the binding holds, so the re-key's new PDF name keeps all four checks while the binding stays
   - The digest is the sha256 of canonical JSON (sorted keys, no spaces, UTF-8) of the field path, the value and the
     evidence binding, so it changes with the path, the value, a supporting quote, the PDF, its page texts or the
     extractor, and with nothing else
@@ -30,6 +34,10 @@ Notes:
     `matrix.cells.<column>` with a positive code: `matrix.locators.<column>`, none while it is absent
     `implementations[<id>]`: `how.locator` and, when a transfer exists, the transfer's locator (the paper premise)
     `relations[<id>]`: `citing`; `application_evidence[<id>]`: every locator; `described_by`, `work_links[<id>]`: `locator`
+    `metadata.authors`: the bibliography's `byline`; `metadata.citation_label`: `byline` and, for a published version,
+    `year`; `metadata.title` and `metadata.year`: `title` and `year` for a published version, and not quote-required for
+    another version (title and year stay as identified); all four quote-required without any locator while the work has
+    no bibliography, so they are never checked then
 
 """
 
@@ -49,6 +57,9 @@ _SLOTS: Mapping[str, str] = MappingProxyType({"implementations": "legacy_id", "r
 _CELL_PREFIX = "matrix.cells."
 _VERIFIED = frozenset({"verified", "verified_normalized"})  # primary locator statuses a quote-required item needs
 NO_EVIDENCE_CODES = frozenset({"?", chr(0x2013)})  # "no reliable evidence" and "not applicable" (en dash): checked without a quote
+# The bibliographic fields of a work, digested with its title-page bibliography; title and year of another version stay as identified
+BIBLIOGRAPHIC_PATHS = frozenset({"metadata.title", "metadata.authors", "metadata.year", "metadata.citation_label"})
+_IDENTIFIED_PATHS = frozenset({"metadata.title", "metadata.year"})
 
 
 def binding(texts: evidence.text.PageTexts) -> schema.EvidenceBinding:
@@ -73,8 +84,9 @@ def item_digest(record: schema.Work | schema.Resource, path: str, evidence: sche
     str
         The digest of `{"path": path, "value": <value>, "evidence": <binding>}`. The value of `implementations`,
         `relations`, `application_evidence` or `work_links` is the list of the items' ids in order (`legacy_id` for
-        implementations); of `matrix.cells.<column>` the cell's code, label, locator and supporting quotes; of any other
-        path the resolved value in JSON mode.
+        implementations); of `matrix.cells.<column>` the cell's code, label, locator and supporting quotes; of a path in
+        `BIBLIOGRAPHIC_PATHS` on a work `{"value": <value>, "bibliography": <metadata.bibliography without the source of
+        each locator, or null>}`; of any other path the resolved value in JSON mode.
 
     Raises
     ------
@@ -94,11 +106,26 @@ def item_digest(record: schema.Work | schema.Resource, path: str, evidence: sche
             "locator": matrix.locators.get(column),
             "supporting": matrix.supporting.get(column, []),
         }
+    elif path in BIBLIOGRAPHIC_PATHS and isinstance(record, schema.Work):
+        bibliography = record.metadata.bibliography  # its locators' sources name the declared PDF (schema): a rename keeps the digest
+        sources = {name: {"source"} for name in ("title", "byline", "year")}
+        value = {"value": resolved, "bibliography": None if bibliography is None else bibliography.model_dump(mode="json", exclude=sources)}
     else:
         value = resolved
     payload = {"path": path, "value": to_jsonable_python(value), "evidence": evidence.model_dump(mode="json")}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _bibliographic(bibliography: schema.BibliographicEvidence | None, path: str) -> tuple[bool, list[schema.Locator]]:
+    """Return whether the bibliographic field at the path is quote-required and its primary locators (module notes)."""
+    if bibliography is None:
+        return True, []  # quote-required without a locator: never checked
+    published = bibliography.version == "published"
+    title, year = ([locator] if published and locator else [] for locator in (bibliography.title, bibliography.year))
+    byline = [bibliography.byline]
+    primary = {"metadata.title": title, "metadata.authors": byline, "metadata.year": year, "metadata.citation_label": byline + year}
+    return published or path not in _IDENTIFIED_PATHS, primary[path]
 
 
 def _destinations(owner: schema.Work | schema.Resource, path: str) -> tuple[bool, list[schema.Locator]]:
@@ -111,6 +138,8 @@ def _destinations(owner: schema.Work | schema.Resource, path: str) -> tuple[bool
         return True, [owner.matrix.locators[column]] if column in owner.matrix.locators else []
     if path in _SLOTS:
         return False, []
+    if path in BIBLIOGRAPHIC_PATHS and isinstance(owner, schema.Work):
+        return _bibliographic(owner.metadata.bibliography, path)
     value = schema.resolve_field(owner, path)
     if isinstance(value, schema.Implementation):
         return True, [value.how.locator, *([value.transfer.locator] if value.transfer else [])]

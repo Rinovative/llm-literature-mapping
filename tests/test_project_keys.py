@@ -1,8 +1,11 @@
-"""Tests of the work keys and PDF names of decision D6.
+"""Tests of the citation labels, work keys and PDF names of decision D6.
 
 Responsibilities:
-  - Check the label forms, the transliteration, compound and title rules, each shortening step, the year range, the collision
-    suffixes and the unique PDF names next to existing works
+  - Check the label forms, the transliteration (Greek by ISO 843, Cyrillic by ISO 9, another script refused in a name and
+    dropped from a title), compound and title rules, each shortening step, the year range, the collision suffixes and the
+    unique PDF names next to existing works
+  - Check the label format by one to four families and a missing year, its read-back in any script, the key authors of
+    the families and the refusal of families whose label would not read back
 
 Design principles:
   - One representative per branch with short synthetic titles; lengths are built from repeated tokens
@@ -62,10 +65,59 @@ def test_names_are_transliterated_and_joined() -> None:
     assert _key(2020, ("A",), "Graphs", et_al=True) == "2020_A_etal_Graphs"
 
 
-@pytest.mark.parametrize("name", ["Иванов", "Petrov-Иванов"])
+@pytest.mark.parametrize("name", ["张", "Petrov-张"])
 def test_name_with_a_letter_outside_the_transliteration_is_refused(name: str) -> None:
     with pytest.raises(ValueError, match="author name"):
         _authors(name)
+
+
+@pytest.mark.parametrize(
+    ("name", "ascii_name"),
+    [
+        ("Σαμαρά", "Samara"),
+        ("Παπαδόπουλος", "Papadopoulos"),
+        ("Ευκλείδης", "Eukleidis"),  # upsilon after epsilon is u
+        ("Θεοφάνης", "Theofanis"),  # a capital digraph keeps its second letter small
+        ("Ουρανία", "Ourania"),
+        ("Ταΰγετος", "Taygetos"),  # a dialytika keeps upsilon a y
+        ("Σ\N{GREEK SMALL LETTER ALPHA WITH MACRON}\N{COMBINING ACUTE ACCENT}υρα", "Saura"),  # noqa: RUF001 - Greek on purpose; a separate mark keeps the diphthong
+        ("Σα\N{GREEK SMALL LETTER UPSILON WITH MACRON}\N{COMBINING DIAERESIS}ρα", "Sayra"),  # noqa: RUF001 - Greek on purpose; a separate dialytika breaks it
+        ("\N{COMBINING ACUTE ACCENT}Σαμαρά", "Samara"),  # a mark without a letter before it passes
+        ("Чебышёв", "Cebysev"),
+        ("Ковалевская", "Kovalevskaa"),
+        ("Ђорђевић", "Dordevic"),
+        ("Ильин", "Ilin"),  # the soft sign is dropped
+    ],
+)
+def test_greek_and_cyrillic_names_are_transliterated_for_the_key(name: str, ascii_name: str) -> None:
+    assert _key(2020, (name,), "Graphs") == f"2020_{ascii_name}_Graphs"
+
+
+def test_a_greek_title_word_is_transliterated_and_a_cjk_one_dropped() -> None:
+    assert _key(2020, ("Ab",), "Μηχανική Graphs") == "2020_Ab_Michaniki_Graphs"
+    assert _key(2020, ("Ab",), "张 Graphs Networks") == "2020_Ab_Graphs_Networks"
+
+
+@pytest.mark.parametrize(
+    ("families", "year", "label", "et_al"),
+    [
+        (["Kennedy"], 2000, "Kennedy (2000)", False),
+        (["Kennedy", "O'Hagan"], 2000, "Kennedy, O'Hagan (2000)", False),
+        (["Kim", "Pajouheshgar", "Lee"], 2026, "Kim, Pajouheshgar et al. (2026)", True),
+        (["van der Waals", "B", "C", "D"], None, "van der Waals, B et al. (n.d.)", True),
+        (["Σαμαρά", "Чебышёв", "C"], 2020, "Σαμαρά, Чебышёв et al. (2020)", True),
+    ],
+)
+def test_citation_label_formats_and_reads_back_to_the_first_two_families(families: list[str], year: int | None, label: str, *, et_al: bool) -> None:
+    assert keys.citation_label(families, year) == label
+    assert keys.citation_label_names(label) == (tuple(families[:2]), et_al)
+    assert keys.citation_authors(families) == keys.CitationAuthors(tuple(families[:2]), et_al)
+
+
+@pytest.mark.parametrize("families", [[], [""], ["A, B"], ["A (B)"], [" A"], ["A et al."]])
+def test_citation_label_refuses_families_that_do_not_read_back(families: list[str]) -> None:
+    with pytest.raises(ValueError, match=r"citation label|reads back"):
+        keys.citation_label(families, 2020)
 
 
 def test_title_part_drops_articles_and_keeps_small_words_up_to_second_significant_word() -> None:
@@ -75,7 +127,8 @@ def test_title_part_drops_articles_and_keeps_small_words_up_to_second_significan
 
 def test_title_words_are_transliterated_and_other_letters_dropped() -> None:
     assert _key(2020, ("Ab",), f"K{_DOTLESS_I}r{_DOTLESS_I}kkale Æsir Studies") == "2020_Ab_Kirikkale_Aesir"
-    assert _key(2020, ("Ab",), "\N{GREEK SMALL LETTER ALPHA}-Helix Packing") == "2020_Ab_Helix_Packing"
+    assert _key(2020, ("Ab",), "\N{GREEK SMALL LETTER ALPHA}-Helix Packing") == "2020_Ab_a_Helix_Packing"  # Greek by ISO 843
+    assert _key(2020, ("Ab",), "\N{HIRAGANA LETTER A}-Helix Packing") == "2020_Ab_Helix_Packing"
 
 
 def test_compounds_are_one_word_and_separators_split_words() -> None:

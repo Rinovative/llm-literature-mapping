@@ -10,8 +10,9 @@ Responsibilities:
     their kind from `legacy` or the role; a relation whose legacy kind no longer fits its role in the table of its role
     without position; several application evidences in one note; and the refusal of a work without sidecar date key
   - Check the D2 marker of statements and shown relation and resource texts for both project languages: on every text
-    whose item is not checked, none on an item checked against the binding of the work it cites; and that the sidecar is
-    consumed completely
+    whose item is not checked, none on an item checked against the binding of the work it cites; the marker on a paper
+    title unless all four bibliographic checks are current (current, missing and stale stamps, a work without PDF and
+    statements), its id, label, year and date key unchanged; and that the sidecar is consumed completely
   - Check that the writer replaces exactly the three payload spans and the legend literal, keeps every other byte of a
     CRLF template, re-reads equal payloads (also a legend label with braces), keeps the template's layout and row order,
     and refuses an existing output or a template whose anchors are missing or repeated
@@ -273,6 +274,27 @@ def test_projection_marks_every_text_whose_item_is_not_checked(language: schema.
     checked = _shown(_project_payloads(_with_checks(_project(language)), bindings=_BINDINGS).dataset)
     unmarked = {"How text", "Transfer text", "compares it", "extends it", "checked"}  # the implementation, r2, r3 and l2 (Beta's PDF)
     assert checked == [text if text in unmarked else text + marker for text in texts]
+
+
+def _with_bibliography(work: schema.Work, binding: schema.EvidenceBinding | None) -> schema.Work:
+    """Return the work with a title-page bibliography its label and authors agree with, its four checks against the binding where given."""
+    byline = _locator("verified").model_copy(update={"source": schema.SourceRef(artifact="pdf", ref=f"{work.key}.pdf")})
+    data = work.model_dump(mode="json")
+    data["metadata"] |= {"authors": ["Alpha"], "bibliography": {"version": "other", "names": [{"family": "Alpha"}], "byline": byline.model_dump()}}
+    work = schema.Work.model_validate(data)
+    stamps = [] if binding is None else [_check(work, path, binding) for path in sorted(checks.BIBLIOGRAPHIC_PATHS)]
+    return work.model_copy(update={"checks": stamps})
+
+
+@pytest.mark.parametrize(
+    ("stamps", "marked"), [(_BINDINGS[_KEYS[0]], False), (None, True), (_BINDINGS[_KEYS[1]], True)], ids=["current", "missing", "stale"]
+)
+def test_projection_marks_a_paper_title_unless_its_bibliography_is_checked(stamps: schema.EvidenceBinding | None, *, marked: bool) -> None:
+    first = _with_bibliography(_project().works[_KEYS[0]], stamps)  # a stale stamp holds the binding of another PDF
+    papers = {row["id"]: row for row in _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["papers"]}
+    assert papers["P1"]["title"] == "First" + (" [ungeprüft]" if marked else "")
+    assert papers["P2"]["title"] == "Second [ungeprüft]"  # no PDF and no statement, still a title that shows its status
+    assert (papers["P1"]["id"], papers["P1"]["cite"], papers["P1"]["year"], papers["P1"]["dateKey"]) == ("P1", "Alpha (2020)", 2020, 20200100)
 
 
 def _without_pdf(**metadata: str) -> store.Project:

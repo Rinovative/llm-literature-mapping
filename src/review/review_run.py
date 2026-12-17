@@ -2,15 +2,18 @@
 
 Responsibilities:
   - Plan a run once in `run.yaml` (the project, the group size, groups `g001`, `g002`, ... of at most four works, the
-    models); refuse a later start with another plan, a first plan in a run folder that holds a group, and a group
-    whose works or models differ from its plan
+    models, the pass: statements or metadata); refuse a later start with another plan, a first plan in a run folder
+    that holds a group, and a group whose works, models or recorded pass differ from its plan
+  - Answer the worker stage of a metadata group without any item locally with an empty answer, so it finishes without
+    an agent call; list each work's version in the report of a metadata run
   - Drive each group from its files alone: prepare a stage, call its agent, publish the final message as its answer,
     ingest it and finish the group; move a gated file without record and a refused answer, with its reason, aside
     before a retry
   - Call the agent CLIs (`claude -p` for `claude-` models, `codex exec` for `gpt-` models) as processes in their own
     process group, up to `parallel` at once, each within its time limit, and keep the evidence of every call
-  - Verify every finished group's chain and write the run's identification proposals and report; read the proposals
-    back strictly through the same model (`read_proposals`) for the identification's next run
+  - Verify every finished group's chain and write the run's identification proposals and report, which names each
+    accepted identity reject with its reasons; read the proposals back strictly through the same model
+    (`read_proposals`) for the identification's next run
 
 Design principles:
   - Every stage function, file write and file move runs on the main thread (the SIGTERM contract of `common.files`),
@@ -91,7 +94,7 @@ from src.extraction import extraction_inputs as inputs
 from src.project import project_schema as schema
 from src.project import project_store as store
 
-from . import review_apply
+from . import review_apply, review_manifest
 from . import review_model as model
 from . import review_stages as stages
 
@@ -157,7 +160,7 @@ def _group_name(name: str) -> str:
 
 
 class Proposal(_Strict):
-    """An accepted identity unit: the work, the DOI and title read from its PDF, its group and its ref."""
+    """An accepted identity proposal: the work, the DOI and title read from its PDF, its group and its ref."""
 
     work: schema.WorkKey
     doi: str
@@ -192,6 +195,7 @@ class _Run:
     attempts: int
     seconds: float
     launcher: Launcher
+    items: model.ItemMode
 
 
 @dataclasses.dataclass(slots=True)
@@ -230,7 +234,7 @@ def launch(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[by
 
 
 # ---------------------------------------------------------------- plan and signals
-def _plan(project: Path, works: Sequence[str] | None, group_size: int, models: model.Models) -> model.RunPlan:
+def _plan(project: Path, works: Sequence[str] | None, group_size: int, models: model.Models, items: model.ItemMode) -> model.RunPlan:
     """Return the plan of the given works (all of the project in key order when None) in groups of at most `group_size`."""
     loaded = store.load_project(project)
     keys = list(loaded.works) if works is None else list(works)
@@ -240,15 +244,24 @@ def _plan(project: Path, works: Sequence[str] | None, group_size: int, models: m
         raise ValueError(msg)
     chunks = [keys[start : start + group_size] for start in range(0, len(keys), group_size)]
     groups = [model.PlannedGroup(name=f"g{number:03d}", works=chunk) for number, chunk in enumerate(chunks, start=1)]
-    return model.RunPlan(project=project.name, group_size=group_size, groups=groups, models=models)
+    return model.RunPlan(project=project.name, group_size=group_size, groups=groups, models=models, items=items)
 
 
-def _matches(folder: Path, works: Sequence[str] | None, models: model.Models) -> bool:
-    """Whether a group folder holds its planned works in group order (`manifest.yaml`) and the plan's models; None: no planned group."""
+def _manifests(folder: Path) -> list[model.WorkManifest]:
+    return _MANIFESTS.validate_python(store.read_yaml(folder / "manifest.yaml"))
+
+
+def _matches(folder: Path, works: Sequence[str] | None, plan: model.RunPlan) -> bool:
+    """Whether a group folder holds its planned works in group order (`manifest.yaml`), the plan's models and, once recorded, its pass.
+
+    None: no planned group.
+    """
     if works is None:
         return False
-    keys = [manifest.key for manifest in _MANIFESTS.validate_python(store.read_yaml(folder / "manifest.yaml"))]
-    return keys == list(works) and model.Models.model_validate(store.read_yaml(folder / "models.yaml")) == models
+    keys = [manifest.key for manifest in _manifests(folder)]
+    record = folder / "worker.record.json"  # before it, the worker's ingest compares the prepared files with the pass
+    recorded = not record.is_file() or model.StageRecord.model_validate_json(record.read_bytes()).items == plan.items
+    return keys == list(works) and model.Models.model_validate(store.read_yaml(folder / "models.yaml")) == plan.models and recorded
 
 
 def _settle(run: Path, plan: model.RunPlan) -> None:
@@ -261,11 +274,11 @@ def _settle(run: Path, plan: model.RunPlan) -> None:
         common.files.write_new_text(path, store.dump_record(plan))
         return
     if model.RunPlan.model_validate(store.read_yaml(path)) != plan:
-        msg = f"{path} plans other works, group size, groups or models than this start; a run keeps its plan"
+        msg = f"{path} plans other works, group size, groups or models, or another pass, than this start; a run keeps its plan"
         raise ValueError(msg)
     planned = {group.name: group.works for group in plan.groups}
-    if mismatched := [name for name in found if not _matches(run / name, planned.get(name), plan.models)]:
-        msg = f"group folders {mismatched} of {run} hold other works or models than its group in {model.PLAN}, or no group of it"
+    if mismatched := [name for name in found if not _matches(run / name, planned.get(name), plan)]:
+        msg = f"group folders {mismatched} of {run} hold other works or models than its group in {model.PLAN}, another pass, or no group of it"
         raise ValueError(msg)
 
 
@@ -337,7 +350,7 @@ def _ingest(run: _Run, group: _Group, stage: str) -> None:
     """Ingest a stage's answer; one refused for its content (`AnswerRefusedError`) is moved aside with its reason and costs an attempt."""
     try:
         if stage == "worker":
-            stages.ingest_worker(run.project, run.run, group.name, run.cache, run.models)
+            stages.ingest_worker(run.project, run.run, group.name, run.cache, run.models, items=run.items)
         else:
             _INGEST[stage](run.project, run.run, group.name, run.cache)
     except stages.AnswerRefusedError as error:
@@ -350,7 +363,7 @@ def _advance(run: _Run, group: _Group) -> str | None:
     folder = run.run / group.name
     while not group.stopped:
         if not os.path.lexists(folder):
-            stages.prepare_worker(run.project, group.works, run.run, group.name, run.cache, run.models)
+            stages.prepare_worker(run.project, group.works, run.run, group.name, run.cache, run.models, items=run.items)
             continue
         if os.path.lexists(folder / "outcome.record.json"):
             return None
@@ -361,6 +374,9 @@ def _advance(run: _Run, group: _Group) -> str | None:
                 _aside(gated, run.run, f"{group.name}.{stage}.gated")
             elif os.path.lexists(folder / f"{stage}.answer.yaml"):
                 _ingest(run, group, stage)
+            elif stage == "worker" and run.items == "metadata" and not any(entry.items for entry in _manifests(folder)):
+                common.files.write_new_text(folder / "worker.answer.yaml", "candidates: {}\n")  # nothing to decide: no call
+                common.files.sync_folder(folder)
             elif stage == "worker" or os.path.lexists(folder / f"{stage}.task.yaml"):  # a prepared group holds the worker's task
                 return stage
             elif _PREPARE[stage](run.project, run.run, group.name, run.cache) is None:
@@ -680,6 +696,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     timeout_min: float = 60,
     models: Mapping[str, model.ModelConfig] = DEFAULT_MODELS,
     launcher: Launcher = launch,
+    items: model.ItemMode = "statements",
 ) -> RunResult:
     """Run or resume a review run: every group through its stages, then its identification proposals and report.
 
@@ -706,6 +723,9 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         The model of each role (`ROLES`); a model id must start with `claude-` or `gpt-`.
     launcher : Launcher
         Starts each agent process in its own process group; tests inject a fake.
+    items : model.ItemMode
+        What the run reviews, kept in its plan: the statement items of its works, or their title-page bibliography (a
+        metadata group without any item gets its empty worker answer without an agent call).
 
     Returns
     -------
@@ -742,13 +762,13 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     if unknown:
         msg = f"model ids must start with claude- or gpt-: {unknown}"
         raise ValueError(msg)
-    plan = _plan(project, works, group_size, configs)
+    plan = _plan(project, works, group_size, configs, items)
     run.mkdir(parents=True, exist_ok=True)
     with review_apply.hold_run(run), _signals():
         _settle(run, plan)
         groups = [_Group(planned.name, list(planned.works)) for planned in plan.groups]
         by_role: dict[str, model.ModelConfig] = {role: getattr(configs, role) for role in ROLES}
-        _drive(_Run(project, run, cache, by_role, parallel, attempts, timeout_min * 60, launcher), groups)
+        _drive(_Run(project, run, cache, by_role, parallel, attempts, timeout_min * 60, launcher, items), groups)
         outcomes = [
             stages.verify_chain(project, run, group.name, cache) for group in groups if os.path.lexists(run / group.name / "outcome.record.json")
         ]
@@ -762,7 +782,20 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         common.files.replace_text(run / PROPOSALS, store.dump_record(proposals))
         summaries = {outcome.group: _summary(run / outcome.group, outcome) for outcome in outcomes}
         leftovers = sorted(path.name for path in run.glob(f"{stages.PREPARING}*") if path.is_dir())
-        common.files.replace_text(run / REPORT, _report(run.name, summaries, _usage(run), stopped, leftovers))
+        report = _report(run.name, summaries, _usage(run), stopped, leftovers)
+        rejects = [  # each with its reasons, the reject's first (`review_stages`)
+            f"- {outcome.group} {entry.work}: {'; '.join(entry.reasons)}"
+            for outcome in outcomes
+            for entry in outcome.items
+            if entry.item == review_manifest.IDENTITY and entry.candidate is not None and entry.candidate.action == "reject"
+        ]
+        if rejects:
+            report += "\n## Accepted identity rejects (no proposal)\n\n" + "\n".join(rejects) + "\n"
+        if items == "metadata":  # each work's version: the accepted bundle's, else unresolved with the reasons
+            units = [entry for outcome in outcomes for entry in outcome.items if entry.path in {review_manifest.BIBLIOGRAPHY, ""}]
+            versions = [f"- {entry.work}: {review_apply.version(entry)}{''.join(f'; {reason}' for reason in entry.reasons)}" for entry in units]
+            report += "\n## Bibliographic versions\n\n" + "\n".join(versions or ["none"]) + "\n"
+        common.files.replace_text(run / REPORT, report)
     return RunResult(report=run / REPORT, proposals=run / PROPOSALS, stopped=stopped)
 
 

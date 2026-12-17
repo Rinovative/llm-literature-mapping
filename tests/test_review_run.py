@@ -23,9 +23,14 @@ Responsibilities:
     a start off the main thread refused before anything is written
   - Check the run lock shared with apply (a start refuses while another process holds it; an apply in another process
     and in this one refuses while a start holds it), an apply after the runner finished every planned group, which
-    applies them all, `identification_proposals.yaml` and `report.md` (exact sums,
-    unknown and partial figures), `read_proposals` refusing a repeated work and each malformed field, and that the
-    script's three subcommands parse and delegate
+    applies them all, `identification_proposals.yaml` and `report.md` (exact sums, unknown and partial figures), an
+    identity reject the checker confirms in either pass (no proposal, an accepted item named with its reason in the
+    outcome and in both reports, in the metadata pass the work's version unresolved with its reasons, a restart that
+    makes no call and an apply that replaces no record and writes no check), `read_proposals` refusing a repeated work
+    and each malformed field, and that the script's three subcommands parse and delegate, `--items` included
+  - Check the metadata pass: a group without items finishes without a call, a work not identified gets its proposal
+    while its metadata stays unresolved and a fresh run admits it once identified, an unchanged restart makes no call,
+    another pass and a changed owner record are refused, and apply takes the pass from the plan
 
 Design principles:
   - The launcher runs a small Python fake that prints canned claude JSON or codex events and writes the final message;
@@ -61,9 +66,10 @@ import pytest
 import yaml
 from test_common_locks import held
 from test_review_manifest import BETA, EPSILON, GAMMA
-from test_review_stages import IDENTITY, WORKER, _write_project
+from test_review_stages import IDENTITY, WORKER, _retitle, _write_project
 
 from src.common import common_files, common_locks
+from src.project import project_schema as schema
 from src.project import project_store as store
 from src.review import review_apply, review_run
 from src.review import review_manifest as manifest
@@ -382,6 +388,32 @@ def test_the_proposals_and_report_list_one_accepted_identity_unit(finished: tupl
     assert "| claude-test-worker | 2 | 1234577 | 10 | 6 | 4 | 0.50 |" in report  # exact integers and decimals
     assert "| gpt-test-checker | 1 | 100 | 40 | unknown | 7 | unknown |" in report  # a figure no call reported
     assert "## Stopped groups\n\nnone" in report
+    assert "identity rejects" not in report  # the accepted proposal appears as no reject
+
+
+@pytest.mark.parametrize("items", ["statements", "metadata"])
+def test_an_identity_reject_the_checker_confirms_gives_no_proposal_and_both_reports_name_it(fresh: Root, items: model.ItemMode) -> None:
+    reason = "page 1 shows no title block"
+    answer = yaml.safe_dump({"candidates": {EPSILON: [{"item": manifest.IDENTITY, "action": "reject", "reason": reason}]}})
+    fake = fresh.fake(lambda _group, stage, _index: {"message": answer} if stage == "worker" else {})
+    result = fresh.start(fake, works=[EPSILON], items=items)
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "worker"), ("g001", "checker")])
+    outcome = model.GroupOutcome.model_validate(store.read_yaml(fresh.run / "g001" / "outcome.yaml"))
+    units = [("work", "unresolved", ["not identified"]), (manifest.IDENTITY, "accepted", [f"rejected: {reason}"])]
+    assert ([(entry.item, entry.state, entry.reasons) for entry in outcome.items], outcome.identity) == (units, [])
+    assert store.read_yaml(result.proposals) == {"run": "run-1", "proposals": []}
+    report = result.report.read_text(encoding="utf-8")
+    assert "| total | 1 | 0 | 0 | 1 | 0 |" in report  # the reject counts as accepted, not as an identity proposal
+    versions = f"\n## Bibliographic versions\n\n- {EPSILON}: unresolved; not identified\n" if items == "metadata" else ""  # the work's line only
+    assert report.endswith(f"## Accepted identity rejects (no proposal)\n\n- g001 {EPSILON}: rejected: {reason}\n{versions}")
+    restarted = fresh.fake()
+    resumed = fresh.start(restarted, works=[EPSILON], items=items)
+    assert (resumed.stopped, restarted.calls, result.report.read_text(encoding="utf-8")) == ({}, [], report)
+    applied = review_apply.apply(fresh.project, fresh.run, fresh.cache)
+    version = ["version unresolved"] if items == "metadata" else []  # apply names the work's version in the metadata pass
+    reported = [("work", "unresolved", ["not identified", *version]), units[1]]
+    assert [(unit.item, unit.state, unit.reasons) for group in applied.groups for unit in group.units] == reported
+    assert (applied.replaced, [group.checks_written for group in applied.groups]) == ([], [[]])  # no record replaced, no check written
 
 
 def test_read_proposals_reads_what_the_run_wrote_and_refuses_a_repeated_work(
@@ -849,6 +881,66 @@ def test_an_apply_after_the_runner_finished_every_planned_group_applies_them_all
     assert [group.group for group in report.groups] == ["g001", "g002"]
 
 
+# ---------------------------------------------------------------- the metadata pass
+@pytest.fixture(scope="module")
+def bibliographic(base: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Root, Fake, review_run.RunResult]:
+    """Run the metadata pass once: g001 (GAMMA, no PDF, no item) and g002 (EPSILON, not identified: its identity item)."""
+    root = Root(shutil.copytree(base, tmp_path_factory.mktemp("bibliographic") / "root"))
+    fake = root.fake()
+    return root, fake, root.start(fake, works=[GAMMA, EPSILON], group_size=1, items="metadata")
+
+
+@pytest.fixture
+def metadata_run(bibliographic: tuple[Root, Fake, review_run.RunResult], tmp_path: Path) -> Root:
+    """Copy the finished metadata run."""
+    return Root(shutil.copytree(bibliographic[0].path, tmp_path / "root"))
+
+
+def test_a_metadata_group_without_items_finishes_without_a_call_and_an_identity_proposal_stays_apart(
+    bibliographic: tuple[Root, Fake, review_run.RunResult],
+) -> None:
+    root, fake, result = bibliographic
+    assert (result.stopped, fake.stages()) == ({}, [("g002", "worker"), ("g002", "checker")])  # none for g001
+    assert (root.run / "g001" / "worker.answer.yaml").read_text(encoding="utf-8") == "candidates: {}\n"
+    assert [entry["work"] for entry in _yaml(result.proposals)["proposals"]] == [EPSILON]
+    outcome = model.GroupOutcome.model_validate(store.read_yaml(root.run / "g002" / "outcome.yaml"))
+    assert [(entry.work, entry.state, entry.reasons) for entry in outcome.items] == [(EPSILON, "unresolved", ["not identified"])]
+    report = result.report.read_text(encoding="utf-8")
+    assert f"## Bibliographic versions\n\n- {GAMMA}: unresolved; no PDF\n- {EPSILON}: unresolved; not identified\n" in report
+
+
+def test_a_work_identified_after_its_proposal_is_admitted_by_a_fresh_metadata_run(metadata_run: Root) -> None:
+    path = metadata_run.project / "works" / f"{EPSILON}.yaml"
+    work = _yaml(path)
+    work["metadata"] |= {"title": IDENTITY["title"], "identified_from": {"artifact": "openalex", "ref": "W2"}}  # as the identification writes
+    store.write_record(path, schema.Work.model_validate(work))
+    fresh = metadata_run.path / "runs" / "run-2"
+    failing = metadata_run.fake(lambda _group, _stage, _index: {"exit": 1})
+    result = review_run.run(
+        metadata_run.project, fresh, metadata_run.cache, works=[EPSILON], items="metadata", models=MODELS, launcher=failing, attempts=1
+    )
+    assert list(result.stopped) == ["g001"]
+    found = model.WorkManifest.model_validate(_yaml(fresh / "g001" / "manifest.yaml")[0])
+    assert (found.in_scope, [item.id for item in found.items]) == (True, [manifest.BIBLIOGRAPHY])
+
+
+def test_a_metadata_run_resumes_unchanged_and_refuses_another_pass_or_a_changed_owner(metadata_run: Root) -> None:
+    fake = metadata_run.fake()
+    assert (metadata_run.start(fake, works=[GAMMA, EPSILON], group_size=1, items="metadata").stopped, fake.calls) == ({}, [])
+    with pytest.raises(ValueError, match="or another pass"):
+        metadata_run.start(fake, works=[GAMMA, EPSILON], group_size=1)
+    _retitle(metadata_run.project, GAMMA)
+    with pytest.raises(ValueError, match=f"owners differ.*works/{GAMMA}.yaml"):
+        metadata_run.start(fake, works=[GAMMA, EPSILON], group_size=1, items="metadata")
+    assert fake.calls == []
+
+
+def test_an_apply_of_a_metadata_run_takes_its_pass_from_the_plan(metadata_run: Root) -> None:
+    report = review_apply.apply(metadata_run.project, metadata_run.run, metadata_run.cache)
+    units = [(unit.work, unit.reasons[-1]) for group in report.groups for unit in group.units]
+    assert units == [(GAMMA, "version unresolved"), (EPSILON, "version unresolved"), (EPSILON, "identity proposal; apply writes no record")]
+
+
 # ---------------------------------------------------------------- the script
 def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location("run_review", Path(__file__).parents[1] / "scripts" / "run_review.py")
@@ -873,7 +965,9 @@ def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pyte
     assert script.main(["run", *places, "--cache", "C", "--works", "a", "b", "--group-size", "3", "--checker", "gpt-x:low"]) == 0
     assert script.main(["apply", *places, "--cache", "C"]) == 0
     assert script.main(["recover", *places]) == 0
+    assert script.main(["run", *places, "--cache", "C", "--items", "metadata"]) == 0
     paths = (Path("P"), Path("R"), Path("C"))
     models = {**review_run.DEFAULT_MODELS, "checker": model.ModelConfig(model="gpt-x", effort="low")}
-    options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models}
-    assert seen == [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {})]
+    options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models, "items": "statements"}
+    metadata = options | {"works": None, "group_size": 4, "models": review_run.DEFAULT_MODELS, "items": "metadata"}
+    assert seen == [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {}), ("run", paths, metadata)]

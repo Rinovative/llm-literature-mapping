@@ -9,6 +9,11 @@ Responsibilities:
   - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
     per path, outcome vocabulary, digest and binding patterns) and that audit entries need not resolve
   - Check that no model coerces types, accepts unknown fields or holds a non-finite number
+  - Check the title-page bibliography: author names (display, the label grammar's characters and blanks refused), a
+    consistent published version and another version without title and year locators, and the refusal of authors in
+    another display or order, a published version without title or year locator, no names, a citation label other
+    than the formatter's, no declared PDF and a locator that cites another PDF or another artifact; a work without
+    bibliography keeps an inconsistent legacy label
 
 Design principles:
   - Small dictionaries that differ from a minimal valid record in exactly the property under test
@@ -27,6 +32,7 @@ from src.project import project_schema as schema
 
 WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
 KEY = "2020_Alpha_Network"
+PDF_NAME = f"{KEY}.pdf"
 
 
 def locator_data(status: str = "unverified", **fields: object) -> dict[str, Any]:
@@ -271,6 +277,66 @@ def test_openalex_id_is_a_w_with_digits() -> None:
     assert schema.Work.model_validate(with_value(work_data, ("metadata", "openalex_id"), "W2741809807")).metadata.openalex_id == "W2741809807"
     with pytest.raises(ValidationError, match=r"metadata\.openalex_id"):
         schema.Work.model_validate(with_value(work_data, ("metadata", "openalex_id"), "https://openalex.org/W2741809807"))
+
+
+def test_an_author_name_shows_given_names_and_family_and_refuses_what_the_label_cannot_hold() -> None:
+    assert schema.AuthorName(family="Samara", given="Katerina").display == "Katerina Samara"
+    assert schema.AuthorName(family="van der Waals").display == "van der Waals"
+    for fields in ({"family": "Samara, K."}, {"family": "Samara (K.)"}, {"family": " "}, {"family": "Samara", "given": " "}):
+        with pytest.raises(ValidationError, match=r"family|given"):
+            schema.AuthorName.model_validate(fields)
+
+
+def cited_locator(artifact: str = "pdf", ref: str = PDF_NAME) -> dict[str, Any]:
+    """Return a locator whose source is the artifact and ref, by default the PDF that `checked_work_data` declares."""
+    return locator_data(source={"artifact": artifact, "ref": ref})
+
+
+def bibliography_data(**changes: object) -> dict[str, Any]:
+    names = [{"family": "Σαμαρά", "given": "Κατερίνα"}, {"family": "van der Waals"}, {"family": "Kim", "given": "J."}]
+    return {"version": "published", "names": names, "title": cited_locator(), "byline": cited_locator(), "year": cited_locator(), **changes}
+
+
+def checked_work_data(**metadata: object) -> dict[str, Any]:
+    authors = ["Κατερίνα Σαμαρά", "van der Waals", "J. Kim"]
+    label = "Σαμαρά, van der Waals et al. (2020)"
+    checked = {"title": "T", "citation_label": label, "authors": authors, "year": 2020, "pdf": {"name": PDF_NAME}}
+    return work_data() | {"metadata": checked | {"bibliography": bibliography_data()} | metadata}
+
+
+def test_a_work_with_a_consistent_bibliography_loads() -> None:
+    bibliography = schema.Work.model_validate(checked_work_data()).metadata.bibliography
+    assert bibliography is not None
+    assert [name.family for name in bibliography.names] == ["Σαμαρά", "van der Waals", "Kim"]
+    other_bibliography = bibliography_data(version="other", title=None, year=None)  # title and year stay as identified
+    other = checked_work_data(bibliography=other_bibliography, year=None, citation_label="Σαμαρά, van der Waals et al. (n.d.)")
+    assert schema.Work.model_validate(other).metadata.year is None
+
+
+@pytest.mark.parametrize(
+    ("metadata", "location"),
+    [
+        ({"authors": ["Katerina Samara", "van der Waals", "J. Kim"]}, r"metadata\.authors"),  # another display
+        ({"authors": ["van der Waals", "Κατερίνα Σαμαρά", "J. Kim"]}, r"metadata\.authors"),  # another order
+        ({"bibliography": bibliography_data(year=None)}, r"metadata\.bibliography\n.*year locator"),  # published without year locator
+        ({"bibliography": bibliography_data(title=None)}, r"metadata\.bibliography\n.*title locator"),
+        ({"bibliography": bibliography_data(names=[])}, r"metadata\.bibliography\.names"),
+        ({"citation_label": "Σαμαρά, van der Waals et al. (2021)"}, r"metadata\.citation_label"),  # another year
+        ({"citation_label": "Σαμαρά, van der Waals, Kim (2020)"}, r"metadata\.citation_label"),  # a third surname
+        ({"citation_label": "Samara, van der Waals et al. (2020)"}, r"metadata\.citation_label"),  # the key's spelling
+        ({"pdf": None}, r"metadata\.pdf\n.*needs its PDF"),  # no declared PDF for the locators to cite
+        ({"bibliography": bibliography_data(byline=cited_locator(ref=f"{KEY}_v1.pdf"))}, r"metadata\.bibliography\.byline\.source\n.*byline locator"),
+        ({"bibliography": bibliography_data(title=cited_locator(artifact="openalex"))}, r"metadata\.bibliography\.title\.source\n.*title locator"),
+    ],
+)
+def test_a_work_whose_metadata_differs_from_its_bibliography_is_refused(metadata: dict[str, Any], location: str) -> None:
+    with pytest.raises(ValidationError, match=location):
+        schema.Work.model_validate(checked_work_data(**metadata))
+
+
+def test_a_work_without_bibliography_keeps_an_inconsistent_legacy_label() -> None:
+    data = with_value(work_data, ("metadata", "authors"), ["Ann Other"])
+    assert schema.Work.model_validate(data).metadata.citation_label == "Alpha (2020)"
 
 
 def test_implementation_id_refuses_what_a_field_path_cannot_select() -> None:

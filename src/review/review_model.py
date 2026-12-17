@@ -27,7 +27,8 @@ Notes:
   Item kinds and their candidate actions (`review_gate`): `statement` (keep, correct, add to an empty one, remove);
   `setup` (keep, correct); `cell` (keep, correct, add to an empty one); `implementation`, `relation`, `evidence`,
   `resource_link`, `described_by` (keep, correct, remove); `proposal` (add, reject); `completeness` (keep, add with a
-  proposal id `n<k>`); `identity` (propose_identity, reject).
+  proposal id `n<k>`); `identity` (propose_identity, reject); `metadata` (correct with the whole `BibliographyValue`, also
+  when it agrees with the record, or reject with a reason), the one item of a work in the metadata pass (`ItemMode`).
 
 """
 
@@ -44,8 +45,20 @@ from src.project import project_schema as schema
 from src.project import project_store as store
 
 ItemKind = Literal[
-    "statement", "cell", "implementation", "relation", "evidence", "resource_link", "described_by", "setup", "proposal", "completeness", "identity"
+    "statement",
+    "cell",
+    "implementation",
+    "relation",
+    "evidence",
+    "resource_link",
+    "described_by",
+    "setup",
+    "proposal",
+    "completeness",
+    "identity",
+    "metadata",
 ]
+ItemMode = Literal["statements", "metadata"]  # what a run reviews: the statement items of its works, or their title-page bibliography
 Action = Literal["keep", "correct", "add", "remove", "reject", "propose_identity"]
 Component = Literal["value", "code", "label"]
 
@@ -231,6 +244,22 @@ class IdentityValue(_Strict):
     title: _Text
 
 
+class BibliographyValue(_Strict):
+    """The bibliographic decision on a work's PDF: its version, the authors in byline order, title and year with their quotes.
+
+    A published version gives the printed title and the publication year with a quote of each; another version keeps the
+    identified title and year and gives no title or year quote. The byline quote is always required.
+    """
+
+    version: Literal["published", "other"]
+    names: Annotated[list[schema.AuthorName], Field(min_length=1)]
+    title: _Text | None
+    year: int | None
+    title_quote: Quote | None = None
+    byline_quote: Quote
+    year_quote: Quote | None = None
+
+
 # The value model of each kind; a proposal or completeness addition takes the model of its list.
 VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
     {
@@ -243,6 +272,7 @@ VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
         "resource_link": LinkValue,
         "described_by": DescribedByValue,
         "identity": IdentityValue,
+        "metadata": BibliographyValue,
         "implementations": ImplementationValue,
         "relations": RelationValue,
         "application_evidence": EvidenceValue,
@@ -320,9 +350,9 @@ class _Task(_Strict):
     instructions: list[str]
     project: str
     language: str
-    vocabulary: Vocabulary
+    vocabulary: Vocabulary | None  # None in the metadata pass, which needs no taxonomy
     manifests: list[WorkManifest]
-    targets: list[Target]
+    targets: list[Target]  # none in the metadata pass, which has no relation
     pages: dict[str, str]  # page file by work key
 
 
@@ -487,6 +517,7 @@ class StageRecord(_Strict):
     models: Models
     upstream: Stage | None
     upstream_sha256: schema.Sha256 | None
+    items: ItemMode = "statements"
 
 
 class ItemOutcome(_Strict):
@@ -528,12 +559,13 @@ class PlannedGroup(_Strict):
 
 
 class RunPlan(_Strict):
-    """Content of `run.yaml`: the project folder name, the group size asked for, the groups and the models of the run."""
+    """Content of `run.yaml`: the project folder name, the group size asked for, the groups, the models and what the run reviews."""
 
     project: str
     group_size: int
     groups: list[PlannedGroup]
     models: Models
+    items: ItemMode = "statements"
 
 
 def canonical_json(value: object) -> str:

@@ -5,7 +5,8 @@ Responsibilities:
     `size`), the `paperWebAccess` constant and the matrix legend from the records of a project
   - Map matrix cells back to the page's conservation keys through the inverted `graph_columns` of the migration config
   - Mark every shown statement, relation and resource text whose item the review has not checked against the current PDF
-    (`outputs_checks.checked`) with the marker of the project language (D2)
+    (`outputs_checks.checked`), and the paper title of every work whose bibliography is not checked, with the marker of
+    the project language (D2)
   - Derive the matrix legend (`derive_legend`) and the relations of each relation table in legacy order
     (`legacy_relations`), name the tables the renderer walks in array order with their row identity (`row_key`) and
     write a link as the page does (`link_row`)
@@ -37,6 +38,8 @@ Notes:
   `relations[<id>]`: `edges[].d`, `additionalPaperRoles[].d` (evidence of a paper pair), `inheritance[].detail` (a
   transfer record) and `componentUses[].how` (evidence and work views). Resource texts by the resource's item,
   `resources[].workReason` by `described_by` and `resources[].connections[].reason` by `work_links[<id>]` of its link.
+  `papers[].title` by `metadata.title`, which `outputs_checks.checked` decides by the whole bibliography (all four
+  bibliographic fields); `papers[].id`, `cite`, `year` and the ordering fields stay data.
   `componentHierarchy[].d` stays unmarked: a taxonomy description without locator, not a statement about a paper.
   Relation rows keep the legacy order by `legacy.index`; only `edges` rows write it back as `idx`. A relation keeps
   its legacy kind and position only where the kind fits its role: `component_use` for role `uses_block` (a block
@@ -187,7 +190,7 @@ class _Projector:
         return {
             "id": work.legacy_id,
             "cite": metadata.citation_label,
-            "title": metadata.title,
+            "title": self.mark(metadata.title, work, "metadata.title"),  # the bibliography's status; id, cite and year stay data
             "year": metadata.year,
             "method": classification.method,
             "area": classification.area or "",

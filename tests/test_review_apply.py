@@ -17,6 +17,13 @@ Responsibilities:
     moved aside); and that an apply after an attempt that died before its marker moves that attempt's staging
     and journal aside into `<run>/apply.abandoned.1/` and completes, while a further apply moves the completed staging
     into `<run>/apply.abandoned.2/` and is refused, the records left as applied
+  - Check the apply of a metadata group: a correction, a confirmation and another version each write the four
+    bibliographic checks (confirmed or corrected per field) with one binding and audit each changed field with its
+    previous value, the legacy label included, while a refused and an out-of-scope work lose their earlier checks with
+    a `check_withdrawn` entry each and the report names every work's version; a plan of the other pass refuses; a crash
+    after one replacement is recovered once, without a second audit; an arbiter's decline withdraws exactly the four
+    checks of its work, each audited with the whole check and the reason, while its other check stays, the group's
+    accepted work gets its four and a work outside the run keeps its own
   - Check the durable order of apply and of a recover that finds a target already new (the marker's folder synced
     before the first replacement, every target's folder after its replacement and before the marker's removal); that a
     crash after the marker, before any replacement, after one of two or between a temporary file and its rename, leaves
@@ -50,7 +57,8 @@ from typing import Any
 import pytest
 import yaml
 from test_common_locks import held
-from test_review_manifest import ALPHA, BETA, BINDING, GRAPH, UNVERIFIED
+from test_review_gate import OTHER, PREPRINT, PUBLISHED, correct
+from test_review_manifest import ALPHA, BETA, BINDING, GAMMA, GRAPH, KAPPA, MU, UNVERIFIED
 from test_review_stages import ADDITION, CONTACT, MODELS, SEARCH, _write_project
 
 from src.common import common_files, common_locks
@@ -815,3 +823,178 @@ def test_recover_refuses_a_journal_or_payload_that_is_not_the_marked_one(
         root.recover()
     assert root.records() == before
     assert root.marker().exists()
+
+
+# ---------------------------------------------------------------- the metadata pass
+BIBLIOGRAPHIC = sorted(checks.BIBLIOGRAPHIC_PATHS)
+FIELDS = ("title", "authors", "year", "citation_label")
+FINAL = {
+    "title": PUBLISHED["title"],
+    "authors": ["Karl Kappa", "Lena Lambda", "Mia Mu"],
+    "year": 2004,
+    "citation_label": "Kappa, Lambda et al. (2004)",
+}
+EARLIER = [OLD_CHECK | {"field": field, "checker": "c", "run": "old"} for field in ("metadata.title", "metadata.year")]
+
+
+def _rewrite(project: Path, key: str, change: Callable[[dict[str, Any]], object]) -> None:
+    path = project / "works" / f"{key}.yaml"
+    work = store.read_yaml(path)
+    assert isinstance(work, dict)
+    change(work)
+    store.write_record(path, schema.Work.model_validate(work))
+
+
+@pytest.fixture(scope="module")
+def bibliographic(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Write the demo project with earlier checks of title and year on BETA and GAMMA."""
+    root = tmp_path_factory.mktemp("bibliographic")
+    (root / "cache").mkdir()
+    _write_project(root, root / "cache")
+    for key in (BETA, GAMMA):
+        _rewrite(root / "demo", key, lambda work: work.update(checks=EARLIER))
+    return root
+
+
+def _task(root: Root, stage: str) -> dict[str, Any]:
+    """Return the task of a stage of the metadata group m1."""
+    task = store.read_yaml(root.run / "m1" / f"{stage}.task.yaml")
+    assert isinstance(task, dict)
+    return task
+
+
+def _answer(root: Root, stage: str, data: Mapping[str, Any]) -> None:
+    """Write a stage's answer into the metadata group m1."""
+    (root.run / "m1" / f"{stage}.answer.yaml").write_text(yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+def _metadata_verdicts(root: Root, objected: Mapping[str, str]) -> dict[str, Any]:
+    """Return the checker's ok for every position of m1, an objection without proposal (with its reason) for the works named."""
+    verdicts = [
+        {"work": entry["work"], "item": entry["item"], "ref": entry["ref"], "verdict": "ok", "reason": "holds"}
+        | ({"verdict": "objection", "reason": objected[entry["work"]]} if entry["work"] in objected else {})
+        for entry in _task(root, "checker")["positions"]
+    ]
+    return {"verdicts": verdicts, "completeness": []}
+
+
+def _metadata_run(base: Path, tmp_path: Path, bundle: dict[str, Any], kappa: Mapping[str, Any]) -> Root:
+    """Copy the project with KAPPA's metadata fields replaced and finish the metadata group m1.
+
+    KAPPA's bundle is accepted by the checker, BETA's worker rejects (refused, the checker objects without proposal) and
+    GAMMA has no PDF (unresolved).
+    """
+    root = Root(shutil.copytree(base, tmp_path / "root"))
+    _rewrite(root.project, KAPPA, lambda work: work["metadata"].update(kappa))
+    stages.prepare_worker(root.project, [KAPPA, BETA, GAMMA], root.run, "m1", root.cache, MODELS, items="metadata")
+    rejected = {"item": manifest.BIBLIOGRAPHY, "action": "reject", "reason": "the byline is too short to quote"}
+    _answer(root, "worker", {"candidates": {KAPPA: [correct(bundle)], BETA: [rejected]}})
+    stages.ingest_worker(root.project, root.run, "m1", root.cache, MODELS, items="metadata")
+    stages.prepare_checker(root.project, root.run, "m1", root.cache)
+    _answer(root, "checker", _metadata_verdicts(root, {BETA: "the byline is too short to decide"}))
+    stages.ingest_checker(root.project, root.run, "m1", root.cache)
+    stages.finish(root.project, root.run, "m1", root.cache)
+    return root
+
+
+@pytest.mark.parametrize(
+    ("bundle", "kappa", "outcomes", "version"),
+    [
+        pytest.param(PUBLISHED, {}, dict.fromkeys(BIBLIOGRAPHIC, "corrected"), "published", id="correction"),
+        pytest.param(PUBLISHED, FINAL, dict.fromkeys(BIBLIOGRAPHIC, "confirmed"), "published", id="confirmation"),
+        pytest.param(
+            OTHER,
+            {},
+            dict.fromkeys(BIBLIOGRAPHIC, "corrected") | {"metadata.title": "confirmed", "metadata.year": "confirmed"},
+            "other",
+            id="other-version",
+        ),
+    ],
+)
+def test_a_metadata_apply_writes_each_bundle_with_four_checks_and_withdraws_the_others(  # noqa: PLR0913 - the fixtures and one case
+    bibliographic: Path, tmp_path: Path, bundle: dict[str, Any], kappa: dict[str, Any], outcomes: dict[str, str], version: str
+) -> None:
+    root = _metadata_run(bibliographic, tmp_path, bundle, kappa)
+    before = store.load_project(root.project).works[KAPPA].metadata.model_dump(mode="json")
+    report = root.apply()
+    project = store.load_project(root.project)
+    work = project.works[KAPPA]
+    assert {check.field: check.outcome for check in work.checks} == outcomes
+    (binding,) = {check.evidence for check in work.checks}
+    assert all(checks.is_checked(work, path, binding) for path in BIBLIOGRAPHIC)
+    changed = [(f"metadata.{name}", before[name]) for name in FIELDS if outcomes[f"metadata.{name}"] == "corrected"]
+    assert [(entry.field, entry.previous) for entry in work.audit] == changed  # the legacy label kept as it was
+    assert {(entry.action, entry.decided_by, f"{KAPPA}.pdf page 1" in entry.reason) for entry in work.audit} <= {
+        ("corrected", "checker:checker-model", True)
+    }
+    assert work.metadata.bibliography is not None
+    assert (work.metadata.bibliography.version, work.metadata.citation_label) == (
+        version,
+        f"Kappa, Lambda et al. ({FINAL['year'] if version == 'published' else 2003})",
+    )
+    for key, decided in ((BETA, "checker:checker-model"), (GAMMA, "gate")):  # refused, and out of scope
+        audit = [(entry.field, entry.action, entry.decided_by) for entry in project.works[key].audit]
+        assert (project.works[key].checks, audit) == ([], [(check["field"], "check_withdrawn", decided) for check in EARLIER])
+    (group,) = report.groups
+    assert {unit.work: unit.reasons[-1] for unit in group.units} == {
+        KAPPA: f"version {version}",
+        BETA: "version unresolved",
+        GAMMA: "version unresolved",
+    }
+
+
+def test_a_plan_of_another_pass_refuses_the_metadata_apply(bibliographic: Path, tmp_path: Path) -> None:
+    root = _metadata_run(bibliographic, tmp_path, PUBLISHED, {})
+    plan = model.RunPlan.model_validate(
+        {"project": "demo", "group_size": 3, "groups": [{"name": "m1", "works": [KAPPA, BETA, GAMMA]}], "models": MODELS}
+    )
+    (root.run / model.PLAN).write_text(store.dump_record(plan), encoding="utf-8")  # the statement pass
+    with pytest.raises(ValueError, match="a run reviews one pass"):
+        root.apply()
+
+
+def test_a_crash_in_a_metadata_apply_is_recovered_once(bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _metadata_run(bibliographic, tmp_path, PUBLISHED, {})
+    _crash(root, monkeypatch, 1)
+    journal = json.loads((root.run / "apply.journal.json").read_text(encoding="utf-8"))
+    staged = {entry["path"]: (root.run / entry["staged"]).read_bytes() for entry in journal["files"]}
+    assert sorted(staged) == sorted(f"works/{key}.yaml" for key in (KAPPA, BETA, GAMMA))
+    assert sum((root.project / path).read_bytes() == data for path, data in staged.items()) == 1  # one replaced, two at their old bytes
+    report = root.recover()
+    assert all((root.project / path).read_bytes() == data for path, data in staged.items())
+    project = store.load_project(root.project)
+    assert [entry.action for entry in project.works[KAPPA].audit] == ["corrected"] * 4  # once, not again by the recover
+    assert (root.run / "apply_report.md").read_text(encoding="utf-8") == report.markdown()
+
+
+def test_an_arbiter_decline_withdraws_the_four_checks_of_its_work_and_no_other_check(bibliographic: Path, tmp_path: Path) -> None:
+    """KAPPA's bundle is disputed, kept and declined by the arbiter while MU's is accepted in the same group."""
+    root = Root(shutil.copytree(bibliographic, tmp_path / "root"))
+    earlier = [OLD_CHECK | {"field": field, "checker": "c", "run": "old"} for field in (*BIBLIOGRAPHIC, "display.title")]
+    _rewrite(root.project, KAPPA, lambda work: work.update(checks=earlier))
+    places = (root.project, root.run, "m1", root.cache)
+    stages.prepare_worker(root.project, [KAPPA, MU], root.run, "m1", root.cache, MODELS, items="metadata")
+    _answer(root, "worker", {"candidates": {KAPPA: [correct(PUBLISHED)], MU: [correct(PREPRINT)]}})
+    stages.ingest_worker(*places, MODELS, items="metadata")
+    stages.prepare_checker(*places)
+    _answer(root, "checker", _metadata_verdicts(root, {KAPPA: "2004 is the online date"}))
+    stages.ingest_checker(*places)
+    stages.prepare_correction(*places)
+    (dispute,) = _task(root, "correction")["disputes"]
+    keep = {"work": KAPPA, "item": dispute["item"], "ref": dispute["worker"]["ref"], "reply": "keep", "reason": "it is the publication"}
+    _answer(root, "correction", {"replies": [keep]})
+    stages.ingest_correction(*places)
+    stages.prepare_arbiter(*places)
+    _answer(root, "arbiter", {"decisions": [{"work": KAPPA, "item": dispute["item"], "choice": "decline", "reason": "the date is ambiguous"}]})
+    stages.ingest_arbiter(*places)
+    stages.finish(*places)
+    root.apply()
+    project = store.load_project(root.project)
+    kappa, previous = project.works[KAPPA], [schema.Check.model_validate(check).model_dump(mode="json") for check in earlier]
+    assert [check.model_dump(mode="json") for check in kappa.checks] == previous[-1:]  # its other check stays
+    assert [(entry.field, entry.action, entry.previous, entry.decided_by, entry.reason) for entry in kappa.audit] == [
+        (check["field"], "check_withdrawn", check, "arbiter:arbiter-model", "declined by the review of metadata.bibliography; the date is ambiguous")
+        for check in previous[:-1]
+    ]
+    assert sorted(check.field for check in project.works[MU].checks) == BIBLIOGRAPHIC  # the accepted work of the group
+    assert [check.field for check in project.works[BETA].checks] == [check["field"] for check in EARLIER]  # outside the run

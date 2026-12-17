@@ -10,6 +10,11 @@ Responsibilities:
   - Check the checked rule per branch: no binding, no check of the path, another binding, a digest that no longer
     recomputes, an unverified primary locator, a positive cell without locator, a `?` cell without locator and a fully
     checked implementation with a transfer, and the refusal of a path that names nothing
+  - Check the bibliographic fields: digested with the title-page bibliography without its locators' sources (changed by
+    the field's value, only a name part moved between given and family names, only a locator and only the version, not
+    by an unrelated field), their quote rule for a published version, another version and no bibliography, checked
+    authors withdrawn by a changed byline, family or binding, and all four checks kept by a renamed PDF that every
+    locator cites, with the same binding
 
 Design principles:
   - A small work and resource built from dictionaries; the expected digest is computed from the documented payload, not
@@ -30,10 +35,11 @@ from src.project import project_checks as checks
 from src.project import project_schema as schema
 
 BINDING = schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="text-range/1 pypdfium2/1")
+PDF = "2020_Alpha_Network.pdf"  # the declared PDF of `_work()`, which the locators of its bibliography cite
 
 
-def _locator(quote: str = "q") -> dict[str, Any]:
-    return {"page": 2, "place": "Table 1", "quote": quote, "status": "verified", "source": {"artifact": "pdf", "ref": "x.pdf"}}
+def _locator(quote: str = "q", ref: str = "x.pdf") -> dict[str, Any]:
+    return {"page": 2, "place": "Table 1", "quote": quote, "status": "verified", "source": {"artifact": "pdf", "ref": ref}}
 
 
 def _work(**changes: Any) -> schema.Work:  # noqa: ANN401 - any record field
@@ -96,7 +102,62 @@ def test_any_other_path_is_digested_as_its_value_in_json_mode() -> None:
     work = _work()
     relation = work.relations[0].model_dump(mode="json")
     assert checks.item_digest(work, "relations[r2]", BINDING) == _expected("relations[r2]", relation)
-    assert checks.item_digest(work, "metadata.title", BINDING) == _expected("metadata.title", "T")
+    assert checks.item_digest(work, "display.title", BINDING) == _expected("display.title", "T")
+
+
+def _metadata(*, version: str = "published", family: str = "Kim", given: str = "J.", byline: str = "q", year: int = 2020) -> dict[str, Any]:
+    """Return metadata with a title-page bibliography of three authors that the record's authors and label agree with.
+
+    The title and year locators are there for both versions (another version may hold them), so a version variant changes
+    nothing else; every locator cites the declared PDF.
+    """
+    names = [{"family": family, "given": given}, {"family": "Lee"}, {"family": "van der Waals", "given": "Jan"}]
+    locators = {"title": _locator("title", PDF), "byline": _locator(byline, PDF), "year": _locator("2020", PDF)}
+    return {
+        "title": "T",
+        "citation_label": f"{family}, Lee et al. ({year})",
+        "authors": [f"{given} {family}", "Lee", "Jan van der Waals"],
+        "year": year,
+        "pdf": {"name": PDF},
+        "bibliography": {"version": version, "names": names, **locators},
+    }
+
+
+def _moved_name_part() -> dict[str, Any]:
+    """Return `_metadata()` with "van der" of the third author moved to the given names; display, authors and label stay."""
+    metadata = _metadata()
+    metadata["bibliography"]["names"][2] = {"family": "Waals", "given": "Jan van der"}
+    return metadata
+
+
+def test_a_bibliographic_field_is_digested_with_the_bibliography_without_its_locators_sources() -> None:
+    work = _work(metadata=_metadata())
+    bibliography = work.metadata.model_dump(mode="json")["bibliography"]
+    for name in ("title", "byline", "year"):
+        del bibliography[name]["source"]  # it names the declared PDF, whose bytes the binding holds
+    assert checks.item_digest(work, "metadata.authors", BINDING) == _expected(
+        "metadata.authors", {"value": ["J. Kim", "Lee", "Jan van der Waals"], "bibliography": bibliography}
+    )
+    assert checks.item_digest(_work(), "metadata.title", BINDING) == _expected("metadata.title", {"value": "T", "bibliography": None})
+
+
+@pytest.mark.parametrize(
+    ("path", "own"),
+    [
+        ("metadata.title", _metadata() | {"title": "Other"}),
+        ("metadata.authors", _metadata(given="K.")),
+        ("metadata.year", _metadata(year=2021)),
+        ("metadata.citation_label", _metadata(year=2021)),
+    ],
+)
+def test_a_bibliographic_digest_changes_with_its_value_a_name_part_a_locator_or_the_version(path: str, own: dict[str, Any]) -> None:
+    # each variant changes one thing: the value, only the name parts (the schema holds authors and label to the display
+    # names), only the byline locator, or only the version
+    variants = [_metadata(), own, _moved_name_part(), _metadata(byline="other"), _metadata(version="other")]
+    digests = {checks.item_digest(_work(metadata=variant), path, BINDING) for variant in variants}
+    assert len(digests) == len(variants)
+    unrelated = _work(metadata=_metadata(), display={"title": "Other"})
+    assert checks.item_digest(unrelated, path, BINDING) == checks.item_digest(_work(metadata=_metadata()), path, BINDING)
 
 
 @pytest.mark.parametrize(("path", "message"), [("relations[r9]", "holds no item"), ("matrix.cells.mass]", "is no field path")])
@@ -207,6 +268,59 @@ def test_a_checked_implementation_with_a_transfer_is_checked() -> None:
     implementation = {"legacy_id": "I1", "name": "N", "question": "Q", "task": "T", "how": _statement("how"), "transfer": transfer}
     work = _checked(_work(implementations=[implementation]), "implementations[I1]")
     assert checks.is_checked(work, "implementations[I1]", BINDING)
+
+
+_NO_QUOTE: tuple[bool, list[str]] = (False, [])
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (
+            "published",
+            {
+                "metadata.title": (True, ["title"]),
+                "metadata.authors": (True, ["q"]),
+                "metadata.year": (True, ["2020"]),
+                "metadata.citation_label": (True, ["q", "2020"]),
+            },
+        ),
+        (
+            "other",
+            {"metadata.title": _NO_QUOTE, "metadata.authors": (True, ["q"]), "metadata.year": _NO_QUOTE, "metadata.citation_label": (True, ["q"])},
+        ),
+        (None, dict.fromkeys(checks.BIBLIOGRAPHIC_PATHS, (True, []))),  # quote-required without locator: never checked
+    ],
+)
+def test_the_quote_rule_of_the_bibliographic_fields_follows_the_version(version: str | None, expected: dict[str, tuple[bool, list[str]]]) -> None:
+    work = _work() if version is None else _work(metadata=_metadata(version=version))
+    for path, (required, quotes) in expected.items():
+        assert (checks.quote_required(work, path), [locator.quote for locator in checks.primary_locators(work, path)]) == (required, quotes)
+
+
+def test_checked_authors_are_withdrawn_by_a_changed_byline_family_or_binding() -> None:
+    work = _checked(_work(metadata=_metadata()), "metadata.authors")
+    assert checks.is_checked(work, "metadata.authors", BINDING)
+    for changes in ({"byline": "other"}, {"family": "Park"}):
+        changed = work.model_copy(update={"metadata": schema.Metadata.model_validate(_metadata(**changes))})
+        assert not checks.is_checked(changed, "metadata.authors", BINDING)
+    for field, value in (("pdf_sha256", "c" * 64), ("pages_sha256", "e" * 64), ("extractor", "other/1")):
+        assert not checks.is_checked(work, "metadata.authors", BINDING.model_copy(update={field: value}))
+    unverified = work.metadata.model_dump(mode="json")
+    unverified["bibliography"]["byline"]["status"] = "needs_review"
+    assert not checks.is_checked(_checked(_work(metadata=unverified), "metadata.authors"), "metadata.authors", BINDING)
+
+
+def test_the_bibliographic_checks_survive_a_renamed_pdf_with_the_same_binding() -> None:
+    work = _work(metadata=_metadata())
+    for path in sorted(checks.BIBLIOGRAPHIC_PATHS):
+        work = _checked(work, path)
+    renamed = work.metadata.model_dump(mode="json")  # the re-key's rewrite: a new key and PDF name, which every locator cites
+    renamed["pdf"]["name"] = "2020_Kim_Network.pdf"
+    for name in ("title", "byline", "year"):
+        renamed["bibliography"][name]["source"]["ref"] = "2020_Kim_Network.pdf"
+    rekeyed = _work(key="2020_Kim_Network", metadata=renamed, checks=[check.model_dump(mode="json") for check in work.checks])
+    assert [path for path in sorted(checks.BIBLIOGRAPHIC_PATHS) if not checks.is_checked(rekeyed, path, BINDING)] == []
 
 
 @pytest.mark.parametrize("binding", [BINDING, None])

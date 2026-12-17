@@ -6,7 +6,8 @@ Provides:
 - openalex: `SourceWork`, lookup by DOI, title search and `normalize_doi`
 - crossref: lookup by DOI, the fallback for a DOI that OpenAlex does not know
 - identify: identification of a project's works with fields, citation edges, PDF identity and report (`identify_works`)
-- importer: import of PDFs that no work names, attached to their work or filed as a new work (`import_pdfs`)
+- importer: import of PDFs that no work names, attached to their work or, after the staged identification and title-page
+  check, filed as a new work named from its checked bibliography (`import_pdfs`)
 - typography: typographic cleaning of source titles and author names (`clean_title`, `clean_name`)
 """
 

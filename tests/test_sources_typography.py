@@ -62,8 +62,9 @@ def test_clean_title_applies_each_rule_and_is_idempotent(raw: str, clean: str) -
     assert typography.clean_title(clean) == clean
 
 
-def test_clean_name_unescapes_normalises_straightens_quotes_and_is_idempotent() -> None:
-    raw = "Sea\N{RIGHT SINGLE QUOTATION MARK}n O&amp;#39;Brien-Mu\N{COMBINING DIAERESIS}ller\N{NO-BREAK SPACE} "  # escaped twice
+def test_clean_name_applies_each_name_rule_and_is_idempotent() -> None:
+    # the apostrophe escaped twice, a non-breaking hyphen, a combining diaeresis and trailing spaces
+    raw = "Sea\N{RIGHT SINGLE QUOTATION MARK}n O&amp;#39;Brien\N{NON-BREAKING HYPHEN}Mu\N{COMBINING DIAERESIS}ller\N{NO-BREAK SPACE} "
     clean = "Sea'n O'Brien-M\N{LATIN SMALL LETTER U WITH DIAERESIS}ller"
     assert typography.clean_name(raw) == clean
     assert typography.clean_name(clean) == clean

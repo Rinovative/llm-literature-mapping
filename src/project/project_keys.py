@@ -1,15 +1,21 @@
-"""Work keys and PDF names of a literature project (plan decision D6).
+"""Citation labels, work keys and PDF names of a literature project (plan decision D6).
 
 Responsibilities:
-  - Parse the author part of a legacy citation label into surnames and an et-al flag
+  - Format the citation label `F1 (Y)`, `F1, F2 (Y)` or `F1, F2 et al. (Y)` from author families and the year, the one
+    label format (`citation_label`), and read a label back into its first two names and an et-al flag
+    (`citation_label_names`, any script) or into key authors (`parse_citation_label`, ASCII-transliterable names only)
   - Build the unsuffixed work key `Year_Author1[_Author2][_etal]_Title_words` with the length rule of at most 76 characters
-  - Assign new works, in work order and next to the works already in the project, unique keys (collision suffix directly after
-    the year) and unique PDF names (the key plus further title words, at most 80 characters including `.pdf`)
+  - Assign new works, in work order and next to the works already in the project and the file names on disk, unique keys
+    (collision suffix directly after the year) and unique PDF names (the key plus further title words, at most 80
+    characters including `.pdf`), by the one reservation rule (`Reservations`) that also revalidates names given earlier
 
 Design principles:
-  - Pure string functions: no files, no state; the same input always gives the same keys and names
-  - ASCII only: NFKC, an explicit map for umlauts and other European letters, then NFKD without combining marks; case is kept;
-    a surname that keeps another letter is refused, a title word drops it
+  - Pure string functions: no files and no module state; the same input always gives the same keys and names
+  - ASCII only: NFKC, Greek by ISO 843 (type TL, folded to ASCII) and Cyrillic by ISO 9:1995, an explicit map for umlauts
+    and other European letters, then NFKD without combining marks; case is kept; a surname that keeps another letter (any
+    other script) is refused, a title word drops it
+  - A label's output reads back through the label grammar to the families it was formatted from; `citation_label`
+    refuses input for which it would not
   - A compound joined by hyphens, en dashes or minus signs is one title word, written with `_` between all its parts and
     significant when any part is; whitespace, slashes, em dashes and joiners next to whitespace separate words; standalone
     articles are dropped
@@ -17,22 +23,33 @@ Design principles:
     except a title without any significant word, which keeps all its words, and the last-resort cut of a key at 76 characters
   - The year is missing or has four digits, so the cut at 76 characters always keeps the year and its collision suffix
   - Every key reserves its own bare `<key>.pdf`: no other work's PDF name takes it, and a new key whose bare name an existing
-    work holds counts as a collision, so the bare name is always a free fallback
+    work or a file on disk holds counts as a collision, so the bare name is always a free fallback
   - Keys and PDF names are compared case-insensitively, so they stay distinct on case-insensitive file systems
 
 This module does NOT:
   - Read or write records, rename files or decide which works exist
   - Fetch metadata: year and title come from the caller
+  - Change the record's spelling of a name: the transliteration serves the key only
+
+Notes:
+  Greek (ISO 843 TL, ASCII-folded):
+    a letter and the combining marks that follow it after NFKC form one cluster, so a separate mark counts as the letter's
+    own: upsilon becomes u after alpha, epsilon, eta, omicron or omega (a diphthong) unless its cluster carries a
+    dialytika, and that u stays lower case after a capital (capital omicron with either upsilon gives Ou); every other
+    capital gives its letters with the first one capitalised (capital theta gives Th).
+
 """
 
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 MAX_KEY = 76  # characters of a key; key plus ".pdf" then always fits into MAX_PDF_NAME
 MAX_PDF_NAME = 80  # characters of a PDF name including ".pdf"
 NO_YEAR = "nd"  # year part of a work without year
+ET_AL_FROM = 3  # authors from which the citation label says "et al." and the key "etal"
+NO_YEAR_LABEL = "n.d."  # year of a citation label without year
 
 _PDF_SUFFIX = ".pdf"
 _ET_AL = "etal"
@@ -42,6 +59,15 @@ _TRANSLITERATION = str.maketrans(
     | {"\N{LATIN SMALL LETTER DOTLESS I}": "i"}  # named: the literal letter is easily mistaken for "i"
     | {"Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ẞ": "Ss", "Ø": "O", "Æ": "Ae", "Œ": "Oe", "Ł": "L", "Đ": "D", "Ð": "D", "Þ": "Th"}
 )
+_GREEK_LATIN = ["a", "v", "g", "d", "e", "z", "i", "th", "i", "k", "l", "m", "n", "x", "o", "p", "r", "s", "s", "t", "y", "f", "ch", "ps", "o"]
+_GREEK = dict(zip("αβγδεζηθικλμνξοπρσςτυφχψω", _GREEK_LATIN, strict=True))
+_UPSILON = "\N{GREEK SMALL LETTER UPSILON}"
+_DIPHTHONG_FIRST = frozenset("αεηοω")  # the vowels after which upsilon is u
+# ISO 9:1995; the NFKD step then drops the marks, and the hard and soft signs (ISO 9 primes) are dropped here.
+_HAT, _GRAVE = "\N{COMBINING CIRCUMFLEX ACCENT}", "\N{COMBINING GRAVE ACCENT}"
+_CYRILLIC_LATIN = [*"abvgdeëžzijklmnoprstufhcčšŝ", "", "y", "", "è", "û", "â", *"êìï", f"g{_GRAVE}", *"ŭđǰćǵḱẑ", f"l{_HAT}", f"n{_HAT}", f"d{_HAT}"]
+_CYRILLIC_LOWER = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяєіїґўђјћѓќѕљњџ", _CYRILLIC_LATIN, strict=True))
+_CYRILLIC = str.maketrans(_CYRILLIC_LOWER | {letter.upper(): latin.capitalize() for letter, latin in _CYRILLIC_LOWER.items()})
 # Separators cut a title into chunks and joiners cut a chunk into compound parts, so a joiner next to whitespace only separates.
 _WORD_SEPARATORS = re.compile(r"[\s/\N{EM DASH}\N{HORIZONTAL BAR}]+")
 _COMPOUND_JOINERS = re.compile(r"[\-\N{HYPHEN}\N{NON-BREAKING HYPHEN}\N{FIGURE DASH}\N{EN DASH}\N{MINUS SIGN}]")
@@ -111,9 +137,71 @@ class WorkNames:
     pdf_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class Reservations:
+    """The keys and PDF names a new work must avoid, case-folded (module Design principles).
+
+    Attributes
+    ----------
+    keys : set[str]
+        Reserved keys; each also reserves its bare `<key>.pdf`.
+    pdf_names : set[str]
+        Held PDF names: of works, and of files on disk.
+
+    """
+
+    keys: set[str]
+    pdf_names: set[str]
+
+    def key_taken(self, key: str) -> bool:
+        """Return whether a key collides: it is reserved, or a held PDF name is its bare `<key>.pdf`."""
+        return key.casefold() in self.keys or (key + _PDF_SUFFIX).casefold() in self.pdf_names
+
+    def name_taken(self, pdf_name: str) -> bool:
+        """Return whether a PDF name is held or is the bare `<key>.pdf` of a reserved key."""
+        folded = pdf_name.casefold()
+        return folded in self.pdf_names or (folded.endswith(_PDF_SUFFIX) and folded.removesuffix(_PDF_SUFFIX) in self.keys)
+
+    def reserve(self, names: WorkNames) -> None:
+        """Reserve the key and the PDF name of a work."""
+        self.keys.add(names.key.casefold())
+        self.pdf_names.add(names.pdf_name.casefold())
+
+
+def reservations(existing: Mapping[str, str | None], files: Iterable[str] = ()) -> Reservations:
+    """Return the reservations of the existing works (key to PDF name, None for a work without one) and of the file names on disk."""
+    return Reservations({key.casefold() for key in existing}, {name.casefold() for name in (*existing.values(), *files) if name is not None})
+
+
+def _romanize_greek(text: str) -> str:
+    """Return the text with each Greek letter by ISO 843 folded to ASCII, its cluster's marks dropped (module Notes)."""
+    clusters: list[str] = []
+    for char in text:
+        if clusters and unicodedata.combining(char):  # a mark with no character before it starts a cluster of its own
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+    latin: list[str] = []
+    previous = ""
+    for cluster in clusters:
+        decomposed = unicodedata.normalize("NFD", cluster)
+        base, marks = decomposed[0], decomposed[1:]
+        lower = base.lower()
+        if lower not in _GREEK:
+            latin.append(cluster)
+            previous = ""
+            continue
+        diphthong = lower == _UPSILON and previous in _DIPHTHONG_FIRST and "\N{COMBINING DIAERESIS}" not in marks
+        letters = "u" if diphthong else _GREEK[lower]
+        latin.append(letters.capitalize() if base.isupper() and not diphthong else letters)
+        previous = lower
+    return "".join(latin)
+
+
 def _transliterate(text: str) -> str:
-    """Return the text after NFKC, the explicit letter map and NFKD; combining marks remain as separate characters."""
-    return unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text).translate(_TRANSLITERATION))
+    """Return the text after NFKC, Greek and Cyrillic romanisation, the explicit letter map and NFKD; combining marks remain."""
+    romanized = _romanize_greek(unicodedata.normalize("NFKC", text)).translate(_CYRILLIC)
+    return unicodedata.normalize("NFKD", romanized.translate(_TRANSLITERATION))
 
 
 def _ascii(text: str) -> str:
@@ -182,25 +270,25 @@ def _suffix(number: int) -> str:
     return letters
 
 
-def _pdf_name(key: str, rest: list[str], unavailable: set[str]) -> str:
-    """Return the key plus the longest continuation of rest that fits, is available and does not end on a small word."""
+def _pdf_name(key: str, rest: list[str], reserved: Reservations) -> str:
+    """Return the key plus the longest continuation of rest that fits, is not taken and does not end on a small word."""
     for count in range(len(rest), 0, -1):
         name = "_".join([key, *rest[:count]]) + _PDF_SUFFIX
-        if len(name) <= MAX_PDF_NAME and not _is_small(rest[count - 1]) and name.casefold() not in unavailable:
+        if len(name) <= MAX_PDF_NAME and not _is_small(rest[count - 1]) and not reserved.name_taken(name):
             return name
     return key + _PDF_SUFFIX
 
 
-def parse_citation_label(label: str) -> CitationAuthors:
-    """Read the surnames of a legacy citation label such as `Lin, Su et al. (2026)`.
+def citation_label_names(label: str) -> tuple[tuple[str, ...], bool]:
+    """Read the first two names and the et-al flag of a citation label such as `Lin, Su et al. (2026)`, in any script.
 
-    The year in parentheses is ignored; the work's year field is the source. A label that lists three or more
-    names keeps the first two and counts as "et al." (D6: three or more authors are the first two plus etal).
+    The year in parentheses is ignored. A label that lists three or more names keeps the first two and counts as
+    "et al." (D6: three or more authors are the first two plus etal).
 
     Raises
     ------
     ValueError
-        When the label has no parentheses, no name, an empty name field (any of them) or a name without ASCII transliteration.
+        When the label has no parentheses, no name or an empty name field (any of them).
 
     """
     match = _LABEL.match(label.strip())
@@ -212,8 +300,65 @@ def parse_citation_label(label: str) -> CitationAuthors:
     if not all(names):
         msg = f"citation label {label!r} has an empty name field"
         raise ValueError(msg)
+    return names[:_TWO], et_al_count > 0 or len(names) > _TWO
+
+
+def citation_label(families: Sequence[str], year: int | None) -> str:
+    """Return the citation label `F1 (Y)`, `F1, F2 (Y)` or `F1, F2 et al. (Y)` (et al. from ET_AL_FROM families on).
+
+    Parameters
+    ----------
+    families : Sequence[str]
+        The authors' family names in author order, as the record keeps them (any script).
+    year : int | None
+        The year; None gives NO_YEAR_LABEL.
+
+    Raises
+    ------
+    ValueError
+        When the label would not read back (`citation_label_names`) to the first two families and the et-al flag: no
+        family, a blank one, one with a comma or parenthesis, surrounding whitespace or an "et al." tail.
+
+    """
+    et_al = len(families) >= ET_AL_FROM
+    label = f"{', '.join(families[:_TWO])}{' et al.' if et_al else ''} ({NO_YEAR_LABEL if year is None else year})"
     try:
-        return CitationAuthors(names[:_TWO], et_al_count > 0 or len(names) > _TWO)
+        read = citation_label_names(label)
+    except ValueError as error:
+        msg = f"the families {list(families)} give no citation label: {error}"
+        raise ValueError(msg) from error
+    if read != (tuple(families[:_TWO]), et_al):
+        msg = f"the label {label!r} reads back to the names {list(read[0])}{' et al.' if read[1] else ''}"
+        raise ValueError(msg)
+    return label
+
+
+def citation_authors(families: Sequence[str]) -> CitationAuthors:
+    """Return the key authors of the families: the first two, et al. from ET_AL_FROM families on.
+
+    Raises
+    ------
+    ValueError
+        When there is no family or one of the first two does not transliterate to ASCII letters and digits (`CitationAuthors`).
+
+    """
+    return CitationAuthors(tuple(families[:_TWO]), et_al=len(families) >= ET_AL_FROM)
+
+
+def parse_citation_label(label: str) -> CitationAuthors:
+    """Read the key authors of a citation label such as `Lin, Su et al. (2026)` (`citation_label_names`).
+
+    The year in parentheses is ignored; the work's year field is the source.
+
+    Raises
+    ------
+    ValueError
+        When the label has no parentheses, no name, an empty name field (any of them) or a name without ASCII transliteration.
+
+    """
+    names, et_al = citation_label_names(label)
+    try:
+        return CitationAuthors(names, et_al)
     except ValueError as error:
         msg = f"citation label {label!r}: {error}"
         raise ValueError(msg) from error
@@ -231,7 +376,9 @@ def work_key(year: int | None, authors: CitationAuthors, title: str) -> str:
     return _fit_key(_year_part(year), authors, _title_part(_title_words(title)))[0]
 
 
-def assign_names(entries: Sequence[tuple[int | None, CitationAuthors, str]], existing: Mapping[str, str | None]) -> list[WorkNames]:
+def assign_names(
+    entries: Sequence[tuple[int | None, CitationAuthors, str]], existing: Mapping[str, str | None], *, files: Iterable[str] = ()
+) -> list[WorkNames]:
     """Return a unique key and a unique PDF name for each new work, in input order.
 
     Parameters
@@ -240,6 +387,8 @@ def assign_names(entries: Sequence[tuple[int | None, CitationAuthors, str]], exi
         Year, authors and title of each new work, in work order.
     existing : Mapping[str, str | None]
         The keys already in the project and their PDF names (None for a work without one).
+    files : Iterable[str]
+        Names of files on disk, held like PDF names (`reservations`).
 
     Returns
     -------
@@ -253,31 +402,29 @@ def assign_names(entries: Sequence[tuple[int | None, CitationAuthors, str]], exi
 
     Notes
     -----
-    Keys first: a key that equals an existing or an earlier assigned key, or whose bare `<key>.pdf` an existing work holds, gets
-    the suffix a, b, ..., z, aa, ab, ... directly after the year part and is shortened again if needed; the first holder keeps the
-    unsuffixed key. Then PDF names in input order: the key plus the longest continuation of the title words after those the key
-    kept, within MAX_PDF_NAME characters and not ending on a small word, that neither an existing nor an earlier work holds and
-    that is not another work's bare `<key>.pdf`; the work's own bare name is the fallback and always free.
+    Keys first: a key that equals an existing or an earlier assigned key, or whose bare `<key>.pdf` an existing work or a file
+    holds, gets the suffix a, b, ..., z, aa, ab, ... directly after the year part and is shortened again if needed; the first
+    holder keeps the unsuffixed key. Then PDF names in input order: the key plus the longest continuation of the title words
+    after those the key kept, within MAX_PDF_NAME characters and not ending on a small word, that neither an existing nor an
+    earlier work nor a file holds and that is not another work's bare `<key>.pdf`; the work's own bare name is the fallback
+    and always free. All comparisons ignore case (`Reservations`).
 
     """
     year_parts = [_year_part(year) for year, _, _ in entries]
-    # Compared case-insensitively, so keys and PDF names stay distinct on case-insensitive file systems too.
-    held = {name.casefold() for name in existing.values() if name is not None}
-    taken = {key.casefold() for key in existing}
+    reserved = reservations(existing, files)
     keyed: list[tuple[str, list[str]]] = []
     for year_part, (_, authors, title) in zip(year_parts, entries, strict=True):
         words = _title_words(title)
         part = _title_part(words)
         key, kept = _fit_key(year_part, authors, part)
         number = 0
-        while key.casefold() in taken or (key + _PDF_SUFFIX).casefold() in held:
+        while reserved.key_taken(key):
             number += 1
             key, kept = _fit_key(year_part + _suffix(number), authors, part)
-        taken.add(key.casefold())
+        reserved.keys.add(key.casefold())  # its PDF name follows once every key is assigned
         keyed.append((key, words[kept:]))
-    unavailable = held | {key + _PDF_SUFFIX for key in taken}  # every key reserves its own bare name (taken is casefolded)
     assigned: list[WorkNames] = []
     for key, rest in keyed:
-        assigned.append(WorkNames(key, _pdf_name(key, rest, unavailable)))
-        unavailable.add(assigned[-1].pdf_name.casefold())
+        assigned.append(WorkNames(key, _pdf_name(key, rest, reserved)))
+        reserved.pdf_names.add(assigned[-1].pdf_name.casefold())
     return assigned

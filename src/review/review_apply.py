@@ -71,9 +71,14 @@ Notes:
   its final id when it is applied (`project_ids`, which never reuses an id a check or audit path names). A unit's value
   after `materialize` must equal its verified outcome's value (an addition's compared without its id). Checks: keep
   `confirmed`, correct `corrected`, add `added` (at the new entry's path for an addition), digest over the final record
-  and the unit's binding; a removal or a rejected proposal writes none; a declined or refused unit withdraws the check
-  of its path (audit `check_withdrawn`). Audit entries name `<role>:<model>` of the role that decided: the arbiter if
-  it decided, else the checker.
+  and the unit's binding; a removal or a rejected proposal or identity writes none; a declined or refused unit
+  withdraws the check of its path (audit `check_withdrawn`). Audit entries name `<role>:<model>` of the role that
+  decided: the arbiter if it decided, else the checker.
+  Metadata pass (the pass of the plan and of every stage record, one per run): an accepted `metadata.bibliography`
+  unit writes the four checks of `project_checks.BIBLIOGRAPHIC_PATHS`, each `confirmed` when its exact JSON value stayed
+  and `corrected` otherwise, all with the unit's binding; a declined or refused unit and a work out of scope (decided by
+  `gate`) withdraw the existing checks of those four paths, one `check_withdrawn` each. The report gives each work's
+  version: the accepted bundle's, else `unresolved`.
   Not reviewed: the run's manifests' `not_reviewed` lines, a resource proposal naming no work of the project, and
   every other alternative of a resource that names no work and lies under no item path of a project work.
 
@@ -87,7 +92,7 @@ import re
 import stat
 import threading
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -116,6 +121,7 @@ REPORT = "apply_report.md"
 TEMPORARY = ".review.{}.tmp"  # the temporary file of a record replacement in the target's folder, by run and target
 _RECORDS: Mapping[str, type[schema.Work] | type[schema.Resource]] = MappingProxyType({"works": schema.Work, "resources": schema.Resource})
 _OUTCOMES: Mapping[str, str] = MappingProxyType({"keep": "confirmed", "correct": "corrected", "add": "added"})
+_BIBLIOGRAPHIC = tuple(sorted(checks.BIBLIOGRAPHIC_PATHS))  # the checks a metadata unit writes or withdraws
 _IN_PROCESS = threading.Lock()
 
 type _Owner = schema.Work | schema.Resource
@@ -217,6 +223,7 @@ class _Run:
     outcomes: Mapping[str, model.GroupOutcome]
     files: Mapping[str, Mapping[str, str]]  # sha256 of every file of every group folder, read right before its verification and the same after it
     records: Sequence[model.StageRecord]  # the stage records among those files
+    items: model.ItemMode  # the one pass every stage record and the plan name
 
 
 @dataclasses.dataclass(slots=True)
@@ -324,28 +331,31 @@ def _unchanged(project: Path, run: Path, locks: _Locks, state: _Run) -> None:
         raise ValueError(msg)
 
 
-def _planned(run: Path, locks: _Locks) -> list[str]:
-    """Return the groups of the run (`groups`), refusing a plan of the runner in the run folder that plans a group not among them.
+def _planned(run: Path, locks: _Locks) -> tuple[list[str], model.ItemMode | None]:
+    """Return the groups of the run (`groups`) and the pass its plan names, refusing a plan that plans a group not among them.
 
     The plan is read through `_file` and must load as `review_model.RunPlan`; a run folder without plan (one the stage
-    functions built alone) is not checked.
+    functions built alone) is not checked and names no pass.
     """
     names = groups(run)
-    if os.path.lexists(run / model.PLAN):
-        plan = model.RunPlan.model_validate(store.read_yaml(_file(run, model.PLAN, locks)))
-        if missing := [group.name for group in plan.groups if group.name not in names]:
-            msg = f"{run / model.PLAN} plans groups {missing} that have no folder; a run is applied once every planned group is finished"
-            raise ValueError(msg)
-    return names
+    if not os.path.lexists(run / model.PLAN):
+        return names, None
+    plan = model.RunPlan.model_validate(store.read_yaml(_file(run, model.PLAN, locks)))
+    if missing := [group.name for group in plan.groups if group.name not in names]:
+        msg = f"{run / model.PLAN} plans groups {missing} that have no folder; a run is applied once every planned group is finished"
+        raise ValueError(msg)
+    return names, plan.items
 
 
-def _verified(project: Path, run: Path, cache: Path, locks: _Locks, names: Sequence[str]) -> _Run:
-    """Return the run with the project loaded and the chain of every group of `names` (`_planned`) verified; a work in two groups refuses.
+def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: tuple[Sequence[str], model.ItemMode | None]) -> _Run:
+    """Return the run with the project loaded and the chain of every group of `planned` (`_planned`) verified.
 
-    The files of a group are read right before its `verify_chain` and must be unchanged right after it, so the owner
-    records and page-text bindings taken from the stage records among those bytes are those it verified; the project
-    files and the files of every group are compared again last, so a group added or removed since `_planned` refuses.
+    A work in two groups refuses, and so do stage records of two passes or of another pass than the plan's. The files
+    of a group are read right before its `verify_chain` and must be unchanged right after it, so the owner records and
+    page-text bindings taken from the stage records among those bytes are those it verified; the project files and the
+    files of every group are compared again last, so a group added or removed since `_planned` refuses.
     """
+    names, items = planned
     if not names:
         msg = f"run folder {run} holds no group"
         raise ValueError(msg)
@@ -366,7 +376,11 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, names: Seque
     if repeated := sorted({key for key in keys if keys.count(key) > 1}):
         msg = f"works {repeated} are in more than one group of run {run}; a run reviews each work, so each path, once"
         raise ValueError(msg)
-    state = _Run(snapshot, loaded, outcomes, files, records)
+    passes: list[model.ItemMode] = sorted({record.items for record in records})
+    if len(passes) > 1 or (items is not None and passes != [items]):
+        msg = f"the stage records of run {run} review {passes}, its plan {items}; a run reviews one pass"
+        raise ValueError(msg)
+    state = _Run(snapshot, loaded, outcomes, files, records, passes[0])
     _unchanged(project, run, locks, state)
     return state
 
@@ -447,24 +461,28 @@ def _accept(composition: _Composition, group: str, item: model.Item, outcome: mo
         raise ValueError(msg)
     composition.records[owner] = new
     composition.audit[owner] += entries
-    if candidate.action in _OUTCOMES:
+    if item.kind == "metadata":  # the four fields, each confirmed when its exact JSON value stayed, else corrected
+        for path in _BIBLIOGRAPHIC:
+            same = model.canonical_json(schema.resolve_field(record, path)) == model.canonical_json(schema.resolve_field(new, path))
+            composition.checks[owner][path] = ("confirmed" if same else "corrected", outcome.binding, outcome, group)
+    elif candidate.action in _OUTCOMES:
         composition.checks[owner][f"{item.path}[{new_id}]" if new_id else item.path] = (_OUTCOMES[candidate.action], outcome.binding, outcome, group)
 
 
-def _withdraw(composition: _Composition, item: model.Item, outcome: model.ItemOutcome) -> str | None:
-    """Withdraw the check of a declined or refused unit's path with a `check_withdrawn` entry; return its report line."""
-    owner = (item.owner_kind, item.owner)
+def _withdraw(composition: _Composition, owner: tuple[str, str], paths: Collection[str], outcome: model.ItemOutcome, decided_by: str) -> list[str]:
+    """Withdraw the checks of the paths of a declined, refused or unresolved unit, each with a `check_withdrawn` entry; return their report lines."""
     record = composition.record(owner)
-    check = next((entry for entry in record.checks if entry.field == item.path), None)
-    if check is None:
-        return None
+    removed = [check for check in record.checks if check.field in paths]
+    if not removed:
+        return []
     data = record.model_dump(mode="json")
-    data["checks"] = [entry for entry in data["checks"] if entry["field"] != item.path]
+    data["checks"] = [entry for entry in data["checks"] if entry["field"] not in paths]
     composition.records[owner] = type(record).model_validate(data)
     reason = f"{outcome.state} by the review of {outcome.item}" + "".join(f"; {entry}" for entry in outcome.reasons)
-    entry = {"run": composition.run, "field": item.path, "action": "check_withdrawn", "previous": check.model_dump(mode="json")}
-    composition.audit[owner].append(schema.AuditEntry.model_validate(entry | {"reason": reason, "decided_by": _decider(outcome)}))
-    return f"{_owner_path(*owner)}: {item.path} ({check.outcome})"
+    for check in removed:
+        entry = {"run": composition.run, "field": check.field, "action": "check_withdrawn", "previous": check.model_dump(mode="json")}
+        composition.audit[owner].append(schema.AuditEntry.model_validate(entry | {"reason": reason, "decided_by": decided_by}))
+    return [f"{_owner_path(*owner)}: {check.field} ({check.outcome})" for check in removed]
 
 
 def _final(composition: _Composition, owner: tuple[str, str]) -> _Owner:
@@ -523,26 +541,36 @@ def _not_reviewed(loaded: store.Project, manifests: Sequence[model.WorkManifest]
     return list(dict.fromkeys(lines))
 
 
-def _group_report(group: str, outcome: model.GroupOutcome, composition: _Composition, withdrawn: Sequence[str]) -> GroupReport:
+def _version(entry: model.ItemOutcome, items: model.ItemMode) -> list[str]:
+    """Return the version line of a work's unit in the metadata pass (none for another unit or pass)."""
+    return [f"version {version(entry)}"] if items == "metadata" and entry.path in {review_manifest.BIBLIOGRAPHY, ""} else []
+
+
+def _group_report(group: str, outcome: model.GroupOutcome, composition: _Composition, withdrawn: Sequence[str], items: model.ItemMode) -> GroupReport:
     noted = [(owner, field, entry) for owner, found in composition.checks.items() for field, entry in found.items()]
     written = [f"{_owner_path(*owner)}: {field} ({entry[0]})" for owner, field, entry in noted if entry[3] == group]
-    units = [UnitReport(work=entry.work, item=entry.item, state=entry.state, reasons=list(entry.reasons)) for entry in outcome.items]
+    units = [
+        UnitReport(work=entry.work, item=entry.item, state=entry.state, reasons=[*entry.reasons, *_version(entry, items)]) for entry in outcome.items
+    ]
     identity = "identity proposal; apply writes no record"
     units += [UnitReport(work=entry.work, item=entry.item, state="accepted", reasons=[identity]) for entry in outcome.identity]
     return GroupReport(group=group, units=units, checks_written=written, checks_withdrawn=list(withdrawn))
 
 
-def _compose(project: Path, run: Path, cache: Path, locks: _Locks, names: Sequence[str]) -> tuple[_Run, dict[str, tuple[str, str]], ApplyReport]:
-    """Return the verified run of the groups `names`, the new text of every changed record with its old sha256 by project path, and the report.
+def _compose(
+    project: Path, run: Path, cache: Path, locks: _Locks, planned: tuple[Sequence[str], model.ItemMode | None]
+) -> tuple[_Run, dict[str, tuple[str, str]], ApplyReport]:
+    """Return the verified run of the `planned` groups, the new text of every changed record with its old sha256 by project path, and the report.
 
     Two units deciding the same owner path (an addition identified by its slot and proposal) refuse the run, whatever
     their states (module notes).
     """
-    state = _verified(project, run, cache, locks, names)
+    state = _verified(project, run, cache, locks, planned)
     loaded = state.loaded
     texts = _texts(project, loaded, state.records, cache)
     manifests = {
-        group: {key: review_manifest.build_manifest(loaded, key, texts.get(key)) for key in found.keys} for group, found in state.outcomes.items()
+        group: {key: review_manifest.build_manifest(loaded, key, texts.get(key), state.items) for key in found.keys}
+        for group, found in state.outcomes.items()
     }
     units = [
         (group, _unit_item(manifests[group][entry.work], entry.item), entry)
@@ -559,8 +587,12 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, names: Sequen
     for group, item, entry in units:
         if entry.state == "accepted":
             _accept(composition, group, item, entry, texts)
-        elif entry.item == item.id and item.kind != "proposal" and (line := _withdraw(composition, item, entry)):
-            withdrawn[group].append(line)
+        elif entry.item == item.id and item.kind != "proposal":
+            paths = _BIBLIOGRAPHIC if item.kind == "metadata" else (item.path,)
+            withdrawn[group] += _withdraw(composition, (item.owner_kind, item.owner), paths, entry, _decider(entry))
+    for group, outcome in state.outcomes.items():  # a work the metadata pass excludes loses its bibliographic checks, by the gate
+        excluded = [entry for entry in outcome.items if entry.state == "unresolved" and state.items == "metadata"]
+        withdrawn[group] += [line for entry in excluded for line in _withdraw(composition, ("work", entry.work), _BIBLIOGRAPHIC, entry, "gate")]
     finals = {owner: _final(composition, owner) for owner in composition.records}
     _validated(loaded, finals)
     files: dict[str, tuple[str, str]] = {}
@@ -568,7 +600,7 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, names: Sequen
         path, text = _owner_path(*owner), store.dump_record(final)
         if _digest(text.encode("utf-8")) != state.snapshot[path]:
             files[path] = (state.snapshot[path], text)
-    reports = [_group_report(group, outcome, composition, withdrawn[group]) for group, outcome in state.outcomes.items()]
+    reports = [_group_report(group, outcome, composition, withdrawn[group], state.items) for group, outcome in state.outcomes.items()]
     not_reviewed = _not_reviewed(loaded, [manifest for found in manifests.values() for manifest in found.values()])
     return state, files, ApplyReport(run=run.name, groups=reports, replaced=sorted(files), not_reviewed=not_reviewed)
 
@@ -722,6 +754,13 @@ def groups(run: Path) -> list[str]:
     ]
 
 
+def version(entry: model.ItemOutcome) -> str:
+    """Return the PDF version a unit of the metadata pass decided: the accepted bundle's `published` or `other`, else `unresolved`."""
+    if entry.state == "accepted" and entry.candidate is not None:
+        return model.BibliographyValue.model_validate(entry.candidate.value).version
+    return "unresolved"
+
+
 @contextlib.contextmanager
 def hold_run(run: Path) -> Iterator[None]:
     """Hold the mutex of a run for a whole start of the runner: the process lock and the `flock` lock of `<run>/.apply.lock`.
@@ -770,8 +809,9 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
         then), the run or cache lies inside the project, a file the call reads or replaces is reached through a symbolic
         link or is a lock file, the run's journal does not load, a chain is refused by `review_stages.verify_chain`, a
         project record or group file changed since the stages saw it or while the call read it, a work is in two groups
-        or an owner path is decided twice in the run, a page text a chain used no longer loads as it did, an accepted
-        unit cannot be applied or gives another value than its verified outcome, or the composed project is invalid;
+        or an owner path is decided twice in the run, the stage records name two passes or another than the plan, a
+        page text a chain used no longer loads as it did, an accepted unit cannot be applied or gives another value than
+        its verified outcome, or the composed project is invalid;
         nothing is replaced then, and an earlier attempt's staging and journal stay moved aside (module notes).
     yaml.YAMLError
         If the run's `run.yaml` is no YAML document; nothing is written then.
@@ -784,10 +824,10 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
         if blocking := sorted(path.relative_to(project).as_posix() for path in [*project.glob(f"{MARKER}*"), *leftovers]):
             msg = f"{', '.join(blocking)} exists in {project}: recover that run first"
             raise RuntimeError(msg)
-        names = _planned(run, locks)  # before anything is written
+        planned = _planned(run, locks)  # before anything is written
         if os.path.lexists(run / STAGING) or os.path.lexists(run / JOURNAL):
             _abandon(project, run, locks)
-        state, files, report = _compose(project, run, cache, locks, names)
+        state, files, report = _compose(project, run, cache, locks, planned)
         journal, sha256 = _stage(project, run, files, report)
         _unchanged(project, run, locks, state)
         payloads, rendered = _preflight(project, run, journal, locks, started=False)

@@ -10,6 +10,7 @@ Responsibilities:
     collapsed by normalization, a quote on the next page, fuzzy scores of part of the quote or window, signed numbers
     and quoted negations, and a rejected fuzzy hit that hides an eligible one
   - Check pdfium's mark between a letter and a non-lowercase letter read as a hyphen, and a digit or a real hyphen not
+  - Check that joining the line-break hyphenation of a raw text (`join_wraps`) keeps every other line break
   - Pin the known false join of a suspended hyphen before a line break and a lowercase word
 
 Design principles:
@@ -117,6 +118,10 @@ def test_pdfium_marker_before_a_non_lowercase_letter_reads_as_a_hyphen(raw: str,
     page = f"The learned model uses {raw} in every rollout of the benchmark."
     check = quotes.verify_quote(f"The learned model uses {written} in every rollout of the benchmark.", (page,), 1)
     assert (check.status, check.page) == (status, 1)
+
+
+def test_join_wraps_joins_a_line_break_hyphen_and_keeps_every_other_line_break() -> None:
+    assert quotes.join_wraps("An experi-\nment of\nNavier-\nStokes flow") == "An experiment of\nNavier-\nStokes flow"
 
 
 def test_hyphenation_across_a_page_break_counts_for_the_page_where_the_match_starts() -> None:

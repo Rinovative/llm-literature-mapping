@@ -11,7 +11,9 @@ Responsibilities:
     or blank source value keeps the record value; and that a later run with a differing source (a less precise date
     too) changes no record and reports the difference as not applied
   - Check the citation edges: a new `cites` relation, none beside a typed relation to the same target, and a typed relation
-    without citation evidence reported; and the PDF identity `match`
+    without citation evidence reported; and the PDF identity `match`, whose surnames are the families of a title-page
+    bibliography (a multi-word family as one phrase, a straight apostrophe found printed curly) when the record holds
+    one, else the last word of each author name
   - Check the identity gate once per treatment: a filed PDF whose text was read decides (`match` applies the found work,
     `mismatch` applies nothing, whatever the route); without one, the record DOI applies, a title search only when an
     author surname agrees and the answer of the hit's DOI still passes the search rule (a shorter title or a distant
@@ -56,10 +58,12 @@ from src.project import project_schema as schema
 from src.project import project_store as store
 from src.sources import sources_http as http
 from src.sources import sources_identify as identify
+from src.sources import sources_openalex as openalex
 
 ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Network", "2021_Beta_Method", "2019_Gamma_Model", "2022_Delta_Net"
 OPENALEX = "https://api.openalex.org/works"
 GAMMA_TITLE = "Gamma Model for Granular Flows"
+GRAPH_TITLE = "Graph Networks for Granular Flow"  # the work of the PDF identity tests
 SEARCH = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': GAMMA_TITLE})}"
 BETA_SEARCH = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': 'Beta Method'})}"
 NO_AGREEMENT = "identity not evidenced: record title and authors do not match"
@@ -641,3 +645,31 @@ def test_the_script_reports_a_held_project_lock_in_one_line(
     assert len(lines) == 1
     assert lines[0].startswith("identification failed: ")
     assert ".review.lock is held" in lines[0]
+
+
+def _identified(given: str, family: str, *, checked: bool) -> schema.Work:
+    """Return an identified work of one author titled `GRAPH_TITLE`, when checked with a title-page bibliography of that author."""
+    key = "2020_Graph_Networks"
+    metadata: dict[str, Any] = {"title": GRAPH_TITLE, "citation_label": f"{family} (2020)", "authors": [f"{given} {family}"], "year": 2020}
+    metadata |= {"identified_from": {"artifact": "openalex", "ref": "W1"}, "pdf": {"name": f"{key}.pdf"}}
+    if checked:  # another version, its byline locator citing the declared PDF
+        byline = {"status": "unverified", "source": {"artifact": "pdf", "ref": f"{key}.pdf"}}
+        metadata["bibliography"] = {"version": "other", "names": [{"family": family, "given": given}], "byline": byline}
+    return schema.Work.model_validate(_work(key, GRAPH_TITLE) | {"metadata": metadata})
+
+
+def test_the_pdf_identity_searches_a_bibliography_family_as_one_phrase() -> None:
+    checked, unchecked = _identified("Jan", "van der Waals", checked=True), _identified("Jan", "van der Waals", checked=False)
+    phrase, last_word = [f"{GRAPH_TITLE}\nJ. D. van der Waals1\nAbstract"], [f"{GRAPH_TITLE}\nPeter Waals\nAbstract"]
+    assert identify.pdf_identity(checked, phrase).status == "match"
+    assert identify.pdf_identity(checked, last_word).status == "mismatch"  # the family is the whole phrase
+    assert identify.pdf_identity(unchecked, last_word).status == "match"  # without bibliography: the last word, as before
+    found = openalex.SourceWork("openalex", "W1", None, GRAPH_TITLE, ("Peter Waals",), 2020, None, None, ())
+    assert identify._check_pdf(checked, last_word, found) == identify.PdfCheck("match", "")  # the found authors, not the checked families
+
+
+def test_the_pdf_identity_finds_a_family_printed_with_a_curly_apostrophe_or_a_unicode_hyphen() -> None:
+    checked = _identified("Ryan", "O'Neill", checked=True)  # the family as typography.clean_name stores a byline with a curly apostrophe
+    assert identify.pdf_identity(checked, [f"{GRAPH_TITLE}\nRyan O\N{RIGHT SINGLE QUOTATION MARK}Neill1\nAbstract"]).status == "match"
+    checked = _identified("Alvaro", "Sanchez-Gonzalez", checked=True)  # stored with `-`, printed with U+2010
+    assert identify.pdf_identity(checked, [f"{GRAPH_TITLE}\nAlvaro Sanchez\N{HYPHEN}Gonzalez1\nAbstract"]).status == "match"

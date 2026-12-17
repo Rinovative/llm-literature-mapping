@@ -43,6 +43,11 @@ Notes:
   A stage with no unit to decide is skipped: its prepare returns None and writes nothing.
   Models: `prepare_worker` writes the given models to `models.yaml`, `ingest_worker` refuses a `models.yaml` that differs
   from the models it is given, and every later call reads them from the file the worker's record binds.
+  Pass (`review_model.ItemMode`): `prepare_worker` and `ingest_worker` are given it, every record binds it (`items`),
+  and every later call reads it from `worker.record.json`. The metadata pass builds the manifests with their one
+  `metadata.bibliography` item, shows each PDF's first `sources_identify.TEXT_PAGES` pages, each rendered alone, its own
+  instructions and no vocabulary, relation target or completeness slot; the stage records still bind the whole page texts.
+  A checker's ok there needs a gated worker position: an ok for a position the gate refused refuses the answer.
   Records bind the project (folder name, `project.yaml`), each file under `taxonomy/` (the gate reads the block
   hierarchy, which the vocabulary does not show), every group file the stage read or wrote (the page files, manifests
   and models, every file of the stages done before it, whose records it verifies, and its own task, answer and gated
@@ -57,8 +62,9 @@ Notes:
   Replies (`_offered`, one table for the task and the answer): adopt (C gated) and reject (a checker-only addition)
   name C's ref, keep (W gated) and answer name W's. An arbiter case shows the checker's objection, the worker's reply
   with its reason and the gated options.
-  An out-of-scope work gives one `unresolved` outcome (item `work`); accepted identity units are listed in `identity`
-  of the outcome, not in `items`.
+  An out-of-scope work gives one `unresolved` outcome (item `work`); accepted identity proposals (`propose_identity`)
+  are listed in `identity` of the outcome, not in `items`, while an accepted identity reject is an item whose first
+  reason is `rejected: <its reason>`.
 
 """
 
@@ -80,6 +86,7 @@ from src import common, evidence
 from src.extraction import extraction_inputs as inputs
 from src.project import project_checks as checks
 from src.project import project_store as store
+from src.sources import sources_identify as identify
 
 from . import review_gate, review_manifest
 from . import review_model as model
@@ -165,6 +172,66 @@ _ARBITER = (
     "Write arbiter.answer.yaml with decisions: exactly one per case, {work, item, choice, reason}: choice is the ref of "
     "the option that holds, or decline when none does; a declined item stays unchanged and unchecked.",
     _FORMAT[-1],
+)
+_BUNDLE = (
+    "A metadata.bibliography item is answered with action correct and the complete value {version, names, title, year, "
+    "title_quote, byline_quote, year_quote}, also when it agrees with the current value, or with reject and a reason when "
+    "a component is missing or ambiguous; an identity item with propose_identity {doi, title} and one quote on page 1, or reject.",
+    "version: published when the PDF is the published version of the work, other for a preprint, a report or an unclear version.",
+    "names: every author in byline order, {family, given}, given null when the byline prints none, family without comma "
+    "or parenthesis. Names and title in their conventional mixed case, never in all capitals; one equal to the current "
+    "value but for case keeps the current casing.",
+    "published: title the whole printed title with its subtitle, year the explicit publication year of this document; "
+    "title_quote, byline_quote and year_quote each {page, place, quote}, all on the same page, 1 or 2. A page with only a "
+    "copyright, submission or ambiguous date gives no publication year: reject.",
+    "other: title and year exactly the current ones (year null when it is null), no title_quote and no year_quote, the "
+    "byline_quote required. When the byline shows the current authors in the current order (spelling, script, accents, "
+    "initials or punctuation aside), names are the current authors, each split so that 'given family' is the current "
+    "name; when a person is missing, added or in another order, the names as printed.",
+    "byline_quote: the byline verbatim, exactly the author names with their separators (comma, semicolon, line break, "
+    "and, &) and affiliation markers (digits, superscript digits, *, †, ‡), nothing else; the title quote holds the whole "
+    "title, the year quote the phrase that dates the document.",
+    *_FORMAT,
+)
+_REVIEW = (
+    "Verify independently: the version; the title with its subtitle; the complete byline, every person in count and "
+    "order (a byline quote that leaves out an author is wrong); that the year is the publication year of this document, "
+    "not a submission, acceptance or copyright date. For another version, the current author list changes only for a "
+    "wrong or missing person or another order, never for spelling, script, initials, punctuation or presentation alone.",
+)
+# The instructions of each stage by what the run reviews; the metadata pass has no completeness slot and no vocabulary
+_INSTRUCTIONS: Mapping[model.ItemMode, Mapping[model.Stage, Sequence[str]]] = MappingProxyType(
+    {
+        "statements": MappingProxyType({"worker": _WORKER, "checker": _CHECKER, "correction": _CORRECTION, "arbiter": _ARBITER}),
+        "metadata": MappingProxyType(
+            {
+                "worker": (
+                    "Decide the title-page bibliography of every item of the manifests from the page texts of its work "
+                    "(pages: the first two physical pages of its PDF, a blank page kept numbered).",
+                    "Write worker.answer.yaml with candidates: a map from work key to a list of candidates, exactly one per item.",
+                    *_BUNDLE,
+                ),
+                "checker": (
+                    _CHECKER[0],
+                    "Write checker.answer.yaml with verdicts and completeness: [].",
+                    "verdicts: exactly one per position, {work, item, ref, verdict, reason, proposal}: ok when the decision "
+                    "holds, without proposal; objection with the reason and, where you can, a proposal: a complete candidate "
+                    "for the same item.",
+                    *_REVIEW,
+                    *_BUNDLE,
+                ),
+                "correction": (
+                    *_CORRECTION[:2],
+                    "adopt: take the checker's proposal; keep: stay with your position; answer: "
+                    "a new complete candidate of your own for the same item. Every reply but adopt gives a reason; "
+                    "only answer gives a candidate.",
+                    *_REVIEW,
+                    *_BUNDLE,
+                ),
+                "arbiter": (*_ARBITER, *_REVIEW),
+            },
+        ),
+    },
 )
 
 type _Unit = tuple[str, str]  # work key and unit
@@ -262,6 +329,7 @@ class _Group:
     texts: Mapping[str, evidence.text.PageTexts]
     models: model.Models
     read: _Reads
+    items: model.ItemMode
 
     @property
     def folder(self) -> Path:
@@ -370,7 +438,8 @@ def _identity(group: _Group, stage: model.Stage, before: Sequence[model.Stage], 
 def _head(group: _Group, stage: model.Stage, upstream: _Upstream) -> dict[str, Any]:
     before, sha256 = upstream
     last = before[-1] if before else None
-    return {"stage": stage, "run": group.run.name, "group": group.name, "keys": list(group.manifests), "upstream": last, "upstream_sha256": sha256}
+    head = {"stage": stage, "run": group.run.name, "group": group.name, "keys": list(group.manifests), "upstream": last, "upstream_sha256": sha256}
+    return head | {"items": group.items}
 
 
 def _write(group: _Group, stage: model.Stage, text: str, texts: Mapping[str, evidence.text.PageTexts], upstream: _Upstream) -> None:
@@ -406,28 +475,37 @@ def _verify(group: _Group, stage: model.Stage, upstream: _Upstream) -> None:
         raise ValueError(msg)
 
 
-def _manifests(loaded: store.Project, keys: Iterable[str], texts: Mapping[str, evidence.text.PageTexts]) -> dict[str, model.WorkManifest]:
-    return {key: review_manifest.build_manifest(loaded, key, texts.get(key)) for key in keys}
+def _manifests(
+    loaded: store.Project, keys: Iterable[str], texts: Mapping[str, evidence.text.PageTexts], items: model.ItemMode
+) -> dict[str, model.WorkManifest]:
+    return {key: review_manifest.build_manifest(loaded, key, texts.get(key), items) for key in keys}
 
 
-def _open(project: Path, run: Path, group: str, cache: Path, models: model.Models | None = None) -> _Group:
+def _open(project: Path, run: Path, group: str, cache: Path, models: model.Models | None = None, items: model.ItemMode | None = None) -> _Group:  # noqa: PLR0913 - the group's place, and the models and pass the worker's ingest is given
     """Return the prepared group, its manifests rebuilt from the current project and page texts and equal to `manifest.yaml`.
 
-    The models are the given ones, else those of `models.yaml`.
+    The models are the given ones, else those of `models.yaml`; what the group reviews is the given pass, else the one
+    `worker.record.json` names (which every later record must name as well).
     """
     inputs.refuse_inside(project, run=run, cache=cache)
     folder, read = _folder(run, group), _Reads()
+    if items is None:
+        try:
+            items = model.StageRecord.model_validate_json(read.data(folder / "worker.record.json")).items
+        except ValueError as error:
+            msg = f"{folder / 'worker.record.json'}: {error}"
+            raise ValueError(msg) from error
     loaded = _load(project, read)
     stored = read.parsed(folder / "manifest.yaml", _MANIFESTS.validate_python)
     keys = [manifest.key for manifest in stored]
     texts = _texts(project, loaded, keys, cache)
-    manifests = _manifests(loaded, keys, texts)
+    manifests = _manifests(loaded, keys, texts, items)
     if model.canonical_json(list(manifests.values())) != model.canonical_json(stored):
         msg = f"{folder / 'manifest.yaml'} differs from the manifests of the current project and page texts"
         raise ValueError(msg)
     if models is None:
         models = read.parsed(folder / "models.yaml", model.Models.model_validate)
-    return _Group(project, loaded, run, group, cache, manifests, texts, models, read)
+    return _Group(project, loaded, run, group, cache, manifests, texts, models, read, items)
 
 
 def _chain(group: _Group, until: model.Stage | None) -> _Upstream:
@@ -518,6 +596,8 @@ def _outcome(facts: Facts, state: str, chosen: model.Gated | None = None, reason
     decided: dict[model.Role, str] = {"worker": models.worker.model, "checker": models.checker.model}
     if facts.decision is not None:
         decided["arbiter"] = models.arbiter.model
+    if chosen is not None and item.kind == "identity" and chosen.candidate.action == "reject":  # no proposal: its reason names it
+        reasons = [f"rejected: {chosen.candidate.reason}", *reasons]
     return model.ItemOutcome.model_validate(
         {"work": facts.work, "item": facts.item, "owner_kind": item.owner_kind, "owner": item.owner, "path": item.path, "state": state}
         | {"decided": decided, "reasons": list(reasons)}
@@ -584,30 +664,41 @@ def _group_outcome(group: _Group, facts: Sequence[Facts]) -> model.GroupOutcome:
             items.append(model.ItemOutcome.model_validate(unresolved | {"reasons": [manifest.reason or ""]}))
         for fact in (fact for fact in facts if fact.work == key):
             result = transition(fact)
-            if isinstance(result, model.ItemOutcome):
-                (identity if result.state == "accepted" and fact.manifest_item.kind == "identity" else items).append(result)
+            if isinstance(result, model.ItemOutcome):  # only an identity unit can propose an identity (`review_gate`)
+                proposed = result.state == "accepted" and result.candidate is not None and result.candidate.action == "propose_identity"
+                (identity if proposed else items).append(result)
     return model.GroupOutcome(run=group.run.name, group=group.name, keys=list(group.manifests), items=items, identity=identity)
 
 
 # ---------------------------------------------------------------- tasks
-def _context(group: _Group, instructions: Sequence[str]) -> dict[str, Any]:
-    """Return the fields every task shows."""
-    settings, works = group.loaded.settings, group.loaded.works
+def _context(group: _Group, stage: model.Stage) -> dict[str, Any]:
+    """Return the fields every task shows: the metadata pass shows no vocabulary and no relation target."""
+    settings, works, statements = group.loaded.settings, group.loaded.works, group.items == "statements"
     return {
-        "instructions": list(instructions),
+        "instructions": list(_INSTRUCTIONS[group.items][stage]),
         "project": settings.title,
         "language": settings.language,
-        "vocabulary": _vocabulary(group.loaded),
+        "vocabulary": _vocabulary(group.loaded) if statements else None,
         "manifests": list(group.manifests.values()),
-        "targets": [model.Target(key=key, title=work.metadata.title, year=work.metadata.year) for key, work in works.items()],
+        "targets": [model.Target(key=key, title=work.metadata.title, year=work.metadata.year) for key, work in works.items() if statements],
         "pages": _pages(group),
     }
 
 
+def _page_file(group: _Group, key: str) -> str:
+    """Return a work's page file: every page, or in the metadata pass its first pages each rendered alone (no word joined across them)."""
+    pages = group.texts[key].pages
+    if group.items == "statements":
+        return inputs.render_pages(pages)
+    return "".join(
+        inputs.render_pages([text]).replace("=== page 1 ===", f"=== page {n} ===", 1) for n, text in enumerate(pages[: identify.TEXT_PAGES], 1)
+    )
+
+
 def _worker_files(group: _Group) -> dict[str, str]:
     """Return the texts of the files `prepare_worker` writes: the page files, the manifests, the models and the worker task."""
-    task = model.WorkerTask(**_context(group, _WORKER))
-    files = {name: inputs.render_pages(group.texts[key].pages) for key, name in task.pages.items()}
+    task = model.WorkerTask(**_context(group, "worker"))
+    files = {name: _page_file(group, key) for key, name in task.pages.items()}
     shared = {"manifest.yaml": store.dump_record(list(group.manifests.values())), "models.yaml": store.dump_record(group.models)}
     return files | shared | {"worker.task.yaml": store.dump_record(task)}
 
@@ -643,7 +734,7 @@ def _task(group: _Group, stage: model.Stage, pending: Sequence[tuple[Facts, Pend
         return None
     if stage == "checker":
         positions = [_position("worker", fact, fact.worker.candidate, fact.worker.result) for fact, _ in pending if fact.worker is not None]
-        return model.CheckerTask(**_context(group, _CHECKER), positions=positions)
+        return model.CheckerTask(**_context(group, "checker"), positions=positions)
     if stage == "correction":
         disputes = [
             model.Dispute(
@@ -656,8 +747,8 @@ def _task(group: _Group, stage: model.Stage, pending: Sequence[tuple[Facts, Pend
             )
             for fact, _ in pending
         ]
-        return model.CorrectionTask(**_context(group, _CORRECTION), disputes=disputes)
-    return model.ArbiterTask(**_context(group, _ARBITER), cases=[_case(fact, route) for fact, route in pending])
+        return model.CorrectionTask(**_context(group, "correction"), disputes=disputes)
+    return model.ArbiterTask(**_context(group, "arbiter"), cases=[_case(fact, route) for fact, route in pending])
 
 
 def _prepared(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> tuple[list[tuple[Facts, Pending]], dict[str, str]]:
@@ -741,13 +832,16 @@ def _checked(group: _Group, facts: Sequence[Facts], answer: model.CheckerAnswer,
         fact, named = by_unit[verdict.work, verdict.item], f"{verdict.work} {verdict.item}"
         if fact.worker is None or verdict.ref != fact.worker.result.ref:
             problems.append(f"{named}: ref {verdict.ref} is not the worker's")
+        elif group.items == "metadata" and verdict.verdict == "ok" and isinstance(fact.worker.result, model.Refused):
+            problems.append(f"{named}: ok needs a gated position, the gate refused this one")
         if verdict.proposal is not None and verdict.verdict == "ok":
             problems.append(f"{named}: ok carries no proposal")
         elif verdict.proposal is not None and not _fits(verdict.item, fact.manifest_item, verdict.proposal):
             problems.append(f"{named}: the proposal {_UNFIT}")
         elif verdict.proposal is not None:
             proposals.append((verdict.work, verdict.item, verdict.proposal))
-    slots = [(key, slot) for key, manifest in group.manifests.items() if manifest.in_scope for slot in review_manifest.SLOTS]
+    offered = review_manifest.SLOTS if group.items == "statements" else ()  # the metadata pass has no completeness slot
+    slots = [(key, slot) for key, manifest in group.manifests.items() if manifest.in_scope for slot in offered]
     _match(path, "completeness verdicts", slots, [(verdict.work, verdict.slot) for verdict in answer.completeness])
     added: list[_Candidate] = []
     for slot in answer.completeness:
@@ -867,7 +961,16 @@ def _ingest(project: Path, run: Path, group: str, cache: Path, stage: model.Stag
     _publish(state, stage, upstream, facts)
 
 
-def prepare_worker(project: Path, keys: Sequence[str], run: Path, group: str, cache: Path, models: Mapping[str, model.ModelConfig]) -> Path:  # noqa: PLR0913 - the group's project, works, place, cache and models
+def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache, models and pass
+    project: Path,
+    keys: Sequence[str],
+    run: Path,
+    group: str,
+    cache: Path,
+    models: Mapping[str, model.ModelConfig],
+    *,
+    items: model.ItemMode = "statements",
+) -> Path:
     """Create the group folder with the page files, the manifests, the models and the worker task.
 
     The files are written into a fresh hidden folder `<run>/.prepare-<random>` (`PREPARING`), which is synced and
@@ -889,6 +992,8 @@ def prepare_worker(project: Path, keys: Sequence[str], run: Path, group: str, ca
         Existing page-text cache folder outside the project folder.
     models : Mapping[str, model.ModelConfig]
         The model of each role: `worker`, `checker` and `arbiter`.
+    items : model.ItemMode
+        What the group reviews: its statement items, or its works' title-page bibliography (the metadata pass).
 
     Returns
     -------
@@ -919,7 +1024,8 @@ def prepare_worker(project: Path, keys: Sequence[str], run: Path, group: str, ca
         raise ValueError(msg)
     texts = _texts(project, loaded, keys, cache)
     models_given = model.Models.model_validate(dict(models))
-    files = _worker_files(_Group(project, loaded, run, group, cache, _manifests(loaded, keys, texts), texts, models_given, _Reads()))
+    manifests = _manifests(loaded, keys, texts, items)
+    files = _worker_files(_Group(project, loaded, run, group, cache, manifests, texts, models_given, _Reads(), items))
     run.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=run, prefix=PREPARING))  # hidden: a group name starts with a letter or digit
     for name, text in files.items():
@@ -933,7 +1039,9 @@ def prepare_worker(project: Path, keys: Sequence[str], run: Path, group: str, ca
     return folder
 
 
-def ingest_worker(project: Path, run: Path, group: str, cache: Path, models: Mapping[str, model.ModelConfig]) -> None:
+def ingest_worker(  # noqa: PLR0913 - as prepare_worker, without the works
+    project: Path, run: Path, group: str, cache: Path, models: Mapping[str, model.ModelConfig], *, items: model.ItemMode = "statements"
+) -> None:
     """Validate `worker.answer.yaml`, gate every candidate and write `worker.gated.yaml` and `worker.record.json`.
 
     Parameters
@@ -942,6 +1050,9 @@ def ingest_worker(project: Path, run: Path, group: str, cache: Path, models: Map
         As for `prepare_worker`.
     models : Mapping[str, model.ModelConfig]
         The models `prepare_worker` was given; `models.yaml` must hold them.
+    items : model.ItemMode
+        The pass `prepare_worker` was given; the prepared manifests and task must be its. Every later stage reads it
+        from `worker.record.json`.
 
     Raises
     ------
@@ -956,7 +1067,7 @@ def ingest_worker(project: Path, run: Path, group: str, cache: Path, models: Map
         If the stage is done.
 
     """
-    state = _open(project, run, group, cache, model.Models.model_validate(dict(models)))
+    state = _open(project, run, group, cache, model.Models.model_validate(dict(models)), items)
     _publish(state, "worker", _chain(state, "worker"), [])
 
 
@@ -972,8 +1083,9 @@ def ingest_checker(project: Path, run: Path, group: str, cache: Path) -> None:
     ------
     AnswerRefusedError
         If the answer is no YAML of its schema, a verdict misses, repeats or invents a position or names another ref,
-        an ok carries a proposal, a proposal does not fit its unit (a slot takes only keep), a completeness verdict
-        misses or repeats a slot, or an addition repeats a proposal id of its work; no record is written then.
+        an ok carries a proposal or (in the metadata pass) confirms a refused position, a proposal does not fit its
+        unit (a slot takes only keep), a completeness verdict misses or repeats a slot, or an addition repeats a proposal
+        id of its work; no record is written then.
     ValueError
         If the project does not load, a record of the chain, the task or a file of a stage done differs from its
         replay, or a file used changed meanwhile; no record is written then.

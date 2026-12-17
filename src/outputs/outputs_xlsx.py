@@ -7,9 +7,11 @@ Responsibilities:
   - Mark every statement whose item the review has not checked against the current PDF (`outputs_checks.checked`, D2):
     italic grey text; the next column shows the word for checked or else the locator's status word; a legend row at the
     top of each sheet explains it
+  - Mark the overview title of every work whose bibliography is not checked (`outputs_checks.checked` on
+    `metadata.title`, all four bibliographic fields) the same way, and explain it in the legend
   - Compute the current binding of each work's PDF from the page-text cache (`outputs_checks.current_bindings`)
-  - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet and the
-    number of marked cells
+  - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet, the
+    number of marked cells and why each unchecked bibliography is not checked
 
 Design principles:
   - The workbook is a pure function of the project and the current bindings of its PDFs (marks, status words and counts
@@ -161,8 +163,10 @@ _STATUS_WORDS: Mapping[str, tuple[str, str]] = MappingProxyType(
 )
 _CHECKED = ("geprüft", "checked")  # status word of a statement whose item is checked
 _LEGEND = (
-    "Kursiv grau: Aussage von der Prüfung nicht gegen das aktuelle PDF geprüft; ihr Status steht in der Spalte daneben.",
-    "Italic grey: statement not checked by the review against the current PDF; its status is in the column next to it.",
+    "Kursiv grau: Aussage von der Prüfung nicht gegen das aktuelle PDF geprüft; ihr Status steht in der Spalte daneben. "
+    "Ein kursiv grauer Titel: Bibliographie (Titel, Autoren, Jahr, Zitierlabel) nicht gegen das aktuelle PDF geprüft.",
+    "Italic grey: statement not checked by the review against the current PDF; its status is in the column next to it. "
+    "An italic grey title: bibliography (title, authors, year, citation label) not checked against the current PDF.",
 )
 _OTHER = ("(andere)", "(other)")  # group of the questions that name no guiding question
 _NONE = ("(keine)", "(none)")  # question of the method groups that serve no guiding question
@@ -215,10 +219,14 @@ type _Assignments = list[tuple[schema.Work, schema.Implementation, schema.Assign
 
 @dataclass(frozen=True, slots=True)
 class XlsxSummary:
-    """Result of a build: the data rows of each sheet (by sheet name) and the number of marked (unchecked) statement cells."""
+    """Result of a build: rows per sheet name, marked cells (statements and titles) and the unchecked bibliographies by key.
+
+    `unchecked_bibliographies` names why each is not checked (`outputs_checks.bibliography_problems`).
+    """
 
     rows: Mapping[str, int]
     marked_cells: int
+    unchecked_bibliographies: Mapping[str, str]
 
 
 def _origin(work: schema.Work, implementation: schema.Implementation | None = None) -> str:
@@ -291,7 +299,7 @@ class _View:
                     [
                         key,
                         metadata.citation_label,
-                        metadata.title,
+                        metadata.title if self.checked(work, "metadata.title") else _Marked(metadata.title),
                         metadata.year,
                         self._tiers.get(classification.tier, classification.tier) if classification.tier else None,
                         self._clusters.get(classification.cluster, classification.cluster) if classification.cluster else None,
@@ -485,7 +493,7 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
     Returns
     -------
     XlsxSummary
-        Data rows per sheet and the number of cells marked as not checked.
+        Data rows per sheet, the number of cells marked as not checked and the reasons of the unchecked bibliographies.
 
     Raises
     ------
@@ -499,7 +507,8 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
 
     """
     loaded = store.load_project(project)
-    view = _View(loaded, checks.current_bindings(project, loaded, cache))
+    bindings, unbound = checks.current_bindings(project, loaded, cache)
+    view = _View(loaded, bindings)
     words = view.words
     sheets = {
         "overview": view.overview(),
@@ -517,4 +526,5 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
     for name in _SHEETS:
         marked += _fill(workbook.create_sheet(words.sheets[name]), _COLUMNS[name], sheets[name], words)
     common.files.write_new_bytes(out, _serialize(workbook))
-    return XlsxSummary(MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS}), marked)
+    rows = MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS})
+    return XlsxSummary(rows, marked, checks.bibliography_problems(bindings, unbound, loaded))

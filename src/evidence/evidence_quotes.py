@@ -4,6 +4,8 @@ Responsibilities:
   - Normalize text for comparison (Unicode NFC, ligatures, typographic quotes, dashes, soft hyphens, whitespace)
   - Decide the locator status of a quote in three stages: exact match, exact match with line-break hyphenation undone,
     fuzzy match
+  - Undo the line-break hyphenation of a raw text with every other whitespace kept (`join_wraps`), the step stage 2
+    normalizes after
   - Find the page where a quote starts and detect a quote that stands on another page than the stated one
 
 Design principles:
@@ -62,7 +64,7 @@ _TRANSLATION = str.maketrans(
     },
 )
 # A line-break hyphen in raw text (module notes): a hyphen before one line break, or U+FFFE before at most one, each
-# with only spaces or tabs around; joined only between a letter and a lowercase letter, see _dehyphenate
+# with only spaces or tabs around; joined only between a letter and a lowercase letter, see join_wraps
 _LINE_BREAK_HYPHEN = re.compile(
     r"(?<=\w)(?:[-\N{HYPHEN}\N{NON-BREAKING HYPHEN}][ \t]*(?:\r\n|\n|\r)|\U0000fffe[ \t]*(?:\r\n|\n|\r)?)[ \t]*(?=\w)",
 )
@@ -102,8 +104,12 @@ def normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).translate(_TRANSLATION).split())
 
 
-def _dehyphenate(text: str) -> str:
-    """Normalize raw text with line-break hyphenation undone: a letter, a line-break hyphen and a lowercase letter become the two letters."""
+def join_wraps(text: str) -> str:
+    """Return raw text in NFC with its line-break hyphenation undone (module notes) and every other whitespace kept.
+
+    A letter, a line-break hyphen and a lowercase letter become the two letters joined; pdfium's mark between two other
+    letters becomes `-`; any other match stays as it is, its line break included.
+    """
     composed = unicodedata.normalize("NFC", text)  # composed first, so that a decomposed accented letter counts as a letter
 
     def read(match: re.Match[str]) -> str:
@@ -112,7 +118,12 @@ def _dehyphenate(text: str) -> str:
             return ""
         return "-" if match[0][0] == "\ufffe" and before.isalpha() and after.isalpha() else match[0]  # pdfium's mark between two letters
 
-    return normalize(_LINE_BREAK_HYPHEN.sub(read, composed))
+    return _LINE_BREAK_HYPHEN.sub(read, composed)
+
+
+def _dehyphenate(text: str) -> str:
+    """Normalize raw text with line-break hyphenation undone (`join_wraps`)."""
+    return normalize(join_wraps(text))
 
 
 def _negations(text: str) -> Counter[str]:

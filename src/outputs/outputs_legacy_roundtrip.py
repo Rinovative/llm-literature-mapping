@@ -8,6 +8,8 @@ Responsibilities:
     order of the tables the renderer walks in array order
   - Explain every difference by one named rule resolved against the record behind the field, count the explained ones
     per rule and payload key and list the rest
+  - List a paper title that both sides hold alike but that lacks exactly the marker its unchecked bibliography needs
+    (notes), as equal values give no difference a rule could judge
   - Render the result as Markdown
 
 Design principles:
@@ -40,8 +42,12 @@ Notes:
     - d2_marker: the item behind a shown text is not checked against the current PDF (`outputs_checks.checked`, the
       projection's rule), the template holds the record text and the projection it with the marker of the project
       language; the shown texts are the statements, relation texts, resource texts (`resources[].workReason`,
-      `resources[].connections[].reason`) and the description of a work's only application evidence the projection
-      marks (a note joined from several evidences is not explained)
+      `resources[].connections[].reason`), the description of a work's only application evidence the projection
+      marks (a note joined from several evidences is not explained) and a paper title, marked while the work's
+      bibliography is not checked; `canonical_merge` and `migration_rule` compare a title with that marker too. A
+      paper title both sides hold alike is unexplained where the work's bibliography is not checked and the title is
+      the record's title bare or followed by the marker of another language of `MARKERS`; any other equal title, one
+      that merely starts with the record's title included, is not compared
     - pdf_target: `papers[].pdf` is `pdf_base` plus the filed PDF's name; an idea's target is exactly the derived PDF
       target and the template's is a PDF target or absent
     - access_union: the projection's access entry holds its template value, the union of both template tables
@@ -98,8 +104,10 @@ _ACCESS = ("publicationAccess", "paperWebAccess")  # the access tables: the temp
 _LINK_LISTS = ("links.code", "links.weights", "links.access")  # the record fields the page holds as `link_row` rows
 _EMPTY_ANCHOR = {"pg": None, "label": ""}  # the template's source anchor of an edge without cited locator
 _SHOWN_RELATION_TEXT = {"edges": "d", "additionalPaperRoles": "d", "inheritance": "detail", "componentUses": "how"}
-# (payload key, row field) -> (path of the item whose check decides, path of the statement) behind a shown text, `{row}` the row's id
+# (payload key, row field) -> (path of the item whose check decides, path of the statement) behind a shown text, `{row}` the row's id;
+# a paper title is decided by its bibliography (`outputs_checks.checked`) and resolved through `_MERGED`
 _STATEMENTS: Mapping[tuple[str, ...], tuple[str, str]] = {
+    ("papers", "title"): ("metadata.title", "metadata.title"),
     ("ideas", "how"): ("implementations[{row}]", "implementations[{row}].how"),
     ("ideas", "transfer"): ("implementations[{row}]", "implementations[{row}].transfer"),
     ("conservationScope",): ("matrix.scope", "matrix.scope"),
@@ -220,6 +228,8 @@ class _Rules:
         self.relations = {RELATION_TABLES[kind]: rows for kind, rows in legacy_relations(project).items()}
         tables = (reference.dataset.get("ideas"), projected.dataset.get("ideas"))
         self.ideas = [{row.get("id"): row for row in rows} if isinstance(rows, list) else {} for rows in tables]
+        papers = (reference.dataset.get("papers"), projected.dataset.get("papers"))
+        self.titles = [{row_key("papers", row): row.get("title", _ABSENT) for row in rows} if isinstance(rows, list) else {} for rows in papers]
         self.legend: dict[str, object] = dict(derive_legend(project))
         self.legend[EMPTY_CELL] = reference.legend.get(EMPTY_CELL, _ABSENT)
         self.rules: tuple[tuple[str, Callable[[Difference], bool]], ...] = (
@@ -388,6 +398,19 @@ class _Rules:
     def explain(self, difference: Difference) -> str | None:
         return next((name for name, rule in self.rules if rule(difference)), None)
 
+    def unmarked_titles(self) -> list[Difference]:
+        """Return each paper title both sides hold alike that is its unchecked work's title bare or with another language's marker (module notes)."""
+        found: list[Difference] = []
+        for legacy, title in self.titles[1].items():
+            work = self.works.get(legacy)
+            if work is None or not isinstance(title, str) or not _same(self.titles[0].get(legacy, _ABSENT), title):
+                continue  # no work, or the walk found the titles differ and the rules judge them
+            bare = work.metadata.title
+            wrong = {bare + marker for marker in ("", *MARKERS.values()) if marker != self.marker}  # the marker missing or another language's
+            if title in wrong and not self.checked(work, "metadata.title"):
+                found.append(Difference(("papers", legacy, "title"), title, title))
+        return found
+
 
 def _resolve(owner: _Owner, field: str) -> object:
     """Return the record value at a field path, `(absent)` when the path names nothing."""
@@ -468,7 +491,8 @@ def compare(  # noqa: PLR0913 - the two payloads, the project and the projection
         ("evidenceNames", reference.legend, projected.legend),
     ):
         _walk((name,), dict(old), dict(new), found)
-    rules, counts, unexplained = _Rules(reference, projected, project, graph_columns, pdf_base, bindings), Counter[tuple[str, str]](), list(fixed)
+    rules = _Rules(reference, projected, project, graph_columns, pdf_base, bindings)
+    counts, unexplained = Counter[tuple[str, str]](), [*fixed, *rules.unmarked_titles()]
     for difference in found:
         if (rule := rules.explain(difference)) is None:
             unexplained.append(difference)

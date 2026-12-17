@@ -4,7 +4,8 @@ Responsibilities:
   - Decide whether a work is in scope: its PDF filed with its sha256 and page texts, the work identified and the PDF
     identity check (`sources_identify.pdf_identity`) `match`; otherwise name the reason
   - List the items of an in-scope work (module notes), each with its current value, its readings and the quote-required
-    rule of `project_checks.quote_required`, the resource-owned items that name or cite the work included
+    rule of `project_checks.quote_required`, the resource-owned items that name or cite the work included; in the
+    metadata pass its one bibliographic item instead
   - Offer a filed PDF with text whose work is not identified one `identity` item, and list as `not_reviewed` the
     alternatives of the work and of the resources naming it that no item covers, for an out-of-scope work also those its
     items would carry
@@ -40,6 +41,10 @@ Notes:
   Out of scope, `not_reviewed` lists all the in-scope manifest would account for: every alternative of the work, then
   the readings its resource items and resource proposals would carry, in item order, then the resource lines as above;
   so an alternative of a work or of a resource naming it is listed by the same manifests whatever their scope.
+  Metadata pass (`items="metadata"`): the same scope rule; an in-scope work has the one item `metadata.bibliography`
+  (kind `metadata`, quote-required for its byline) whose value is the record's title, display authors, year and citation
+  label; an out-of-scope work has only the identity item as above, and only when text stands on the first
+  `sources_identify.TEXT_PAGES` pages, the pages its task shows; no manifest lists alternatives as not reviewed.
 
 """
 
@@ -58,6 +63,7 @@ from . import review_model as model
 PROPOSAL_LISTS = ("relations", "application_evidence", "work_links")
 SLOTS = ("implementations", "relations", "application_evidence")
 IDENTITY = "identity"  # id and path of the identity item
+BIBLIOGRAPHY = "metadata.bibliography"  # id and path of the metadata item of the metadata pass
 CELL_PREFIX = "matrix.cells."
 
 type _Owner = schema.Work | schema.Resource
@@ -185,7 +191,17 @@ def _has_text(pages: Sequence[str]) -> bool:
     return any(page.strip() for page in pages)
 
 
-def build_manifest(project: store.Project, key: str, texts: evidence.text.PageTexts | None) -> model.WorkManifest:
+def _bibliography(work: schema.Work) -> model.Item:
+    """Return the metadata item of a work: its four bibliographic fields, decided as one bundle with a byline quote."""
+    value = to_jsonable_python({name: getattr(work.metadata, name) for name in ("title", "authors", "year", "citation_label")})
+    return model.Item(
+        id=BIBLIOGRAPHY, owner_kind="work", owner=work.key, path=BIBLIOGRAPHY, kind="metadata", value=value, quote_required=True, cites=work.key
+    )
+
+
+def build_manifest(
+    project: store.Project, key: str, texts: evidence.text.PageTexts | None, items: model.ItemMode = "statements"
+) -> model.WorkManifest:
     """Return the manifest of one work.
 
     Parameters
@@ -196,6 +212,10 @@ def build_manifest(project: store.Project, key: str, texts: evidence.text.PageTe
         Key of the work.
     texts : evidence.text.PageTexts | None
         Page texts of the work's filed PDF; None when the PDF is not filed.
+    items : model.ItemMode
+        What the run reviews: the statement items (module notes), or in the metadata pass one `metadata.bibliography`
+        item per work in scope, the scope alike, the identity item only for text on the first pages, and no
+        alternative listed as not reviewed.
 
     Returns
     -------
@@ -215,26 +235,28 @@ def build_manifest(project: store.Project, key: str, texts: evidence.text.PageTe
         raise ValueError(msg)
     work = project.works[key]
     reason = _scope(work, texts)
+    shown = () if texts is None else texts.pages[: identify.TEXT_PAGES] if items == "metadata" else texts.pages  # the pages its task shows
+    identity = [_item(work, IDENTITY, "identity", key)] if reason == "not identified" and _has_text(shown) else []
+    if items == "metadata":
+        return model.WorkManifest(key=key, in_scope=reason is None, reason=reason, items=[_bibliography(work)] if reason is None else identity)
     resources = project.resources.values()
     linked = [_item(resource, path, kind, key) for resource in resources for path, kind in _paths(resource, work)]
     proposed = [item for resource in resources for item in _proposals(resource, key, own=False)]
     unlinked = [line for resource in resources if _names(resource, work) for line in not_reviewed(resource, project.works.values())]
     if reason is not None:
-        identity = reason == "not identified" and texts is not None and _has_text(texts.pages)
         lines = [_line(index, entry) for index, entry in enumerate(work.alternatives)]
         lines += [_line(reading.index, reading.alternative, item.owner) for item in linked + proposed for reading in item.readings]
-        items = [_item(work, IDENTITY, "identity", key)] if identity else []
-        return model.WorkManifest(key=key, in_scope=False, reason=reason, items=items, not_reviewed=lines + unlinked)
+        return model.WorkManifest(key=key, in_scope=False, reason=reason, items=identity, not_reviewed=lines + unlinked)
     settings = project.settings
-    items = [_item(work, f"claims.{name}", "statement", key) for name in settings.claims]
+    found = [_item(work, f"claims.{name}", "statement", key) for name in settings.claims]
     if settings.matrix is not None:
-        items.append(_item(work, "matrix.scope", "statement", key))
-        items += [_item(work, f"{CELL_PREFIX}{column.key}", "cell", key) for column in settings.matrix.columns]
-    items += [_item(work, f"implementations[{entry.legacy_id}]", "implementation", key) for entry in work.implementations]
-    items += [_item(work, f"relations[{entry.id}]", "relation", key) for entry in work.relations]
-    items += [_item(work, f"application_evidence[{entry.id}]", "evidence", key) for entry in work.application_evidence]
-    items += [*linked, *_proposals(work, key, own=True), *proposed]
-    items += [_item(work, slot, "completeness", key) for slot in SLOTS]
-    covered = {reading.index for item in items if item.owner_kind == "work" for reading in item.readings}
+        found.append(_item(work, "matrix.scope", "statement", key))
+        found += [_item(work, f"{CELL_PREFIX}{column.key}", "cell", key) for column in settings.matrix.columns]
+    found += [_item(work, f"implementations[{entry.legacy_id}]", "implementation", key) for entry in work.implementations]
+    found += [_item(work, f"relations[{entry.id}]", "relation", key) for entry in work.relations]
+    found += [_item(work, f"application_evidence[{entry.id}]", "evidence", key) for entry in work.application_evidence]
+    found += [*linked, *_proposals(work, key, own=True), *proposed]
+    found += [_item(work, slot, "completeness", key) for slot in SLOTS]
+    covered = {reading.index for item in found if item.owner_kind == "work" for reading in item.readings}
     uncovered = [_line(index, entry) for index, entry in enumerate(work.alternatives) if index not in covered]
-    return model.WorkManifest(key=key, in_scope=True, items=items, not_reviewed=uncovered + unlinked)
+    return model.WorkManifest(key=key, in_scope=True, items=found, not_reviewed=uncovered + unlinked)

@@ -1,31 +1,43 @@
-"""Copy of a project folder whose work keys and PDF names are derived again from the current work data (plan decision D6).
+"""One-time copy of a migrated project folder in which the works with a checked bibliography get their final key and PDF name (D6).
 
 Responsibilities:
-  - Derive every work's key and PDF name in one `project_keys.assign_names` call from its year, citation label and title,
-    the works whose key equals their unsuffixed key first (so a changed work never takes such a key) and then the others,
-    each group in the sorted order of the current keys: collision suffixes are deterministic and every PDF name is chosen
-    with all keys reserved
+  - Admit a work to naming only when its four bibliographic fields (`project_checks.BIBLIOGRAPHIC_PATHS`) are checked
+    against the current binding of its declared PDF, read from the page-text cache; every other work keeps its key and
+    PDF name as a reservation, with the status `UNCHECKED` (no declared, filed or readable PDF, or missing or stale
+    checks) or `UNRESOLVED` (checked, but a key surname of `project_keys.citation_authors` has no transliteration); the
+    one classification against a binding is `classify`, which the import of new PDFs applies too
+  - Derive the admitted works' keys and PDF names in one `project_keys.assign_names` call from the checked year, title and
+    byline families, next to the reservations, the works whose key equals their unsuffixed key first (so a changed work
+    never takes such a key) and then the others, each group in the sorted order of the current keys
   - Rewrite every reference to a work key, a PDF name or an implementation id of the form `<key>-i<n>` in settings,
-    taxonomy, works and resources (of their audit only the path selectors), copy the declared PDFs under their new names
-    and write `reports/rekey.tsv`
-  - Publish the copy under a new path only after `load_project` accepted it, and return the mapping and change counts
+    taxonomy, works and resources (of their audit only the path selectors), copy the declared PDFs under their new names,
+    write `reports/rekey.tsv` and `reports/rekey.md`, and carry `reports/legacy_unmapped.json` and `reports/pdf_sources.tsv`
+    (its key and PDF name columns renamed)
+  - Publish the copy under a new path only after `load_project` accepted it and every admitted work holds its four checks
+    against the copied PDF, and return the mapping, the change counts and the retained works
 
 Design principles:
-  - The source is only read: it must load with `load_project`, no record may hold checks (a check's digest binds the old
-    keys, so a re-key runs before the review), no two works may declare the same PDF name, and every entry of its
-    `pdfs/` must be a PDF a work declares
-  - The target is resolved before anything is written and every write uses the resolved path, so `..` never reaches the source
+  - The source is only read and is the quiescent migration snapshot after the metadata apply: it must load with
+    `load_project`, hold no check beside the four bibliographic ones of a work (a statement check's digest binds old
+    names) and no re-key report (the once-only guard), no two works may hold the same key or PDF name without regard to
+    case, no retained work may declare the bare `<key>.pdf` of another retained work without PDF (the name
+    `assign_names` keeps for it), every entry of its `pdfs/` must be a file a work declares as its PDF, and every row of
+    its PDF source list must name a work with an empty PDF name or the one that work declares
+  - The target is resolved before anything is written and every write uses the resolved path, so `..` never reaches the
+    source; the page-text cache must be an existing folder outside the source
   - Fail closed and atomic: the copy is built in a sibling `<target>.partial-<random>`, removed again on any failure, and
     published by one rename onto the target, which must not exist before the build nor right before the rename
-  - A PDF is hashed after its copy; a record that names a sha256 must match it
+  - A PDF whose bytes differ from its record's sha256 refuses the re-key, read before the copy or hashed after it; a PDF
+    that PDFium cannot read leaves its work unchecked, as a refused page-text cache entry does
   - References are rewritten on the JSON dumps of the records and validated again by the schema; an unchanged key maps to
     itself, while the references in its records and its PDF name are still derived again
+  - Checks are copied verbatim: the bibliographic digest excludes its locators' sources, so the renamed PDF keeps them
   - The audit is history: an entry is copied as it is, but for the implementation-id selectors of its path, which follow
     the renamed implementation; its readings (value, field and source) and `previous` keep the old names
 
 This module does NOT:
   - Change `legacy_id` of a work, an implementation id of another form, or anything in the source folder
-  - Copy reports, outputs or caches of the source, or decide when a project is re-keyed
+  - Copy other reports, outputs or caches of the source, or decide when a project is re-keyed
 
 Notes:
   Rewritten references:
@@ -46,8 +58,9 @@ Notes:
     items from the record's model) whose sibling `artifact` is `pdf`. Every other string, a field of the record itself (its
     own `legacy_id`), a matrix column, an implementation's `target` link or SourceRef-shaped JSON in a text field
     included, stays as it is, even when it equals an old name.
-  `reports/rekey.tsv`: header `old_key new_key old_pdf_name new_pdf_name`, one row per work sorted by old key, empty PDF
-  names for a work without a PDF record.
+  `reports/rekey.tsv`: header `old_key new_key old_pdf_name new_pdf_name`, one row per work sorted by old key (a retained
+  work maps to itself), empty PDF names for a work without a PDF record. `reports/rekey.md`: the counts and a table of
+  the retained works with status and reason.
 
 """
 
@@ -64,14 +77,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
 from pydantic import BaseModel
 
-from src import common
+from src import common, evidence
 
+from . import project_checks as checks
 from . import project_keys as keys
 from . import project_schema as schema
 from . import project_store as store
 
+UNCHECKED = "bibliography unchecked"  # a retained work whose four bibliographic checks are not all current
+UNRESOLVED = "checked, naming unresolved"  # a retained work whose checked key surname has no transliteration
+_REPORTS = (Path("reports") / "rekey.tsv", Path("reports") / "rekey.md")
+_SIDECAR = Path("reports") / "legacy_unmapped.json"  # the legacy graph's sidecar, keyed by the preserved legacy ids
 _SELECTOR = re.compile(r"\[([A-Za-z0-9_-]+)\]")  # a list-item selector inside a field path (project_schema)
 _IMPLEMENTATION = re.compile(r"^implementations\[([A-Za-z0-9_-]+)\]")  # the selector of a work's implementation list, the only one renamed
 # The reference positions of an alternative value (module notes): the schema fields that hold a work key or an implementation id
@@ -93,12 +112,15 @@ class RekeyResult:
         Number of works whose key changed.
     changed_pdf_names : int
         Number of works with a PDF record whose PDF name changed.
+    retained : Mapping[str, tuple[str, str]]
+        Key to status (`UNCHECKED` or `UNRESOLVED`) and reason of every work that kept its key and PDF name, sorted by key.
 
     """
 
     keys: Mapping[str, str]
     changed_keys: int
     changed_pdf_names: int
+    retained: Mapping[str, tuple[str, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,13 +251,13 @@ def _pdf_files(source: Path, declared: Mapping[str, str]) -> list[Path]:
     entries = sorted(folder.iterdir()) if folder.exists() else []
     undeclared = [path.name for path in entries if path.name not in declared or not path.is_file()]
     if undeclared:
-        msg = f"{folder}: entries that no work declares as its PDF: {', '.join(undeclared)}"
+        msg = f"{folder}: entries that are no PDF file a work declares: {', '.join(undeclared)}"
         raise ValueError(msg)
     return entries
 
 
 def _write(partial: Path, project: store.Project, renames: _Renames, pdfs: list[Path]) -> None:
-    """Write the re-keyed folder into the empty partial folder and prove it with `load_project`."""
+    """Write the re-keyed records, the renamed PDF copies and `reports/rekey.tsv` into the empty partial folder."""
     for name in ("taxonomy", "works", "resources", "reports", "pdfs"):
         (partial / name).mkdir()
     store.write_record(
@@ -266,8 +288,93 @@ def _write(partial: Path, project: store.Project, renames: _Renames, pdfs: list[
     old_pdfs = {work.key: work.metadata.pdf.name if work.metadata.pdf else "" for work in project.works.values()}
     rows = ["old_key\tnew_key\told_pdf_name\tnew_pdf_name"]
     rows += [f"{old}\t{new}\t{old_pdfs[old]}\t{renames.pdfs.get(old_pdfs[old], '')}" for old, new in renames.keys.items()]
-    common.files.write_new_text(partial / "reports" / "rekey.tsv", "\n".join(rows) + "\n")
-    store.load_project(partial)
+    common.files.write_new_text(partial / _REPORTS[0], "\n".join(rows) + "\n")
+
+
+def _carry(source: Path, partial: Path, project: store.Project, renames: _Renames) -> None:
+    """Copy the legacy sidecar and the PDF source list of the source, the list with its key and PDF name columns renamed.
+
+    A row must name a work and an empty PDF name or the one that work declares; rows end only with the line break that
+    `project_store.pdf_sources_row` writes, so a value may hold another line separator such as U+2028.
+    """
+    if (source / _SIDECAR).exists():
+        shutil.copyfile(source / _SIDECAR, partial / _SIDECAR)
+    listed = source / store.PDF_SOURCES
+    text = listed.read_text(encoding="utf-8") if listed.exists() else ""
+    if not text:
+        return
+    header, *lines = text.removesuffix("\n").split("\n")
+    if tuple(header.split("\t")) != store.PDF_SOURCES_HEADER:
+        msg = f"{listed}: the header is not {store.PDF_SOURCES_HEADER}"
+        raise ValueError(msg)
+    rows = [store.PDF_SOURCES_HEADER]
+    for line in lines:
+        values = line.split("\t")
+        work = project.works.get(values[0]) if len(values) == len(store.PDF_SOURCES_HEADER) else None
+        if work is None or values[1] not in ("", work.metadata.pdf.name if work.metadata.pdf else ""):  # the pair, before its renaming
+            msg = f"{listed}: the row {line!r} names no work key with an empty PDF name or the one that work declares"
+            raise ValueError(msg)
+        rows.append((renames.keys[values[0]], renames.pdfs.get(values[1], ""), *values[2:]))
+    common.files.write_new_text(partial / store.PDF_SOURCES, "".join(map(store.pdf_sources_row, rows)))
+
+
+def _report(source: Path, result: RekeyResult) -> str:
+    """Return `reports/rekey.md`: the counts and a table of the retained works with status and reason."""
+    statuses = Counter(status for status, _ in result.retained.values())
+    lines = ["# Re-key", "", f"One-time re-key of `{source.resolve().name}`; this report refuses a second re-key of the copy.", ""]
+    lines += [f"- works: {len(result.keys)}", f"- changed keys: {result.changed_keys}", f"- changed PDF names: {result.changed_pdf_names}"]
+    lines += [f"- retained, {status}: {statuses[status]}" for status in (UNCHECKED, UNRESOLVED)]
+    lines += ["", "| Key | Status | Reason |", "| --- | --- | --- |"]
+    rows = ((key, status, " ".join(reason.split()).replace("|", "\\|")) for key, (status, reason) in result.retained.items())
+    lines += ["| " + " | ".join(row) + " |" for row in rows]
+    return "\n".join(lines) + "\n"
+
+
+def _binding(folder: Path, work: schema.Work, cache: Path) -> schema.EvidenceBinding | str:
+    """Return the current binding of the work's declared PDF in the folder, or why it has none; refuse bytes that differ from the record."""
+    pdf = work.metadata.pdf
+    if pdf is None or pdf.sha256 is None:
+        return "no PDF declared" if pdf is None else f"the record of PDF {pdf.name} has no sha256"
+    path = folder / "pdfs" / pdf.name
+    if not path.is_file():
+        return f"PDF {pdf.name} is missing"
+    try:
+        texts = evidence.text.load_page_texts(path, cache)
+    except ValueError as error:  # a refused cache file: the work is not checked, the copy still verifies its bytes
+        return f"page texts of {pdf.name} refused: {error}"
+    except pdfium.PdfiumError as error:  # PDFium cannot read the PDF: the work is not checked, the copy still verifies its bytes
+        return f"PDF {pdf.name} cannot be read: {error}"
+    if texts.sha256 != pdf.sha256:
+        msg = f"{path}: sha256 {texts.sha256} differs from the record's {pdf.sha256}"
+        raise ValueError(msg)
+    return checks.binding(texts)
+
+
+def _classify(
+    source: Path, project: store.Project, cache: Path
+) -> tuple[dict[str, tuple[keys.CitationAuthors, schema.EvidenceBinding]], dict[str, tuple[str, str]]]:
+    """Return the admitted works with their key surnames and current binding, and the retained ones with status and reason, by key."""
+    admitted: dict[str, tuple[keys.CitationAuthors, schema.EvidenceBinding]] = {}
+    retained: dict[str, tuple[str, str]] = {}
+    for key, work in project.works.items():
+        binding = _binding(source, work, cache)
+        if isinstance(binding, str):
+            retained[key] = (UNCHECKED, binding)
+        elif isinstance(status := classify(work, binding), tuple):
+            retained[key] = status
+        else:
+            admitted[key] = (status, binding)
+    return admitted, retained
+
+
+def _verify(partial: Path, cache: Path, renames: _Renames, admitted: Mapping[str, tuple[keys.CitationAuthors, schema.EvidenceBinding]]) -> None:
+    """Load the copy and refuse it unless every admitted work holds its four checks against the binding of its copied PDF."""
+    copied = store.load_project(partial)
+    for old, (_, binding) in admitted.items():
+        work = copied.works[renames.keys[old]]
+        if _binding(partial, work, cache) != binding or not all(checks.is_checked(work, path, binding) for path in checks.BIBLIOGRAPHIC_PATHS):
+            msg = f"work {old}: its copy {work.key} lost a bibliographic check against the copied PDF"
+            raise ValueError(msg)
 
 
 def _publish(partial: Path, target: Path) -> None:
@@ -278,30 +385,67 @@ def _publish(partial: Path, target: Path) -> None:
     partial.rename(target)  # rename(2) refuses any entry that appears in between, except an empty folder, which it replaces
 
 
-def rekey_project(source: Path, target: Path) -> RekeyResult:
-    """Write a copy of the project folder whose work keys and PDF names are derived again from the work data.
+def _refuse_source(source: Path, project: store.Project) -> None:
+    """Refuse checks beyond the four bibliographic ones of a work, and keys or PDF names that repeat without regard to case."""
+    foreign = [f"work {key}" for key, work in project.works.items() if any(check.field not in checks.BIBLIOGRAPHIC_PATHS for check in work.checks)]
+    foreign += [f"resource {key}" for key, record in project.resources.items() if record.checks]
+    if foreign:
+        msg = f"{source}: {', '.join(foreign)} hold checks beyond the four bibliographic ones; the re-key runs before the statement review"
+        raise ValueError(msg)
+    declared = [work.metadata.pdf.name for work in project.works.values() if work.metadata.pdf is not None]
+    for kind, names in (("PDF names", declared), ("keys", list(project.works))):
+        counts = Counter(name.casefold() for name in names)
+        if repeated := sorted(name for name in names if counts[name.casefold()] > 1):
+            msg = f"{source}: {kind} declared by more than one work, compared without regard to case: {', '.join(repeated)}"
+            raise ValueError(msg)
+
+
+def classify(work: schema.Work, binding: schema.EvidenceBinding) -> keys.CitationAuthors | tuple[str, str]:
+    """Return the key surnames of a work whose four bibliographic checks are current against the binding, else its status and reason.
+
+    The status is `UNCHECKED` with the paths of the missing or stale checks, or `UNRESOLVED` with the error that names
+    the key surname without transliteration (`project_keys.citation_authors`).
+    """
+    unchecked = sorted(path for path in checks.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
+    bibliography = work.metadata.bibliography
+    if unchecked or bibliography is None:  # all four checked implies a bibliography
+        return UNCHECKED, f"missing or stale checks of {', '.join(unchecked)}"
+    try:
+        return keys.citation_authors([name.family for name in bibliography.names])
+    except ValueError as error:  # the message names the surname
+        return UNRESOLVED, str(error)
+
+
+def rekey_project(source: Path, target: Path, cache: Path) -> RekeyResult:
+    """Write the one-time copy of a migrated project folder in which the works with a checked bibliography get their final names.
 
     Parameters
     ----------
     source : Path
-        Project folder; it is only read.
+        Project folder, the quiescent migration snapshot after the metadata apply; it is only read.
     target : Path
         New project folder outside the source; it is resolved first, only the resolved path is written, and its parent is
         created when missing.
+    cache : Path
+        Existing page-text folder outside the source (`<PDF sha256>.json` files, as the review reads them); a missing
+        entry is extracted into it.
 
     Returns
     -------
     RekeyResult
-        Old key to new key of every work and the counts of changed keys and PDF names.
+        Old key to new key of every work, the counts of changed keys and PDF names, and the retained works.
 
     Raises
     ------
     FileExistsError
         If the target exists (a dangling symlink included), before anything is written, or appears before the publication.
     ValueError
-        If the source does not load, the resolved target lies inside it, two works declare the same PDF name, a citation
-        label or year gives no key, an entry of `pdfs/` is no PDF a work declares, a PDF differs from its record's sha256,
-        or `load_project` refuses the copy.
+        If the source does not load or holds a re-key report, the resolved target lies inside it, the cache is no folder
+        outside it, a record holds a check beyond the four bibliographic ones of a work, two works hold the same key or PDF
+        name without regard to case, a retained work declares the bare PDF name of another retained work without PDF, a
+        checked year gives no key, an entry of `pdfs/` is no PDF file a work declares, a PDF differs from its record's
+        sha256, a carried PDF source row names no work with an empty PDF name or the one that work declares,
+        `load_project` refuses the copy, or an admitted work's copy no longer holds its four checks.
 
     Notes
     -----
@@ -315,41 +459,46 @@ def rekey_project(source: Path, target: Path) -> RekeyResult:
     if resolved.is_relative_to(source.resolve()):
         msg = f"{target} lies inside the source folder {source}"
         raise ValueError(msg)
+    if not cache.is_dir() or cache.resolve().is_relative_to(source.resolve()):  # an entry written into the source would change it
+        msg = f"page-text cache {cache} must be an existing folder outside the source folder {source}"
+        raise ValueError(msg)
+    if done := [path for path in _REPORTS if (source / path).exists()]:
+        msg = f"{source}: {done[0]} shows a re-keyed folder; the re-key runs once, on the migration snapshot"
+        raise ValueError(msg)
     project = store.load_project(source)
-    checked = [f"work {record.key}" for record in project.works.values() if record.checks]
-    checked += [f"resource {key}" for key, record in project.resources.items() if record.checks]
-    if checked:
-        msg = f"{source}: {', '.join(checked)} hold checks; a re-key runs before the review, because a check's digest binds the old keys"
-        raise ValueError(msg)
-    works = list(project.works.values())  # sorted by key
-    declared = Counter(work.metadata.pdf.name for work in works if work.metadata.pdf is not None)
-    if repeated := sorted(name for name, count in declared.items() if count > 1):
-        msg = f"{source}: PDF names declared by more than one work: {', '.join(repeated)}"
-        raise ValueError(msg)
-    entries = {work.key: (work.metadata.year, keys.parse_citation_label(work.metadata.citation_label), work.metadata.title) for work in works}
+    _refuse_source(source, project)
+    admitted, retained = _classify(source, project, cache)
+    entries = {key: (project.works[key].metadata.year, authors, project.works[key].metadata.title) for key, (authors, _) in admitted.items()}
     # The works whose key fits their data come first, so no changed work takes it; the stable sort keeps both groups in key order.
     order = sorted(entries, key=lambda old: keys.work_key(*entries[old]) != old)
-    names = dict(zip(order, keys.assign_names([entries[old] for old in order], {}), strict=True))
-    work_keys = {old: names[old].key for old in entries}  # sorted by old key
+    reserved = {key: work.metadata.pdf.name if work.metadata.pdf else None for key, work in project.works.items() if key in retained}
+    bare = {f"{key}.pdf".casefold() for key, name in reserved.items() if name is None}  # what `assign_names` keeps for each
+    if taken := sorted(name for name in reserved.values() if name is not None and name.casefold() in bare):
+        msg = f"{source}: retained works declare {', '.join(taken)}, the bare PDF name of another retained work without PDF"
+        raise ValueError(msg)
+    names = dict(zip(order, keys.assign_names([entries[old] for old in order], reserved), strict=True))
+    work_keys = {old: names[old].key if old in names else old for old in project.works}  # sorted by old key
+    works = list(project.works.values())
     ids = {
         implementation.legacy_id: work_keys[work.key] + match[1]
         for work in works
         for implementation in work.implementations
         if (match := re.fullmatch(rf"{re.escape(work.key)}(-i[0-9]+)", implementation.legacy_id))
     }
-    pdf_names = {work.metadata.pdf.name: names[work.key].pdf_name for work in works if work.metadata.pdf is not None}
+    pdf_names = {pdf.name: names[work.key].pdf_name if work.key in names else pdf.name for work in works if (pdf := work.metadata.pdf) is not None}
     renames = _Renames(MappingProxyType(work_keys), MappingProxyType(pdf_names), MappingProxyType(ids))
     pdfs = _pdf_files(source, renames.pdfs)
+    changed = (sum(old != new for old, new in work_keys.items()), sum(old != new for old, new in pdf_names.items()))
+    result = RekeyResult(renames.keys, *changed, MappingProxyType(retained))
     resolved.parent.mkdir(parents=True, exist_ok=True)
     partial = Path(tempfile.mkdtemp(prefix=f"{resolved.name}.partial-", dir=resolved.parent))
     try:
         _write(partial, project, renames, pdfs)
+        _carry(source, partial, project, renames)
+        common.files.write_new_text(partial / _REPORTS[1], _report(source, result))
+        _verify(partial, cache, renames, admitted)
         _publish(partial, resolved)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
-    return RekeyResult(
-        renames.keys,
-        sum(old != new for old, new in work_keys.items()),
-        sum(old != new for old, new in pdf_names.items()),
-    )
+    return result

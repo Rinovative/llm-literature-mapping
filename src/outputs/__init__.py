@@ -2,7 +2,8 @@
 Rendered outputs of a literature project (docs/PLAN.md sections 4.6 and 4.11).
 
 Provides:
-- checks: `current_bindings` and `checked`, the review's checked rule with the current binding of the PDF an item cites
+- checks: `current_bindings`, `checked` and `bibliography_problem(s)`, the review's checked rule with the current binding
+  of the PDF an item cites, and why a work's bibliography counts as unchecked
 - legacy_browser: `export_layout_input` and `check_page`, which export the layout input of a legacy page and check a page in Chromium
 - legacy_map: `embed_map_layout`, which embeds a computed map layout into a legacy literature-network page
 - legacy_architecture: `embed_architecture`, which replaces the page's architecture stages by those of a data document

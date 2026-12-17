@@ -6,6 +6,9 @@ Responsibilities:
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
     check's field path against its own record, unique item ids and check paths, supporting quotes only for held cells,
     and the project's claim slots as distinct `Claims` field names
+  - Hold a work's checked title-page bibliography (structured author names, the PDF version, the title, byline and year
+    locators) and refuse authors and a citation label that differ from it (`project_keys.citation_label`), a missing
+    PDF and a locator that cites anything but the declared PDF
   - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
     item and the PDF text) and the append-only audit of what a correction replaced
   - Resolve a dotted field path on a record (`resolve_field`, a malformed path refused before resolving), the one rule for
@@ -20,8 +23,9 @@ Design principles:
   - An audit entry's path and readings are history: they need not resolve on the current record
   - A locator claims only what its fields hold: a verified status needs page, a non-blank place and a non-blank quote,
     `needs_review` a non-blank quote; the strings are kept as given
-  - The statuses are the closed set of the quote verification, and the work-key and PDF-name lengths those of `project_keys`,
-    not second definitions
+  - The statuses are the closed set of the quote verification, and the work-key and PDF-name lengths and the label format
+    those of `project_keys`, not second definitions
+  - A work without bibliography keeps its authors and legacy citation label unchecked against each other
   - An implementation id and a field-path selector share one pattern, so a field path can name every implementation
   - References between records are only strings here; the store checks them, and the uniqueness of matrix codes and column
     keys, where all files are known
@@ -409,6 +413,42 @@ class OpenAccess(_Record):
     url: str | None = None
 
 
+class AuthorName(_Record):
+    """An author's name split into family and given parts (after `typography.clean_name`); the family forms the citation label."""
+
+    family: Annotated[str, StringConstraints(pattern=r"^[^,()]*[^,()\s][^,()]*$")]  # non-blank, without the label grammar's , ( )
+    given: Annotated[str, StringConstraints(pattern=r"\S")] | None = None
+
+    @property
+    def display(self) -> str:
+        """Return the display name: the given names and the family, or the family alone."""
+        return self.family if self.given is None else f"{self.given} {self.family}"
+
+
+class BibliographicEvidence(_Record):
+    """The title-page bibliography the review checked: the authors in byline order, the PDF version and the locators.
+
+    `version` is `published` when the filed PDF is the published version and `other` for a preprint, a report or an
+    unclear version. `names` is the structured form of the record's display authors in byline order: the printed form
+    for the published version, or, for another version naming the same people in the same order, the identified form
+    split into family and given parts. A published version needs the title and year locators; for another version title
+    and year stay as identified and need none.
+    """
+
+    version: Literal["published", "other"]
+    names: Annotated[list[AuthorName], Field(min_length=1)]
+    title: Locator | None = None
+    byline: Locator
+    year: Locator | None = None
+
+    @model_validator(mode="after")
+    def _check_published(self) -> Self:
+        if self.version == "published" and (missing := [name for name in ("title", "year") if getattr(self, name) is None]):
+            msg = f"a published version needs the {' and '.join(missing)} locator"
+            raise ValueError(msg)
+        return self
+
+
 class Metadata(_Record):
     """Bibliographic data of a work.
 
@@ -416,7 +456,10 @@ class Metadata(_Record):
     `open_access` the status OpenAlex reports. `identified_from` names the source chosen by the work's first successful
     identification (OpenAlex with the work id, else Crossref with the DOI); that identification replaced each bibliographic
     field the source reports, and a field the source omits kept its existing value. None means no identification has
-    succeeded yet; the fields may still hold earlier values.
+    succeeded yet; the fields may still hold earlier values. `bibliography` holds the title-page bibliography the review
+    checked; when it is set, `authors` are its names' display names, `citation_label` is `project_keys.citation_label`
+    of its families and the year, and `pdf` is declared, which every locator of the bibliography cites (artifact `pdf`,
+    ref the PDF name), so renaming the PDF rewrites the refs with it.
     """
 
     title: str
@@ -430,6 +473,32 @@ class Metadata(_Record):
     open_access: OpenAccess | None = None
     pdf: PdfFile | None = None
     identified_from: SourceRef | None = None
+    bibliography: BibliographicEvidence | None = None
+
+    @model_validator(mode="after")
+    def _check_bibliography(self) -> Self:
+        """Refuse authors or a citation label that differ from what the bibliography gives, and locators citing no declared PDF."""
+        bibliography, pdf = self.bibliography, self.pdf
+        if bibliography is None:
+            return self
+        displays = [name.display for name in bibliography.names]
+        label = keys.citation_label([name.family for name in bibliography.names], self.year)
+        problems: list[_Problem] = []
+        if self.authors != displays:
+            problems.append((("authors",), self.authors, f"authors must be the bibliography's display names {displays}"))
+        if self.citation_label != label:
+            problems.append((("citation_label",), self.citation_label, f"citation_label must be {label!r}, from the bibliography and the year"))
+        if pdf is None:
+            problems.append((("pdf",), pdf, "a work with a bibliography needs its PDF, which the bibliography's locators cite"))
+        else:
+            cited = SourceRef(artifact="pdf", ref=pdf.name)
+            problems += [
+                (("bibliography", name, "source"), locator.source, f"the {name} locator must cite the declared PDF: artifact 'pdf', ref {pdf.name!r}")
+                for name, locator in (("title", bibliography.title), ("byline", bibliography.byline), ("year", bibliography.year))
+                if locator is not None and locator.source != cited
+            ]
+        _refuse(self, problems)
+        return self
 
 
 class Classification(_Record):

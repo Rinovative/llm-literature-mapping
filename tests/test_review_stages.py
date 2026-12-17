@@ -17,6 +17,10 @@ Responsibilities:
   - Check that a preparation becomes the group folder only complete: an interrupted one leaves no group folder and its
     files in a hidden folder
   - Check that an answer replaced during its parse and restored afterwards is parsed from the bytes its record binds
+  - Check a metadata group: its first two pages each rendered alone, a task without vocabulary or targets, the refusal
+    of the statement pass's ingest; the refusal of a checker's ok for a position the gate refused; a checker's
+    objection to a byline quote that leaves out an author and to a submission year, adopted without the arbiter; and
+    the arbiter's choice of an offered bundle, its decline and the refusal of an unoffered ref
   - Check that `verify_chain` passes an untouched chain and refuses an edited task or outcome, a changed owner, target or
     taxonomy file, a changed PDF binding, a missing record, a file changed after the replay, and a task or gated file
     that differs from its replay (a task rewritten, a gated entry replaced under its ref, repeated, its binding or value
@@ -44,7 +48,8 @@ from typing import Any
 import pytest
 import yaml
 from pydantic import BaseModel, TypeAdapter
-from test_review_manifest import ALPHA, BETA, DELTA, EPSILON, GAMMA, PAGES, PROJECT
+from test_review_gate import PUBLISHED, TITLE_PAGE, correct
+from test_review_manifest import ALPHA, BETA, DELTA, EPSILON, GAMMA, KAPPA, PAGES, PROJECT
 
 from src import common
 from src.evidence import evidence_text as text
@@ -786,3 +791,112 @@ def test_verify_chain_refuses_a_task_or_gated_file_that_differs_from_its_replay(
     _rehash(chain)
     with pytest.raises(ValueError, match=rf"{re.escape(name)} differs from its replay"):
         chain.call(stages.verify_chain)
+
+
+# ---------------------------------------------------------------- the metadata pass
+# The worker's bundle: a byline quote that leaves out an author, and the submission year as publication year; the gate passes both
+INCOMPLETE = PUBLISHED | {
+    "names": PUBLISHED["names"][:2],
+    "byline_quote": TITLE_PAGE | {"quote": "Karl Kappa1, Lena Lambda2"},
+    "year": 2003,
+    "year_quote": TITLE_PAGE | {"quote": "Published online 12 March 2004, received 3 May 2003"},
+}
+
+
+def _bibliographic_checker(chain: Chain) -> dict[str, Any]:
+    """Return the checker's objection to the incomplete bundle with the complete one as its proposal, and no completeness verdict."""
+    (position,) = chain.task("checker")["positions"]
+    objection = {"verdict": "objection", "reason": "Mia Mu is missing and 2003 is the submission year", "proposal": correct(PUBLISHED)}
+    return {"verdicts": [{"work": KAPPA, "item": position["item"], "ref": position["ref"]} | objection], "completeness": []}
+
+
+@pytest.fixture(scope="module")
+def bibliographic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Build a metadata group of KAPPA and GAMMA (no PDF) up to its correction round; keep it prepared and before the replies."""
+    base = tmp_path_factory.mktemp("bibliographic")
+    built = Chain(base / "build")
+    built.cache.mkdir(parents=True)
+    _write_project(built.root, built.cache)
+    stages.prepare_worker(built.project, [KAPPA, GAMMA], built.run, GROUP, built.cache, MODELS, items="metadata")
+    saved = {"prepared": shutil.copytree(built.root, base / "prepared")}
+    built.answer("worker", {"candidates": {KAPPA: [correct(INCOMPLETE)]}})
+    stages.ingest_worker(built.project, built.run, GROUP, built.cache, MODELS, items="metadata")
+    built.call(stages.prepare_checker)
+    built.answer("checker", _bibliographic_checker(built))
+    built.ingest("checker")
+    built.call(stages.prepare_correction)
+    saved["correcting"] = shutil.copytree(built.root, base / "correcting")
+    return saved
+
+
+def _settle_dispute(chain: Chain, reply: str) -> None:
+    """Reply to the one dispute, adopting the checker's bundle or keeping the worker's, and ingest it."""
+    (dispute,) = chain.task("correction")["disputes"]
+    side = "checker" if reply == "adopt" else "worker"
+    chain.answer("correction", {"replies": [{"work": KAPPA, "item": dispute["item"], "ref": dispute[side]["ref"], "reply": reply, "reason": "r"}]})
+    chain.ingest("correction")
+
+
+def test_a_metadata_group_shows_the_first_two_pages_each_alone_and_no_vocabulary(bibliographic: Mapping[str, Path], tmp_path: Path) -> None:
+    chain = Chain(shutil.copytree(bibliographic["prepared"], tmp_path / "prepared"))
+    assert sorted(path.name for path in chain.folder.iterdir()) == [f"{KAPPA}.pages.txt", "manifest.yaml", "models.yaml", "worker.task.yaml"]
+    pages = (chain.folder / f"{KAPPA}.pages.txt").read_text(encoding="utf-8")
+    assert (pages.count("=== page "), "=== page 2 ===\nLattice models are reviewed" in pages, "References" in pages) == (2, True, False)
+    task = chain.task("worker")
+    assert (task["vocabulary"], task["targets"], task["instructions"][0].startswith("Decide the title-page bibliography")) == (None, [], True)
+    chain.answer("worker", {"candidates": {KAPPA: [correct(PUBLISHED)]}})
+    with pytest.raises(ValueError, match="differs"):  # the statement pass's ingest of a metadata group
+        chain.ingest("worker")
+
+
+def test_a_checker_ok_for_a_refused_metadata_position_is_refused(bibliographic: Mapping[str, Path], tmp_path: Path) -> None:
+    chain = Chain(shutil.copytree(bibliographic["prepared"], tmp_path / "prepared"))
+    chain.answer("worker", {"candidates": {KAPPA: [{"item": manifest.BIBLIOGRAPHY, "action": "reject", "reason": "no byline"}]}})
+    stages.ingest_worker(chain.project, chain.run, GROUP, chain.cache, MODELS, items="metadata")
+    chain.call(stages.prepare_checker)
+    (position,) = chain.task("checker")["positions"]
+    assert position["state"] == "refused"
+    ok = {"work": KAPPA, "item": position["item"], "ref": position["ref"], "verdict": "ok", "reason": "holds"}
+    chain.answer("checker", {"verdicts": [ok], "completeness": []})
+    with pytest.raises(stages.AnswerRefusedError, match="ok needs a gated position"):
+        chain.ingest("checker")
+    assert chain.written("checker") == [False, False]
+
+
+def test_the_correction_adopts_the_checker_bundle_without_the_arbiter(bibliographic: Mapping[str, Path], tmp_path: Path) -> None:
+    chain = Chain(shutil.copytree(bibliographic["correcting"], tmp_path / "correcting"))
+    _settle_dispute(chain, "adopt")
+    assert chain.call(stages.prepare_arbiter) is None
+    outcome = chain.call(stages.finish)
+    assert chain.call(stages.verify_chain) == outcome
+    accepted, unresolved = outcome.items
+    assert (accepted.work, accepted.state, accepted.decided, unresolved.work, unresolved.reasons) == (
+        KAPPA,
+        "accepted",
+        {"worker": "worker-model", "checker": "checker-model"},
+        GAMMA,
+        ["no PDF"],
+    )
+    assert isinstance(accepted.value, dict)
+    assert (accepted.value["authors"], accepted.value["year"]) == (["Karl Kappa", "Lena Lambda", "Mia Mu"], 2004)
+    record = model.StageRecord.model_validate_json((chain.folder / "outcome.record.json").read_bytes())
+    assert record.items == "metadata"
+
+
+@pytest.mark.parametrize("choice", ["worker", "decline", "unoffered"])
+def test_the_arbiter_selects_an_offered_bundle_or_declines(bibliographic: Mapping[str, Path], tmp_path: Path, choice: str) -> None:
+    chain = Chain(shutil.copytree(bibliographic["correcting"], tmp_path / "correcting"))
+    _settle_dispute(chain, "keep")
+    chain.call(stages.prepare_arbiter)
+    (case,) = chain.task("arbiter")["cases"]
+    refs = {option["role"]: option["ref"] for option in case["options"]}
+    chosen = {"worker": refs["worker"], "decline": "decline", "unoffered": "0" * 64}[choice]
+    chain.answer("arbiter", {"decisions": [{"work": KAPPA, "item": case["item"], "choice": chosen, "reason": "decided"}]})
+    if choice == "unoffered":
+        with pytest.raises(stages.AnswerRefusedError, match="is not offered"):
+            chain.ingest("arbiter")
+        return
+    chain.ingest("arbiter")
+    accepted = chain.call(stages.finish).items[0]
+    assert accepted.state == ("accepted" if choice == "worker" else "declined")
+    assert accepted.candidate == (model.Candidate.model_validate(correct(INCOMPLETE)) if choice == "worker" else None)

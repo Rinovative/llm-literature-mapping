@@ -3,6 +3,11 @@
 Responsibilities:
   - Check that each named rule recognises one constructed difference and counts it under its payload key, the D2 rule
     for every shown statement kind
+  - Check a paper title: the marker of an unchecked bibliography is explained alone and together with a graph
+    alternative's title, a checked bibliography's title is explained without it, and a marker on a checked bibliography
+    or a missing marker on an unchecked one stays unexplained, also where both sides hold the record's title alike
+    bare or with another language's marker; an equal title that is not the record's stays clean, also one that merely
+    starts with it
   - Check that a difference no rule explains fails the round trip: a projected value that is not the record's at the
     exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on the text of an item
     checked against the current binding (an implementation, a work link), a table type change, a changed row order of
@@ -48,6 +53,7 @@ _WORKBOOK = schema.SourceRef(artifact="workbook", ref="Sheet/row 7")
 _OPEN = schema.Locator(page=3, status="unverified", source=_SOURCE)
 _CHECKED = schema.Locator(page=2, place="Sec. 1", quote="a quote", status="verified", source=_SOURCE)
 _ORDERED = ("papers", "ideas", "resources", "guides", "methodGroups", "componentHierarchy")
+_TITLE = "Canonical [ungeprüft]"  # the record's title as projected: the work's bibliography is not checked
 
 
 def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: str, number: int) -> schema.Relation:
@@ -180,7 +186,7 @@ def _change(table: str, edit: Callable[[Any], None]) -> dataset.PagePayloads:
         ("resources", lambda rows: rows[0].pop("work"), "null_work"),
         ("resources", lambda rows: rows[0]["connections"][0].pop("pg"), "null_page"),
         ("papers", lambda rows: rows[0]["conservation"].update(Zahl="B"), "canonical_merge"),
-        ("papers", lambda rows: rows[0].update(title="Canonical"), "canonical_merge"),
+        ("papers", lambda rows: rows[0].update(title=_TITLE), "canonical_merge"),
         ("ideas", lambda rows: rows[0].update(how="How [ungeprüft]"), "d2_marker"),
         ("paperLabels", lambda table: table["P1"].update(result="Result [ungeprüft]"), "d2_marker"),
         ("conservationScope", lambda table: table.update(P1="Scope [ungeprüft]"), "d2_marker"),
@@ -278,6 +284,54 @@ def test_compare_does_not_explain_a_note_joined_from_several_evidences(descripti
     assert [difference.path for difference in report.unexplained] == [("drumEvidence", "P1", "description")]
 
 
+def _bibliography_checked(work: schema.Work) -> schema.Work:
+    """Return the work with a title-page bibliography its label and authors agree with and its four checks against the binding."""
+    byline = _CHECKED.model_copy(update={"source": schema.SourceRef(artifact="pdf", ref=f"{_KEY}.pdf")})
+    bibliography = {"version": "other", "names": [{"family": "Alpha"}], "byline": byline.model_dump(mode="json")}
+    data = work.metadata.model_dump(mode="json") | {"year": 2020, "authors": ["Alpha"], "bibliography": bibliography}
+    work = work.model_copy(update={"metadata": schema.Metadata.model_validate(data)})
+    stamps = [_checked(work, path).checks[0] for path in sorted(checks.BIBLIOGRAPHIC_PATHS)]
+    return work.model_copy(update={"checks": [*work.checks, *stamps]})
+
+
+@pytest.mark.parametrize(
+    ("checked", "template", "projected", "counts", "unexplained"),
+    [
+        (False, "Canonical", _TITLE, {("d2_marker", "papers"): 1}, []),  # the template holds the record's title
+        (False, "First", _TITLE, {("canonical_merge", "papers"): 1}, []),  # a graph alternative holds the template's title
+        (True, "First", "Canonical", {("canonical_merge", "papers"): 1}, []),
+        (True, "Canonical", _TITLE, {}, [("papers", "P1", "title")]),  # a marker on a checked bibliography
+        (False, "First", "Canonical", {}, [("papers", "P1", "title")]),  # the marker of an unchecked bibliography is missing
+        (False, "Canonical", "Canonical", {}, [("papers", "P1", "title")]),  # missing on both sides alike
+        (False, "Canonical [unverified]", "Canonical [unverified]", {}, [("papers", "P1", "title")]),  # not the project language's
+        (False, _TITLE, _TITLE, {}, []),  # both sides hold exactly the marker
+        (False, "First", "First", {}, []),  # an equal title that is not the record's
+        (False, "Canonical analysis", "Canonical analysis", {}, []),  # an equal title that only starts with the record's
+        (True, "Canonical", "Canonical", {}, []),
+    ],
+    ids=[
+        "marker",
+        "merged-and-marked",
+        "merged-checked",
+        "marker-on-checked",
+        "marker-missing",
+        "marker-missing-alike",
+        "other-marker-alike",
+        "marker-alike",
+        "unrelated-title-alike",
+        "prefix-title-alike",
+        "checked-alike",
+    ],
+)
+def test_compare_explains_a_paper_title_only_with_the_marker_of_its_bibliography_status(
+    template: str, projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]], *, checked: bool
+) -> None:
+    project = _with(_bibliography_checked(_project().works[_KEY])) if checked else _project()
+    reference = _change("papers", lambda rows: rows[0].update(title=template))
+    report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
+    assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
+
+
 def _with(*records: schema.Work | schema.Resource) -> store.Project:
     """Return the project with the works and resources added or replaced by key."""
     project = _project()
@@ -317,7 +371,7 @@ def _title_resolved(**entry: object) -> store.Project:
 
 
 def test_compare_explains_a_graph_reading_a_migration_rule_resolved() -> None:
-    report = roundtrip.compare(_reference(), _change("papers", lambda rows: rows[0].update(title="Canonical")), _title_resolved(), **_INPUTS)
+    report = roundtrip.compare(_reference(), _change("papers", lambda rows: rows[0].update(title=_TITLE)), _title_resolved(), **_INPUTS)
     assert report.unexplained == ()
     assert report.counts == {("migration_rule", "papers"): 1}
 
@@ -369,7 +423,7 @@ def test_compare_explains_a_tier_a_migration_rule_filled_in() -> None:
     ],
 )
 def test_compare_explains_nothing_else_by_the_audit(entry: dict[str, object]) -> None:
-    report = roundtrip.compare(_reference(), _change("papers", lambda rows: rows[0].update(title="Canonical")), _title_resolved(**entry), **_INPUTS)
+    report = roundtrip.compare(_reference(), _change("papers", lambda rows: rows[0].update(title=_TITLE)), _title_resolved(**entry), **_INPUTS)
     assert [difference.path for difference in report.unexplained] == [("papers", "P1", "title")]
 
 

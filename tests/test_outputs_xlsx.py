@@ -9,7 +9,10 @@ Responsibilities:
     not), implementations with the labels of all assignments, method tree in block order, approach comparison, research
     questions with one group per guiding-question name and the group of the other questions, and original physics
   - Check the D2 marking on every statement-bearing sheet (italic grey text and the locator's status word next to it, none and
-    the word for checked on the text of a checked implementation, also when a check no longer recomputes), texts that look like
+    the word for checked on the text of a checked implementation, also when a check no longer recomputes), the overview title
+    marked unless all four bibliographic checks are current (missing, current and stale stamps, a work without PDF and
+    without statements) with the reasons in the summary, the concrete reason of a PDF without current binding (other
+    bytes, a missing file, a PDF that PDFium cannot read, which still renders), texts that look like
     a formula or an error value staying strings, XML-invalid characters dropped from texts and link targets, the refusal of a
     text beyond the cell limit, the headers in both project languages, equal content and fixed document times from two builds,
     and the refusal of an existing output without a stray temporary file
@@ -360,7 +363,57 @@ def test_unchecked_statements_are_marked_with_their_status(built: tuple[xlsx.Xls
     assert (_marked(sheet, "F4"), sheet["G4"].value, _marked(sheet, "H4"), sheet["I4"].value) == (True, "unverified", True, "unverified")  # I2
     assert (_marked(sheet, "F5"), sheet["G5"].value) == (True, "needs review")  # I3 how
     assert (sheet["H3"].value, sheet["I3"].value, _marked(sheet, "H3")) == (None, None, False)  # no transfer, nothing to mark
-    assert summary.marked_cells == 14  # implementations 3, tree 5, comparison 3, questions 2, physics 1, overview none
+    assert summary.marked_cells == 16  # implementations 3, tree 5, comparison 3, questions 2, physics 1, overview the 2 titles
+
+
+def _with_bibliography(work: dict[str, Any]) -> None:
+    """Give Alpha's stored data a title-page bibliography (another version) that its label and authors agree with."""
+    byline = {**VERIFIED, "source": {"artifact": "pdf", "ref": f"{ALPHA}.pdf"}}
+    bibliography = {"version": "other", "names": [{"family": "Alpha"}], "byline": byline}
+    work["metadata"].update(citation_label="Alpha (2020)", authors=["Alpha"], bibliography=bibliography)
+
+
+def _overview(folder: Path, name: str) -> tuple[xlsx.XlsxSummary, Worksheet]:
+    """Build the workbook into a new file next to the folder and return the summary and the reopened overview."""
+    out = folder.parent / name
+    return xlsx.build_xlsx(folder, out, folder.parent / "cache"), load_workbook(out)["Overview"]
+
+
+def test_the_overview_marks_a_title_unless_the_whole_bibliography_is_checked(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, ALPHA, _with_bibliography)
+    _edit_work(folder, BETA, lambda work: work.update(implementations=[]))  # no statement, still a title that shows its status
+    missing, sheet = _overview(folder, "missing.xlsx")
+    assert (_marked(sheet, "C3"), _marked(sheet, "C4"), sheet["M4"].value) == (True, True, 0)
+    paths = ", ".join(sorted(checks.BIBLIOGRAPHIC_PATHS))
+    assert dict(missing.unchecked_bibliographies) == {ALPHA: f"missing or stale checks of {paths}", BETA: "no PDF declared"}
+    for path in sorted(checks.BIBLIOGRAPHIC_PATHS):
+        _check(folder, path)
+    current, sheet = _overview(folder, "current.xlsx")
+    assert (sheet["C3"].value, _marked(sheet, "C3"), _marked(sheet, "C4")) == ("Title Alpha 2020", False, True)
+    assert dict(current.unchecked_bibliographies) == {BETA: "no PDF declared"}
+    _edit_work(folder, ALPHA, lambda work: work["metadata"].update(title="Changed title"))  # its title check no longer recomputes
+    stale, sheet = _overview(folder, "stale.xlsx")
+    assert _marked(sheet, "C3")
+    assert stale.unchecked_bibliographies[ALPHA] == "missing or stale checks of metadata.title"
+
+
+def test_the_summary_names_why_each_pdf_has_no_current_binding(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    (folder / "pdfs" / f"{ALPHA}.pdf").write_bytes(_pdf(("Other",)))  # other bytes than the record names
+    _edit_work(folder, BETA, lambda work: work["metadata"].update(pdf={"name": f"{BETA}.pdf", "sha256": "0" * 64}))  # declared, not filed
+    reasons = _overview(folder, "demo.xlsx")[0].unchecked_bibliographies
+    assert f"has sha256 {hashlib.sha256(_pdf(('Other',))).hexdigest()}" in reasons[ALPHA]
+    assert reasons[BETA].endswith(f"{BETA}.pdf is missing")
+
+
+def test_a_pdf_that_pdfium_cannot_read_leaves_its_title_marked_and_the_build_renders(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    (folder / "pdfs" / f"{ALPHA}.pdf").write_bytes(b"no PDF")
+    _edit_work(folder, ALPHA, lambda work: work["metadata"]["pdf"].update(sha256=hashlib.sha256(b"no PDF").hexdigest()))  # the record names them
+    summary, sheet = _overview(folder, "demo.xlsx")
+    assert _marked(sheet, "C3")
+    assert summary.unchecked_bibliographies[ALPHA].startswith(f"PDF {ALPHA}.pdf cannot be read: ")
 
 
 @pytest.mark.parametrize(

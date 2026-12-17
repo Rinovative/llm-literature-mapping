@@ -8,7 +8,8 @@ Provides:
 - gate: `gate` and `materialize`, the one judgement and application of a candidate
 - stages: the file protocol of a review group (prepare and ingest of worker, checker, correction and arbiter), the
   transition table, stage records and `verify_chain`
-- apply: `apply` and `recover`, the all-or-nothing, crash-safe application of a review run's accepted outcomes
+- apply: `apply` and `recover`, the all-or-nothing, crash-safe application of a review run's accepted outcomes, and
+  `version`, the PDF version a unit of the metadata pass decided
 - run: `run`, the resumable runner of a review run (agent calls per stage, the run's identification proposals and report),
   and `read_proposals`, the strict reader of those proposals
 """

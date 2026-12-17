@@ -419,7 +419,10 @@ def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
     Only the first `TEXT_PAGES` of the given page texts count, whatever pages are given, so a title in a bibliography
     never matches. A work without `identified_from` is `not_identified`; otherwise the check is `no_text` for pages without
     text, `match` when the record's cleaned title reaches `PDF_TITLE_SIMILARITY` and one author surname stands in the text,
-    else `mismatch` with both sides in `detail`.
+    else `mismatch` with both sides in `detail`. The surnames are the families of the title-page bibliography when the
+    record holds one, searched with the text and each family cleaned by `typography.clean_name` as the families are
+    stored (a byline printed with a curly apostrophe or a U+2010 hyphen names a family stored with `'` or `-`), else the
+    last word of each author name.
     """
     metadata = work.metadata
     if metadata.identified_from is None:
@@ -429,9 +432,13 @@ def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
     if not text:
         return PdfCheck("no_text", "")
     score = _title_score(metadata.title, joined)  # the raw text: normalising twice may compose a lowered letter with its mark
-    surnames = _surnames(metadata.authors)
+    bibliography = metadata.bibliography  # its families are the surnames, a multi-word one searched as one phrase
+    if bibliography is None:
+        surnames, searched = _surnames(metadata.authors), text
+    else:  # a family is stored after typography.clean_name, so the text is cleaned alike: printed curly apostrophes, U+2010 hyphens
+        surnames, searched = [_norm(typography.clean_name(name.family)) for name in bibliography.names], _norm(typography.clean_name(joined))
     # bounded by non-letters only: an affiliation mark sticks to the name in the PDF text ("hernández1")
-    named = [surname for surname in surnames if re.search(rf"(?<![^\W\d_]){re.escape(surname)}(?![^\W\d_])", text)]
+    named = [surname for surname in surnames if re.search(rf"(?<![^\W\d_]){re.escape(surname)}(?![^\W\d_])", searched)]
     if score >= PDF_TITLE_SIMILARITY and named:
         return PdfCheck("match", "")
     detail = (
@@ -448,7 +455,9 @@ def _check_pdf(work: schema.Work, texts: Sequence[str] | None, found: openalex.S
     if found is None:
         return PdfCheck("not_identified", "")
     source = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "")
-    identified = work.metadata.model_copy(update={"title": found.title or "", "authors": list(found.authors), "identified_from": source})
+    # without the record's checked bibliography, so the check searches the found work's authors, not the checked families
+    update = {"title": found.title or "", "authors": list(found.authors), "identified_from": source, "bibliography": None}
+    identified = work.metadata.model_copy(update=update)
     return pdf_identity(work.model_copy(update={"metadata": identified}), texts)
 
 

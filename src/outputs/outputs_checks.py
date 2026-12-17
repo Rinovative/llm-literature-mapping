@@ -1,17 +1,23 @@
 """The review's checked rule as the outputs apply it: the current binding of each work's PDF and the item it cites.
 
 Responsibilities:
-  - Compute the current evidence binding of every work from the page texts of its filed PDF (`current_bindings`)
+  - Compute the current evidence binding of every work from the page texts of its filed PDF, and why a work has none
+    (`current_bindings`)
   - Decide whether an item of a work or resource is checked against the current binding of the work it cites
     (`checked`), the one rule by which an output shows a text unmarked (D2)
+  - Decide whether a work's bibliography is checked and name why not (`bibliography_problem`, `bibliography_problems`),
+    the one rule by which an output shows a work's title unmarked and lists it in its build summary
 
 Design principles:
   - The page texts are read through the one route `extraction_inputs.pdf_pages`, so the binding belongs to the filed
     PDF whose sha256 the record names
-  - Fail closed: a work without PDF record or sha256, with a missing file, a sha256 mismatch or a cache file the route
-    refuses has no binding, so its items count as not checked; a missing cache folder is refused
+  - Fail closed: a work without PDF record or sha256, with a missing file, a sha256 mismatch, a cache file the route
+    refuses or a PDF that PDFium cannot read has no binding, so its items count as not checked; that one read names
+    the concrete reason, which the build summaries show; a missing cache folder is refused
   - The cited work of an item: a work's own items its own key, a resource's `described_by` the work it names, a
     resource's `work_links[<id>]` that link's work; any other resource item has no binding
+  - The bibliography is one status: a bibliographic field of a work (`project_checks.BIBLIOGRAPHIC_PATHS`) counts as
+    checked only while all four are checked against the work's current binding
 
 This module does NOT:
   - Write checks, verify quotes or render an output
@@ -22,6 +28,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 
+import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
+
 from src.extraction import extraction_inputs as inputs
 from src.project import project_checks as checks
 from src.project import project_schema as schema
@@ -30,8 +38,8 @@ from src.project import project_store as store
 _WORK_LINK = "work_links["
 
 
-def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> Mapping[str, schema.EvidenceBinding]:
-    """Return the current binding of each work whose filed PDF reads, by work key.
+def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> tuple[Mapping[str, schema.EvidenceBinding], Mapping[str, str]]:
+    """Return the current binding of each work whose filed PDF reads, and why each other work has none, by work key.
 
     Parameters
     ----------
@@ -44,9 +52,10 @@ def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> 
 
     Returns
     -------
-    Mapping[str, schema.EvidenceBinding]
-        Work key to the binding of its PDF's page texts; a work without PDF record or sha256, with a missing file, a
-        sha256 mismatch or a refused cache file has no entry.
+    tuple[Mapping[str, schema.EvidenceBinding], Mapping[str, str]]
+        Work key to the binding of its PDF's page texts, and work key to the reason of each work without one: no PDF
+        declared, a PDF record without sha256, the refusal of `extraction_inputs.pdf_pages` (a missing file, a sha256
+        mismatch, a refused cache file) or a PDF that PDFium cannot read.
 
     Raises
     ------
@@ -58,19 +67,49 @@ def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> 
         msg = f"cache folder {cache} does not exist"
         raise FileNotFoundError(msg)
     bindings: dict[str, schema.EvidenceBinding] = {}
+    unbound: dict[str, str] = {}
     for key, work in project.works.items():
-        if work.metadata.pdf is None or work.metadata.pdf.sha256 is None:
+        if (pdf := work.metadata.pdf) is None or pdf.sha256 is None:
+            unbound[key] = "no PDF declared" if pdf is None else f"the record of PDF {pdf.name} has no sha256"
             continue
         try:
             _, texts = inputs.pdf_pages(project_dir, work, cache)
-        except (FileNotFoundError, ValueError):  # a missing file, a sha256 mismatch or a refused cache file: not checked
+        except (FileNotFoundError, ValueError) as error:  # a missing file, a sha256 mismatch or a refused cache file: not checked
+            unbound[key] = str(error)
+            continue
+        except pdfium.PdfiumError as error:  # PDFium cannot read the PDF: no page texts, not checked
+            unbound[key] = f"PDF {pdf.name} cannot be read: {error}"
             continue
         bindings[key] = checks.binding(texts)
-    return MappingProxyType(bindings)
+    return MappingProxyType(bindings), MappingProxyType(unbound)
+
+
+def bibliography_problem(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work) -> str | None:
+    """Return why the work's bibliography is not checked against the current binding of its PDF, None when all four fields are.
+
+    A work without current binding is not checked; `current_bindings` names the concrete reason.
+    """
+    binding = bindings.get(work.key)
+    if binding is None:
+        return "no current binding of its PDF"
+    unchecked = sorted(path for path in checks.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
+    return f"missing or stale checks of {', '.join(unchecked)}" if unchecked else None
+
+
+def bibliography_problems(bindings: Mapping[str, schema.EvidenceBinding], unbound: Mapping[str, str], project: store.Project) -> Mapping[str, str]:
+    """Return why the bibliography is not checked, by key of each such work in project order.
+
+    `bindings` and `unbound` are the two results of one `current_bindings` call: a work without binding has the reason
+    that read gave, any other work the missing or stale checks of `bibliography_problem`.
+    """
+    problems = ((key, unbound.get(key) or bibliography_problem(bindings, work)) for key, work in project.works.items())
+    return MappingProxyType({key: problem for key, problem in problems if problem is not None})
 
 
 def checked(bindings: Mapping[str, schema.EvidenceBinding], owner: schema.Work | schema.Resource, path: str) -> bool:
     """Return whether the item at the path is checked against the current binding of the work it cites.
+
+    A bibliographic field of a work counts as checked only while all four are (`bibliography_problem`).
 
     Raises
     ------
@@ -78,6 +117,8 @@ def checked(bindings: Mapping[str, schema.EvidenceBinding], owner: schema.Work |
         If the path is no field path or names nothing on the record (`project_checks.is_checked`).
 
     """
+    if isinstance(owner, schema.Work) and path in checks.BIBLIOGRAPHIC_PATHS:
+        return bibliography_problem(bindings, owner) is None
     work: str | None = None
     if isinstance(owner, schema.Work):
         work = owner.key

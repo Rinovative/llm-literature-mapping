@@ -3,7 +3,7 @@
 Responsibilities:
   - Clean a title: HTML entities and recognised HTML/JATS/MathML tags, Unicode NFC, whitespace, hyphen and dash spacing,
     curly quotes
-  - Clean an author name: HTML entities, Unicode NFC, whitespace, curly quotes
+  - Clean an author name: HTML entities, Unicode NFC, whitespace, hyphens, curly quotes
 
 Design principles:
   - Pure and idempotent: a cleaning pass is repeated until it changes nothing, so an entity escaped twice (`&amp;amp;`)
@@ -21,7 +21,7 @@ Notes:
     space, stripped; U+2010 and U+2011 become `-`; `--` between two word characters becomes an en dash (U+2013); a single
     space on one side only of a hyphen or en dash joining two word characters is removed (`H -HIGNN`), a dash spaced on
     both sides stays; curly and low double quotes become `"`, curly and low single quotes `'`. A name pass applies the
-    entity, NFC, whitespace and quote rules.
+    entity, NFC, whitespace, U+2010 and U+2011 and quote rules, so a byline cleaned alike names the stored family.
   Recognised tags (any letter case; every attribute is `name=value`, a value quoted with `"` or `'` may hold `>`, and a
   bare word makes no tag, so `<b and y>` stays text even inside `<b>…</b>`):
     the HTML inline elements b, br, em, i, inf (Elsevier's subscript), p, scp, small, span, strong, sub, sup and u; the
@@ -75,8 +75,8 @@ def _settled(clean_pass: Callable[[str], str], text: str) -> str:
 
 
 def _name_pass(text: str) -> str:
-    """Return the name after one pass of the entity, NFC, whitespace and quote rules."""
-    return " ".join(unicodedata.normalize("NFC", html.unescape(text)).split()).translate(_QUOTES)
+    """Return the name after one pass of the entity, NFC, whitespace, hyphen and quote rules."""
+    return " ".join(unicodedata.normalize("NFC", html.unescape(text)).split()).translate(_HYPHENS).translate(_QUOTES)
 
 
 def _drop_tags(text: str) -> str:
@@ -94,7 +94,7 @@ def _title_pass(text: str) -> str:
 
 
 def clean_name(text: str) -> str:
-    """Return the author name with entities unescaped, NFC, whitespace collapsed and curly quotes straight."""
+    """Return the author name with entities unescaped, NFC, whitespace collapsed, U+2010 and U+2011 as `-` and curly quotes straight."""
     return _settled(_name_pass, text)
 
 

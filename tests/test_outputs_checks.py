@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check that a filed PDF gives the binding of its page texts and that a work without PDF record, without sha256, with a
-    missing file or with a sha256 mismatch has no entry, and that a missing cache folder is refused
+    missing file or with a sha256 mismatch has no binding but its reason, and that a missing cache folder is refused
   - Check that a work's own item takes its own binding, a resource's `described_by` the binding of the work it names and
     a resource's `work_links[<id>]` the binding of that link's work
 
@@ -91,8 +91,12 @@ def test_only_a_filed_pdf_that_matches_its_record_gives_a_binding(folder: Path) 
         _work(DELTA, {"name": f"{DELTA}.pdf", "sha256": "0" * 64}),  # sha256 mismatch
         _work(EPSILON, {"name": f"{EPSILON}.pdf"}),  # no sha256
     ]
-    bindings = rule.current_bindings(folder / "project", _project(works), folder / "cache")
+    bindings, unbound = rule.current_bindings(folder / "project", _project(works), folder / "cache")
     assert dict(bindings) == {ALPHA: checks.binding(text.read_page_texts(pdf))}
+    assert sorted(unbound) == sorted([BETA, GAMMA, DELTA, EPSILON])
+    assert (unbound[BETA], unbound[EPSILON]) == ("no PDF declared", f"the record of PDF {EPSILON}.pdf has no sha256")
+    assert unbound[GAMMA].endswith(f"{GAMMA}.pdf is missing")
+    assert f"has sha256 {sha256}, the record names {'0' * 64}" in unbound[DELTA]
 
 
 def test_a_missing_cache_folder_is_refused(folder: Path) -> None:

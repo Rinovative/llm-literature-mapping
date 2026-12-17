@@ -5,6 +5,8 @@ Responsibilities:
   - Compute the current binding of each work's PDF from the page-text cache, so a text is unmarked only when the review
     checked its item against the current PDF (D2)
   - Project the records onto the page payloads and write them into a copy of the template page
+  - Print each work whose bibliography is not checked with the reason (its paper title carries the D2 marker) and
+    their count, also where the round trip does not apply
   - Where the round trip applies (`legacy_roundtrip.applies`: no check and no audit entry of another run than the
     migration), compare the template's own payloads with the written ones, write the Markdown report, print the counts
     per rule and payload key and exit 1 on any unexplained difference; otherwise print one line saying that the project
@@ -54,11 +56,15 @@ def main() -> None:
         msg = f"{args.project / _SIDECAR}: the legacy sidecar is not a JSON object"
         raise SystemExit(msg)
     config = migration.run.load_config(args.config)
-    columns, bindings = config.graph_columns, outputs.checks.current_bindings(args.project, loaded, args.cache)
+    columns, (bindings, unbound) = config.graph_columns, outputs.checks.current_bindings(args.project, loaded, args.cache)
     payloads = outputs.legacy_dataset.project_payloads(loaded, sidecar, graph_columns=columns, pdf_base=args.pdf_base, bindings=bindings)
     reference = outputs.legacy_page.read_payloads(args.template)
     written = outputs.legacy_page.write_page(args.template, payloads, args.out)
     print(f"page written to {args.out}")
+    problems = outputs.checks.bibliography_problems(bindings, unbound, loaded)
+    for key, problem in problems.items():
+        print(f"bibliography unchecked\t{key}\t{problem}")
+    print(f"unchecked bibliographies\t{len(problems)}")
     if not outputs.legacy_roundtrip.applies(loaded):
         print("the project carries review changes, so the round trip (the migration's acceptance) does not apply")
         return
