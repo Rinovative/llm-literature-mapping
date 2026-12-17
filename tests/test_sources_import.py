@@ -130,19 +130,19 @@ INBOX = {  # file in the inbox folder: page texts; sorted, so the run takes them
 }
 PRINTED = "Published online in March 2023"  # the year quote of the published version of the new work
 ELSEWHERE = {  # file in the folder beside the inbox: page texts
-    "new.pdf": ["Neural Operators for Fluid Flow. Annabelle Lin, Bonifacio Su and Cyprian Wu. doi 10.1000/new."],
-    "printed.pdf": [f"Neural Operators for Fluid Flow. Annabelle Lin, Bonifacio Su and Cyprian Wu. {PRINTED}. doi 10.1000/new."],  # its twin
+    "new.pdf": ["Neural Operators for Fluid Flow\nAnnabelle Lin, Bonifacio Su and Cyprian Wu\ndoi 10.1000/new."],  # title block: title, byline, rest
+    "printed.pdf": [f"Neural Operators for Fluid Flow\nAnnabelle Lin, Bonifacio Su and Cyprian Wu\n{PRINTED}. doi 10.1000/new."],  # its twin
     "scan.pdf": ["", ""],  # no text layer: its text comes from the recovery (`_recover`)
     "later.pdf": ["", "", "Text only on page three."],
     "garbled.pdf": ["BetagMethodgbygCarolgBrowngandgOthers doi 10.1000/beta."],  # spaces extracted as a letter: one long token in three
-    "quiet.pdf": ["Quiet Paper on Sand Piles. Philippina Augustina Poe. Abstract: sand."],  # no DOI: the review proposes one
+    "quiet.pdf": ["Quiet Paper on Sand Piles\nPhilippina Augustina Poe\nAbstract: sand."],  # no DOI: the review proposes one
     "wang.pdf": ["Placeholder of the page texts the cache serves."],  # the cache serves a byline in Han script (`_serve`)
-    "alias.pdf": ["Granular Jets. Adalberta Josephina Alias. doi 10.1000/alias."],  # an alias DOI: its work's own DOI is another
-    "sequel.pdf": ["Neural Operators Revisited. Annabelle Lin, Bonifacio Su and Cyprian Wu. doi 10.1000/sequel."],  # the new work's key
-    "ancient.pdf": ["Sand Clocks. Aurelia Quintina Hourglass. doi 10.1000/ancient."],  # a year that gives no key
+    "alias.pdf": ["Granular Jets\nAdalberta Josephina Alias\ndoi 10.1000/alias."],  # an alias DOI: its work's own DOI is another
+    "sequel.pdf": ["Neural Operators Revisited\nAnnabelle Lin, Bonifacio Su and Cyprian Wu\ndoi 10.1000/sequel."],  # the new work's key
+    "ancient.pdf": ["Sand Clocks\nAurelia Quintina Hourglass\ndoi 10.1000/ancient."],  # a year that gives no key
 }
-SCANNED = ["Sand Flow in Silos. Idabelle Ray and Maximilian Moe. doi 10.1000/scan.", ""]
-WANG = ["Lattice Gas Flow. Alexander Weiming Longjiang 王. doi 10.1000/wang."]
+SCANNED = ["Sand Flow in Silos\nIdabelle Ray and Maximilian Moe\ndoi 10.1000/scan.", ""]
+WANG = ["Lattice Gas Flow\nAlexander Weiming Longjiang 王\ndoi 10.1000/wang."]
 QUIET = {"value": {"doi": "10.1000/quiet", "title": "Quiet Paper on Sand Piles"}, "quote": "Quiet Paper on Sand Piles"}
 JETS = "Granular Jets in Narrow Channels"  # the title of a work whose preprint DOI is an alias: its own DOI is the journal's
 REJECT = {"reason": "the title page names no identifier"}
@@ -815,7 +815,7 @@ def _restaged(project: Path) -> None:
 
 def _repaged(project: Path) -> None:
     """Replace the staged PDF's page texts in the cache by others."""
-    _serve(project, "elsewhere/new.pdf", ["Neural Operators for Fluid Flow. Annabelle Lin, Bonifacio Su and Cyprian Wu. doi 10.1000/new. Corrected."])
+    _serve(project, "elsewhere/new.pdf", ["Neural Operators for Fluid Flow\nAnnabelle Lin, Bonifacio Su and Cyprian Wu\ndoi 10.1000/new. Corrected."])
 
 
 def _rewritten(project: Path) -> None:

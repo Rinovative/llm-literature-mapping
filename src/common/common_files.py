@@ -15,8 +15,8 @@ Design principles:
     the call never loses the new name or finds it with partial content
   - Leaves no temporary file behind: SIGTERM and SIGINT (a Slurm cancellation or time limit, an interrupt) are deferred
     while one exists, and a deferred signal ends the process after the cleanup also when the write or the publication
-    failed; a temporary name the caller gives is created exclusively, so an existing file or symbolic link of that name
-    is never written
+    failed, whose traceback then goes to stderr (`deferred_signals`); a temporary name the caller gives is created
+    exclusively, so an existing file or symbolic link of that name is never written
 
 This module does NOT:
   - Create folders, choose paths or keep a backup of the replaced file
@@ -26,6 +26,7 @@ import contextlib
 import os
 import signal
 import tempfile
+import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
@@ -42,6 +43,12 @@ def sync_folder(folder: Path) -> None:
         os.close(descriptor)
 
 
+def _signal_of(error: BaseException | None) -> int | None:
+    """Return the signal whose exit an error is (a SystemExit with the int code 128 + SIGTERM or SIGINT), else None."""
+    code = error.code if isinstance(error, SystemExit) else None
+    return code - 128 if type(code) is int and code - 128 in _SIGNALS else None
+
+
 @contextlib.contextmanager
 def deferred_signals() -> Iterator[None]:
     """Only note SIGTERM and SIGINT while the block runs; then restore the previous handlers and act on the first one noted.
@@ -50,12 +57,21 @@ def deferred_signals() -> Iterator[None]:
     ------
     SystemExit
         With 128 plus the number of the first signal noted, once the block has ended and the previous handlers are back;
-        chained from the exception that left the block, if any. Without a noted signal, that exception propagates as is.
+        chained from the exception that left the block, if any, whose traceback is first written to stderr, best effort
+        (Python prints nothing for an int exit code; a failed write never replaces the exit). Without a noted signal,
+        that exception propagates as is; a signal's exit that leaves the block (an inner deferral's, its cause already
+        on stderr) always does. An exception raised while a signal's exit propagated (a cleanup in its `finally`)
+        counts that signal as noted first and is written with that exit's chain (a handler's exit can carry an error
+        nothing wrote), without it if the exit has a cause (a deferral's, already on stderr), so no traceback reaches
+        stderr twice.
 
     Notes
     -----
     A handler, not a signal mask, because library threads (numpy) would otherwise receive the process-directed signal.
-    Call it from the main thread only (`signal.signal` refuses elsewhere).
+    Call it from the main thread only (`signal.signal` refuses elsewhere). A signal that arrives between the two
+    `signal.signal` calls of the installation or the restoration still meets the previous handler of its number, which
+    can stop the block before it runs or replace the pending exit (leaving the other noting handler installed), or a
+    noting handler no longer read, which drops it; only a process-wide noting handler would close this window.
 
     """
     noted: list[int] = []
@@ -65,7 +81,16 @@ def deferred_signals() -> Iterator[None]:
             previous[installed] = signal.signal(installed, lambda signum, _frame: noted.append(signum))
         yield
     except BaseException as error:
-        if noted:  # the deferred signal still ends the process, with the failure as its cause
+        if _signal_of(error) is not None:  # a signal's exit left the block (an inner deferral's, or one raised again): it ends the process
+            raise
+        context = error.__context__
+        if context is not None and (earlier := _signal_of(context)) is not None:  # raised while that exit propagated, which it does not replace
+            noted.insert(0, earlier)
+            if context.__cause__ is not None:  # a deferral's exit, its chain on stderr already; a handler's can carry an unwritten error
+                error.__suppress_context__ = True
+        if noted:  # the deferred signal still ends the process, with the failure as its cause, whose message Python would not print
+            with contextlib.suppress(BaseException):  # best effort: a failed report (a broken stderr), whatever it raises, never replaces the exit
+                traceback.print_exception(error)
             raise SystemExit(128 + noted[0]) from error
         raise
     finally:
@@ -114,7 +139,7 @@ def write_new_text(path: Path, text: str) -> None:
         If the path exists.
     SystemExit
         With 128 plus the signal number when SIGTERM or SIGINT arrived during the write, after the temporary file is gone;
-        also when the write or the link failed, then chained from that error.
+        also when the write or the link failed, then chained from that error, whose traceback goes to stderr first.
 
     Notes
     -----
@@ -170,7 +195,7 @@ def replace_text(path: Path, text: str, *, temporary: str | None = None) -> None
         If a file or symbolic link of the temporary name exists; it stays untouched.
     SystemExit
         With 128 plus the signal number when SIGTERM or SIGINT arrived during the write, after the temporary file is gone;
-        also when the write or the rename failed, then chained from that error.
+        also when the write or the rename failed, then chained from that error, whose traceback goes to stderr first.
 
     Notes
     -----

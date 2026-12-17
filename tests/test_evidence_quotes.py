@@ -1,10 +1,10 @@
 """Tests of quote verification: the stages, their status ceilings and the page logic.
 
 Responsibilities:
-  - Check one case per branch of verify_quote (short quote, no text layer, exact, line-break hyphenation with a line
-    feed, CRLF, a Unicode hyphen, the pdfium marker or a page break, fuzzy, changed number, added negation, quote on
-    another page with or without text in the stated range, similar passage on the next page, page range) and the
-    normalization of ligatures, quotes, dashes, soft hyphens and no-break spaces
+  - Check one case per branch of verify_quote (short quote, also under a lower minimum or empty, no text layer, exact,
+    line-break hyphenation with a line feed, CRLF, a Unicode hyphen, the pdfium marker or a page break, fuzzy, changed
+    number, added negation, quote on another page with or without text in the stated range, similar passage on the next
+    page, page range) and the normalization of ligatures, quotes, dashes, soft hyphens and no-break spaces
   - Check the reviewed false verifications: matches inside words or numbers, characters dropped by the normalized
     stage, a hyphen before a space or a minus sign before a line break undone as line-break hyphenation, notation
     collapsed by normalization, a quote on the next page, fuzzy scores of part of the quote or window, signed numbers
@@ -43,6 +43,11 @@ def test_status_set_is_closed() -> None:
 def test_short_quote_is_unverified() -> None:
     check = quotes.verify_quote("function spaces", PAGES, 1)
     assert (check.status, check.page, check.reason) == ("unverified", None, "quote too short")
+
+
+def test_a_lower_minimum_verifies_a_short_quote_and_an_empty_one_never() -> None:
+    assert quotes.verify_quote("function spaces", PAGES, 1, minimum=1).status == "verified"
+    assert quotes.verify_quote(" ", PAGES, 1, minimum=0).reason == "quote too short"
 
 
 def test_pages_without_letters_are_no_text() -> None:

@@ -6,7 +6,7 @@ Responsibilities:
   - Declare the stage files of a review group (tasks, answers, gated entries, stage records) and the terminal outcome
     of its units (`ItemOutcome`, `GroupOutcome`)
   - Declare the plan of a review run (`RunPlan` in the run folder's `run.yaml`), which the runner writes and keeps and
-    apply requires complete
+    apply requires complete; a plan that names a group twice is refused when it loads, so the runner and apply refuse it
   - Compute the reference of a candidate (`candidate_ref`), the one name verdicts, corrections and decisions use, from
     the canonical JSON text (`canonical_json`) the gate also compares values by
   - Hold the one vocabulary of the agent steps (`Vocabulary`, built by `vocabulary`): tiers, clusters, guiding questions,
@@ -38,7 +38,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator
 from pydantic_core import to_jsonable_python
 
 from src.project import project_schema as schema
@@ -559,13 +559,22 @@ class PlannedGroup(_Strict):
 
 
 class RunPlan(_Strict):
-    """Content of `run.yaml`: the project folder name, the group size asked for, the groups, the models and what the run reviews."""
+    """Content of `run.yaml`: the project folder name, the group size asked for, the groups (each name once), the models and what the run reviews."""
 
     project: str
     group_size: int
     groups: list[PlannedGroup]
     models: Models
     items: ItemMode = "statements"
+
+    @field_validator("groups")
+    @classmethod
+    def _refuse_repeated_names(cls, value: list[PlannedGroup]) -> list[PlannedGroup]:
+        names = [group.name for group in value]
+        if repeated := sorted({name for name in names if names.count(name) > 1}):
+            msg = f"groups repeat names: {repeated}"
+            raise ValueError(msg)
+        return value
 
 
 def canonical_json(value: object) -> str:

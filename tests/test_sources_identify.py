@@ -24,8 +24,18 @@ Responsibilities:
     `mismatch` applies nothing, whatever the route); without one, the record DOI applies, a title search only when an
     author surname agrees and the answer of the hit's DOI still passes the search rule (a shorter title or a distant
     year does not); an unevidenced work keeps its record, gets no edge, is no citation target, and its reason and PDF
-    check are reported; a blank and a garbled text layer are both PDF check `no_text`
+    check are reported; a work not identified yet whose filed PDF has a blank or a garbled text layer stays unresolved
+    before any request, whatever its record DOI or proposal (route `no_text`, counted under it), and an identified work
+    with such a PDF keeps its identification and gets the PDF check `no_text`
   - Check that a blank open-access URL is offered as None
+  - Check the year of a published version: `issue_year` takes the print date, else the issue's print date, else the issue's
+    online date of Crossref's answer (a 404, an answer without them and a malformed date give none, another DOI is
+    refused); a first identification takes it before the OpenAlex year by every route and the import's PDF DOI route,
+    reports the key-year mismatch with it, names the Crossref DOI as the source of its year row (the answer of every other
+    row) and keeps the OpenAlex year without such a date; a later run takes a differing year (and a bibliography's
+    citation label) unless the work's title page is attested as the published version, whose difference is not applied,
+    and a second run changes nothing; it takes the year only from the source the work was identified from, so a title
+    search that the changed year lets reach another work changes no record and reports the year as not applied
   - Check the refusals: an ambiguous, a dissimilar and a distant-year title search and a hit whose DOI names another work;
     a PDF DOI of a cited paper; a Crossref answer for another DOI; an identity conflict, its source differences reported
     as not applied; a cache folder inside the project; a network error and a failed report publication (`reports` a
@@ -54,7 +64,7 @@ import runpy
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from test_common_locks import held
@@ -62,12 +72,14 @@ from test_common_locks import held
 from src import common
 from src.project import project_schema as schema
 from src.project import project_store as store
+from src.sources import sources_crossref as crossref
 from src.sources import sources_http as http
 from src.sources import sources_identify as identify
 from src.sources import sources_openalex as openalex
 
 ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Network", "2021_Beta_Method", "2019_Gamma_Model", "2022_Delta_Net"
 OPENALEX = "https://api.openalex.org/works"
+CROSSREF = "https://api.crossref.org/works"
 GAMMA_TITLE = "Gamma Model for Granular Flows"
 GRAPH_TITLE = "Graph Networks for Granular Flow"  # the work of the PDF identity tests
 AFFILIATIONS = "a Mathematical Institute, Leiden\nbGoogle Research"  # the marks "a" and "b"
@@ -391,6 +403,139 @@ def test_a_later_run_changes_no_bibliographic_field_and_reports_the_source_diffe
     assert f"| {ALPHA} | title | `'The Alpha Network'` | `'The Alpha Network, Revised'` | openalex W1 |" in text
 
 
+def _printed(year: int) -> dict[str, Any]:
+    return {"date-parts": [[year, 5]]}
+
+
+def _crossref(doi: str, fields: dict[str, Any]) -> dict[str, tuple[int, Any]]:
+    """Return the Crossref answer of the DOI with the message fields."""
+    return {f"{CROSSREF}/{doi}": (200, {"message": {"DOI": doi} | fields})}
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        (
+            {"published-print": _printed(2011), "journal-issue": {"published-print": _printed(2012), "published-online": _printed(2013)}},
+            2011,
+        ),
+        ({"journal-issue": {"published-print": _printed(2012), "published-online": _printed(2013)}}, 2012),
+        ({"journal-issue": {"published-online": _printed(2013)}}, 2013),
+        ({"published-print": _printed(2011)}, 2011),
+        ({"issued": _printed(2010), "published-online": _printed(2009)}, None),
+        ({"published-print": {"date-parts": [["2011"]]}, "journal-issue": {"published-online": _printed(2013)}}, 2013),
+        ({"published-print": {"date-parts": [[True]]}, "journal-issue": "2012"}, None),
+    ],
+    ids=["print", "issue-print", "issue-online", "print-alone", "no-print-or-issue-date", "malformed-date-is-absent", "no-integer-year"],
+)
+def test_the_issue_year_is_the_first_of_the_print_issue_print_and_issue_online_dates(
+    tmp_path: Path, fields: dict[str, Any], expected: int | None
+) -> None:
+    (tmp_path / "cache").mkdir()
+    client = http.JsonClient(tmp_path / "cache", api_key=None, transport=FakeApi(_crossref("10.1000/year", fields)))
+    assert crossref.issue_year(client, "https://doi.org/10.1000/YEAR") == expected
+
+
+def test_the_issue_year_is_none_for_an_unknown_doi_and_refuses_an_answer_for_another_doi(tmp_path: Path) -> None:
+    (tmp_path / "cache").mkdir()
+    other = {f"{CROSSREF}/10.1000/other": (200, {"message": {"DOI": "10.1000/different", "published-print": _printed(2011)}})}
+    client = http.JsonClient(tmp_path / "cache", api_key=None, transport=FakeApi(other))
+    assert crossref.issue_year(client, "10.1000/unknown") is None
+    with pytest.raises(http.SourceError, match=r"Crossref answered DOI 10\.1000/other"):
+        crossref.issue_year(client, "10.1000/other")
+
+
+@pytest.mark.parametrize(
+    ("fields", "year", "source"),
+    [({"published-print": _printed(2022)}, 2022, "crossref 10.1000/alpha"), ({"issued": _printed(2022)}, 2021, "openalex W1")],
+    ids=["print-year", "no-print-date"],
+)
+def test_a_first_identification_takes_the_crossref_print_year_before_the_openalex_year(
+    project: Path, fields: dict[str, Any], year: int, source: str
+) -> None:
+    api = FakeApi(answers() | _crossref("10.1000/alpha", fields))
+    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA], env={}, transport=api)
+    (result,) = report.works
+    assert (result.found and result.found.year, result.key_year) == (year, 2020)  # OpenAlex says 2021
+    assert identify.Difference("year", None, year) in result.changes
+    metadata = store.load_project(project).works[ALPHA].metadata
+    assert (metadata.year, metadata.identified_from) == (year, schema.SourceRef(artifact="openalex", ref="W1"))
+    text = report.path.read_text(encoding="utf-8")
+    assert f"| {ALPHA} | 2020 | {year} |" in text.partition("## Key-year mismatches")[2]
+    changed = text.partition("## Changed fields")[2]  # the year row names the Crossref DOI that dated it, every other row the answer
+    assert f"| {ALPHA} | year |  | `{year}` | {source} |" in changed
+    assert f"| {ALPHA} | title | `'Alpha Network'` | `'The Alpha Network'` | openalex W1 |" in changed
+
+
+def test_a_work_reached_by_a_pdf_doi_or_a_title_search_is_dated_too(project: Path) -> None:
+    dated = _crossref("10.1000/beta", {"published-print": _printed(2018)}) | _crossref("10.1000/gamma", {"published-print": _printed(2020)})
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA, GAMMA], env={}, transport=FakeApi(answers() | dated))
+    found = {result.key: (result.route, result.found and result.found.year) for result in report.works}
+    assert found == {BETA: ("pdf_doi", 2018), GAMMA: ("title_search", 2020)}  # Gamma's 2020 is within one year of the record's 2019
+
+
+def test_the_import_route_by_the_pdf_doi_returns_the_dated_work(project: Path) -> None:
+    api = FakeApi(answers() | _crossref("10.1000/beta", {"published-print": _printed(2018)}))
+    client = identify.cache_client(project, project.parent / "cache", {}, api)
+    doi, found, reason = identify.identify_by_pdf_doi(client, ["Beta Method by C. Brown. https://doi.org/10.1000/BETA."])
+    assert (doi, reason) == ("10.1000/beta", "")
+    assert found is not None
+    assert (found.year, identify.identified_metadata(found)["year"]) == (2018, 2018)
+
+
+def _bibliography(version: Literal["published", "other"]) -> schema.BibliographicEvidence:
+    cited = schema.Locator(status="unverified", source=schema.SourceRef(artifact="pdf", ref=f"{ALPHA}.pdf"))
+    names = [schema.AuthorName(family="Smith", given="Ada"), schema.AuthorName(family="Jones", given="Bo")]
+    return schema.BibliographicEvidence(version=version, names=names, byline=cited, title=cited, year=cited)
+
+
+@pytest.mark.parametrize("version", [None, "other", "published"])
+def test_a_later_run_takes_the_source_year_unless_the_title_page_attests_the_published_version(
+    project: Path, version: Literal["published", "other"] | None
+) -> None:
+    identify.identify_works(project, project.parent / "cache", keys=[ALPHA], env={}, transport=FakeApi(answers()))  # the OpenAlex year 2021
+    if version:
+        _set_metadata(project, ALPHA, bibliography=_bibliography(version), citation_label="Smith, Jones (2021)")
+    (project.parent / "fresh").mkdir()  # a fresh cache, so the Crossref date is read
+    api = FakeApi(answers() | _crossref("10.1000/alpha", {"published-print": _printed(2022)}))
+    report = identify.identify_works(project, project.parent / "fresh", keys=[ALPHA], env={}, transport=api)
+    (result,) = report.works
+    metadata = store.load_project(project).works[ALPHA].metadata  # validated: the label follows the year
+    year = identify.Difference("year", 2021, 2022)
+    if version == "published":  # its title page decides
+        assert (metadata.year, result.changes, result.differences) == (2021, (), (year,))
+    else:
+        label = [identify.Difference("citation_label", "Smith, Jones (2021)", "Smith, Jones (2022)")] if version else []
+        assert (metadata.year, result.changes, result.differences) == (2022, (year, *label), ())
+        assert metadata.citation_label == ("Smith, Jones (2022)" if version else ALPHA)
+        changed = report.path.read_text(encoding="utf-8").partition("## Changed fields")[2]  # the derived label names its inputs
+        assert f"| {ALPHA} | year | `2021` | `2022` | crossref 10.1000/alpha |" in changed
+        if version:
+            row = f"| {ALPHA} | citation_label | `'Smith, Jones (2021)'` | `'Smith, Jones (2022)'` | bibliography, year crossref 10.1000/alpha |"
+            assert row in changed
+    before = _records(project)
+    again = identify.identify_works(project, project.parent / "fresh", keys=[ALPHA], env={}, transport=api)
+    assert (_records(project), again.changed) == (before, ())
+
+
+def test_a_later_run_takes_the_year_only_from_the_source_the_work_was_identified_from(project: Path) -> None:
+    _set_metadata(project, GAMMA, year=2020, identified_from=schema.SourceRef(artifact="openalex", ref="W3"))  # no DOI, no OpenAlex id
+    w3 = oa_work(3, GAMMA_TITLE, 2019, ("Gil Grey",)) | {"doi": "https://doi.org/10.1000/gamma"}
+    w4 = oa_work(4, GAMMA_TITLE, 2022, ("Gil Grey",)) | {"doi": "https://doi.org/10.1000/gamma2"}
+    dois = {f"{OPENALEX}/doi:10.1000/gamma": (200, w3), f"{OPENALEX}/doi:10.1000/gamma2": (200, w4)}
+    dated = _crossref("10.1000/gamma", {"published-print": _printed(2021)}) | _crossref("10.1000/gamma2", {"published-print": _printed(2020)})
+    api = FakeApi({SEARCH: (200, {"results": [w3, w4]})} | dois | dated)
+    first = identify.identify_works(project, project.parent / "cache", keys=[GAMMA], env={}, transport=api)
+    assert identify.Difference("year", 2020, 2021) in first.works[0].changes  # only W3 (2019) passes for 2020, dated 2021
+    before = _records(project)
+    again = identify.identify_works(project, project.parent / "cache", keys=[GAMMA], env={}, transport=api)
+    (result,) = again.works  # only W4 (2022) passes for 2021, dated 2020: not the source the work was identified from
+    assert (result.found and result.found.id, result.changes, _records(project), again.changed) == ("W4", (), before, ())
+    assert identify.Difference("year", 2021, 2020) in result.differences  # reported as not applied
+    text = again.path.read_text(encoding="utf-8").partition("## Source differences (not applied)")[2]
+    assert f"| {GAMMA} | year | `2021` | `2020` | crossref 10.1000/gamma2 |" in text
+
+
 @pytest.mark.parametrize(
     ("doi", "authors", "pages", "expected"),
     [
@@ -400,8 +545,9 @@ def test_a_later_run_changes_no_bibliographic_field_and_reports_the_source_diffe
         ("10.1000/beta", [], None, ("record_doi", None, "")),
         (None, ["C. Brown"], None, ("title_search", None, "")),
         (None, ["D. White"], None, ("title_search", None, NO_AGREEMENT)),
-        (None, [], [""], ("title_search", "no_text", NO_AGREEMENT)),
-        (None, [], ["BetagMethodgbygC.gBrown.gJournalgheader"], ("title_search", "no_text", NO_AGREEMENT)),  # spaces read as "g"
+        (None, [], [""], ("no_text", "not_identified", identify._NO_TEXT)),
+        (None, [], ["BetagMethodgbygC.gBrown.gJournalgheader"], ("no_text", "not_identified", identify._NO_TEXT)),  # spaces read as "g"
+        ("10.1000/beta", [], [""], ("no_text", "not_identified", identify._NO_TEXT)),  # the record DOI decides nothing without text
     ],
     ids=[
         "pdf-match",
@@ -412,6 +558,7 @@ def test_a_later_run_changes_no_bibliographic_field_and_reports_the_source_diffe
         "no-shared-surname",
         "no-text",
         "garbled-text-layer",
+        "no-text-record-doi",
     ],
 )
 def test_a_found_work_is_applied_only_with_identity_evidence(
@@ -439,6 +586,36 @@ def test_a_found_work_is_applied_only_with_identity_evidence(
     text = report.path.read_text(encoding="utf-8")
     assert f"| {BETA} | {route} | {reason} |" in text.partition("## Unresolved works")[2]
     assert status is None or f"| {BETA} | {status} |" in text.partition("## PDF identity problems")[2]
+    if route == "no_text":  # no request for the work at all (only Alpha's, and its Crossref date), the OCR instruction, the rendered head count
+        assert api.calls == [f"{OPENALEX}/doi:10.1000/alpha", f"{CROSSREF}/10.1000/alpha"]
+        assert "OCR" in reason
+        assert "scripts/recover_texts.py" in reason
+        assert "| no_text: unresolved | 1 |" in text
+
+
+def test_a_proposal_for_a_work_whose_filed_pdf_has_no_usable_text_is_neither_used_nor_reported_unused(project: Path) -> None:
+    _file_pdf(project, BETA, ["BetagMethodgbygC.gBrown.gdoig10.1000/beta"])  # a garbled text layer
+    before = _records(project)[f"{BETA}.yaml"]
+    api = FakeApi(answers())
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: "10.1000/beta"}, env={}, transport=api)
+    (result,) = report.works
+    assert (result.route, result.found, result.reason, result.unused_proposal) == ("no_text", None, identify._NO_TEXT, None)
+    assert (api.calls, _records(project)[f"{BETA}.yaml"], report.changed) == ([], before, ())
+    text = report.path.read_text(encoding="utf-8")
+    assert f"| {BETA} | no_text | {identify._NO_TEXT} |" in text.partition("## Unresolved works")[2]
+    assert "OCR" in identify._NO_TEXT
+    assert "scripts/recover_texts.py" in identify._NO_TEXT
+    assert "| no_text: unresolved | 1 |" in text
+    assert text.partition("## Unused identification proposals")[2].startswith("\n\nNone.")
+
+
+def test_an_identified_work_with_a_filed_pdf_without_usable_text_keeps_its_identification_and_checks_no_text(project: Path) -> None:
+    _file_pdf(project, BETA, [""])
+    _set_metadata(project, BETA, doi="10.1000/beta", year=2021, identified_from=schema.SourceRef(artifact="openalex", ref="W2"))
+    beta = oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": "https://doi.org/10.1000/beta"}
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/beta": (200, beta)})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api).works
+    assert (result.route, result.found and result.found.id, result.pdf, result.changes) == ("record_doi", "W2", identify.PdfCheck("no_text", ""), ())
 
 
 def test_a_found_title_with_markup_is_compared_with_the_pdf_without_it(project: Path) -> None:

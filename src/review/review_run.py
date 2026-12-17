@@ -2,8 +2,15 @@
 
 Responsibilities:
   - Plan a run once in `run.yaml` (the project, the group size, groups `g001`, `g002`, ... of at most four works, the
-    models, the pass: statements or metadata); refuse a later start with another plan, a first plan in a run folder
-    that holds a group, and a group whose works, models or recorded pass differ from its plan
+    first start's models, the pass: statements or metadata), never rewritten; refuse a later start whose plan differs
+    in anything but its models, a first plan in a run folder that holds a group, and a group folder that is no group
+    of the plan, a planned one that is no real directory (a symbolic link), or one that holds other works, another work
+    order or another recorded pass (`review_apply.unplanned`), all before anything moves
+  - Let a resume name other models: they apply to every group whose worker stage is not recorded, whose folder holding
+    other models is moved aside whole and prepared again with them; a group whose worker stage is recorded keeps the
+    models of its `models.yaml`, which every call of the group runs once that file is found to be the one its worker
+    record binds (its sha256 and models), else the start is refused before the call; the report names the models of
+    every group folder
   - Answer the worker stage of a metadata group without any item locally with an empty answer, so it finishes without
     an agent call; list each work's version in the report of a metadata run
   - Drive each group from its files alone: prepare a stage, call its agent, publish the final message as its answer,
@@ -20,25 +27,29 @@ Design principles:
     which a start checks before it writes anything; only the agent processes run concurrently, polled from the main
     thread
   - A group's state comes only from its files, so a restart resumes where an earlier start stopped; nothing in a group
-    folder is deleted or overwritten, and only the stage functions and the link of an answer add to it
+    folder is deleted or overwritten, and only the stage functions and the link of an answer add to it; a group folder
+    superseded by other models keeps every file under its hidden name
+  - Each group's models are its `models.yaml` (the provenance the stage records bind), not the plan's: the recorded
+    stages of a group keep the models they were recorded with, and no call runs models its worker record contradicts
   - A failed call or a refused answer (`review_stages.AnswerRefusedError`) costs one attempt of its stage and stops only its
     group after the last attempt; any other error stops the start at once
   - A call stays registered from its launch until it is killed, reaped and recorded; SIGTERM and SIGINT are only noted
-    from just before the launch until the registration; a start that ends for any reason first kills the process
-    group of every registered call, then reaps and records each as interrupted, SIGTERM and SIGINT only noted
-    meanwhile, and SIGTERM or SIGINT end it with status 128 plus the signal number
+    (`common.files.deferred_signals`) from just before the launch until the registration; a start that ends for any
+    reason first kills the process group of every registered call, then reaps and records each as interrupted, SIGTERM
+    and SIGINT only noted meanwhile, and SIGTERM or SIGINT end it with status 128 plus the signal number
   - Each call's evidence is written once: a call whose evidence was published before an interruption reached its
     deregistration (a SIGTERM noted during the write) is only deregistered at the end of the start, and a recording
     that fails there keeps no other call from its evidence; once every call is recorded, any failure ends the start
     before a signal's exit (a `SystemExit` without cause whose code is the int 128 plus SIGTERM or SIGINT): first the
     error that left the main loop, then the recording failures in call order, else the first signal's exit, one noted
-    during the recordings last
+    during the recordings last; an error that leaves a block deferring the signals while one is noted arrives as
+    `SystemExit(128 + signal)` chained from it, its traceback on stderr, and counts as that failure
   - One start, apply or recover of a run at a time: a start holds the run's mutex (`review_apply.hold_run`) throughout
 
 This module does NOT:
   - Gate answers, decide outcomes or write project records (`review_stages`, `review_apply`)
-  - Delete a file: a file moved aside keeps its bytes under its new name, and the hidden `.prepare-*` folder of an
-    interrupted preparation stays where it is, listed in the report
+  - Delete a file: a file moved aside keeps its bytes under its new name, the hidden `.prepare-*` folder of an
+    interrupted preparation stays where it is, listed in the report, and so does a `.superseded-*` folder
   - Pass the proposals to the identification (its script does, through `read_proposals`)
 
 Notes:
@@ -48,13 +59,19 @@ Notes:
   writes) and, when the call counts, `.answer.yaml` (linked as the stage's answer); moved aside
   `<group>.<stage>.gated.<n>.yaml` and `<group>.<stage>.answer.<n>.yaml` with the refusal in `.reason.txt` beside it;
   and the derived `identification_proposals.yaml` and `report.md`, rewritten on every start.
-  Group state: no folder: prepare the worker; `outcome.record.json`: finished. Else the first stage in the order worker,
+  Group state: no folder: prepare the worker; `outcome.record.json`: finished. No `worker.record.json` and a
+  `models.yaml` other than this start's models: the folder, with any worker answer not yet ingested, is renamed whole to
+  `<run>/.superseded-<group>.<n>` (n the first free number), the run folder synced, and the group prepared again. Else
+  the first stage in the order worker,
   checker, correction, arbiter that is neither done nor skipped decides: its gated file without record is moved aside;
   an answer is ingested; a task (a prepared group always holds the worker's) is answered by an agent call; otherwise
   the stage is prepared (None: skipped for this start). With every stage done or skipped, an `outcome.yaml` without
   record is moved aside and the group finished.
   Agent calls: the prompt names the task file and asks for the complete answer document as the final message, adding
-  the reason of the stage's latest refused answer if there is one; the correction stage runs the worker's model. A call
+  the reason of the stage's latest refused answer if there is one; each call runs its role's model, the correction
+  stage the worker's: this start's while the group's worker stage is not recorded (its `models.yaml` holds them), else
+  that of the worker's record, checked right before the launch: `models.yaml` must have the sha256 the record's
+  `files` name and hold the record's `models`, else the start is refused (ValueError) before the call. A call
   counts when the runner finds its process ended with status 0 and a non-empty final message (claude: `is_error` false
   and `result` a string), also when it ended after its time limit; a call still running at its limit is killed and
   fails. A message that is one code fence is published as the enclosed text, byte for byte, any other message as it
@@ -69,6 +86,7 @@ Notes:
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -100,6 +118,7 @@ from . import review_stages as stages
 
 PROPOSALS = "identification_proposals.yaml"
 REPORT = "report.md"
+SUPERSEDED = ".superseded-"  # `<run>/.superseded-<group>.<n>/`: a group folder moved aside for other models, hidden so no group
 MAX_GROUP_SIZE = 4
 ROLES: tuple[model.Role, ...] = ("worker", "checker", "arbiter")
 DEFAULT_MODELS: Mapping[str, model.ModelConfig] = MappingProxyType(
@@ -190,7 +209,7 @@ class _Run:
     project: Path
     run: Path
     cache: Path
-    models: Mapping[str, model.ModelConfig]  # by role
+    models: Mapping[str, model.ModelConfig]  # this start's, by role: a group prepared or superseded now takes them
     parallel: int
     attempts: int
     seconds: float
@@ -251,34 +270,29 @@ def _manifests(folder: Path) -> list[model.WorkManifest]:
     return _MANIFESTS.validate_python(store.read_yaml(folder / "manifest.yaml"))
 
 
-def _matches(folder: Path, works: Sequence[str] | None, plan: model.RunPlan) -> bool:
-    """Whether a group folder holds its planned works in group order (`manifest.yaml`), the plan's models and, once recorded, its pass.
-
-    None: no planned group.
-    """
-    if works is None:
-        return False
-    keys = [manifest.key for manifest in _manifests(folder)]
-    record = folder / "worker.record.json"  # before it, the worker's ingest compares the prepared files with the pass
-    recorded = not record.is_file() or model.StageRecord.model_validate_json(record.read_bytes()).items == plan.items
-    return keys == list(works) and model.Models.model_validate(store.read_yaml(folder / "models.yaml")) == plan.models and recorded
+def _models(folder: Path) -> model.Models:
+    """Return the models of a group, its `models.yaml`."""
+    return model.Models.model_validate(store.read_yaml(folder / "models.yaml"))
 
 
 def _settle(run: Path, plan: model.RunPlan) -> None:
-    """Write `run.yaml` on the first start, into a run folder without group; refuse another plan and a group that is not its plan's."""
+    """Write `run.yaml` on the first start, into a run folder without group; refuse another plan and a group that is not its plan's.
+
+    The models are not compared, and the stored plan keeps the first start's: a later start may name others (module
+    responsibilities).
+    """
     path, found = run / model.PLAN, review_apply.groups(run)
     if not os.path.lexists(path):
-        if found:
-            msg = f"run folder {run} holds groups {found} but no {model.PLAN}; a run is planned before its first group"
+        if taken := sorted({*found, *(group.name for group in plan.groups if os.path.lexists(run / group.name))}):  # a dangling link too
+            msg = f"run folder {run} holds groups or entries at planned group paths {taken} but no {model.PLAN}; a run is planned first"
             raise ValueError(msg)
         common.files.write_new_text(path, store.dump_record(plan))
         return
-    if model.RunPlan.model_validate(store.read_yaml(path)) != plan:
-        msg = f"{path} plans other works, group size, groups or models, or another pass, than this start; a run keeps its plan"
+    if model.RunPlan.model_validate(store.read_yaml(path)).model_copy(update={"models": plan.models}) != plan:
+        msg = f"{path} plans other works, group size or groups, or another pass, than this start; a run keeps its plan"
         raise ValueError(msg)
-    planned = {group.name: group.works for group in plan.groups}
-    if mismatched := [name for name in found if not _matches(run / name, planned.get(name), plan)]:
-        msg = f"group folders {mismatched} of {run} hold other works or models than its group in {model.PLAN}, another pass, or no group of it"
+    if mismatched := review_apply.unplanned(run, plan, found, lambda path: (run / path).read_bytes() if os.path.lexists(run / path) else None):
+        msg = f"group folders {mismatched} of {run} are no group of {model.PLAN} or hold other works, another work order or another pass than it"
         raise ValueError(msg)
 
 
@@ -295,25 +309,6 @@ def _signals() -> Iterator[None]:
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
-
-
-@contextlib.contextmanager
-def _deferred() -> Iterator[None]:
-    """Only note SIGTERM and SIGINT while the block runs, then act on the first one noted: SystemExit(128 + signal).
-
-    A handler, not a signal mask: Python runs its handlers on the main thread whichever thread receives a signal, while a
-    main-thread mask hands a process-directed signal to another thread (numpy's BLAS threads), which still runs the
-    handler at once.
-    """
-    noted: list[int] = []
-    previous = {number: signal.signal(number, lambda signum, _frame: noted.append(signum)) for number in _SIGNALS}
-    try:
-        yield
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-    if noted:
-        raise SystemExit(128 + noted[0])
 
 
 def _signalled(error: BaseException) -> bool:
@@ -337,6 +332,15 @@ def _aside(path: Path, run: Path, stem: str, reason: str | None = None) -> None:
     common.files.sync_folder(run)
     path.unlink()
     common.files.sync_folder(path.parent)
+
+
+def _supersede(run: Path, group: str) -> None:
+    """Move a group folder aside whole by one rename to `<run>/.superseded-<group>.<n>` (n the first free number), then sync the run folder."""
+    number = 1
+    while os.path.lexists(aside := run / f"{SUPERSEDED}{group}.{number}"):
+        number += 1
+    (run / group).rename(aside)
+    common.files.sync_folder(run)
 
 
 def _fail(run: _Run, group: _Group, stage: str, reason: str) -> None:
@@ -367,6 +371,9 @@ def _advance(run: _Run, group: _Group) -> str | None:
             continue
         if os.path.lexists(folder / "outcome.record.json"):
             return None
+        if not os.path.lexists(folder / "worker.record.json") and _models(folder) != model.Models.model_validate(dict(run.models)):
+            _supersede(run.run, group.name)  # another start's models, no stage recorded: prepared again with this start's
+            continue
         for stage in (stage for stage in _STAGES if stage not in group.skipped):
             if os.path.lexists(folder / f"{stage}.record.json"):
                 continue
@@ -408,9 +415,26 @@ def _refusal(run: Path, group: str, stage: str) -> str | None:
     return reasons[max(reasons)].read_text(encoding="utf-8") if reasons else None
 
 
+def _config(run: _Run, folder: Path, stage: str) -> model.ModelConfig:
+    """Return a call's model: this start's while the group's worker stage is not recorded, else that of the worker's record.
+
+    A recorded group's `models.yaml` must have the sha256 its worker record names for it and hold that record's models,
+    else the call is refused before it is launched.
+    """
+    if not os.path.lexists(path := folder / "worker.record.json"):
+        return run.models[_ROLE[stage]]  # which its `models.yaml` holds: `_advance` prepared a group of other models again
+    record, data = model.StageRecord.model_validate_json(path.read_bytes()), (folder / "models.yaml").read_bytes()
+    held = model.Models.model_validate(store.parse_yaml(data.decode("utf-8")))
+    if hashlib.sha256(data).hexdigest() != record.files.get("models.yaml") or held != record.models:
+        msg = f"{folder / 'models.yaml'} is not the file {path.name} binds; the calls of a recorded group run the models of its record"
+        raise ValueError(msg)
+    return getattr(record.models, _ROLE[stage])
+
+
 def _start(run: _Run, group: _Group, stage: str, running: dict[str, _Call]) -> None:
-    """Reserve the call's stem, start its agent without waiting and register it, SIGTERM and SIGINT deferred from the launch on."""
-    config, folder = run.models[_ROLE[stage]], run.run / group.name
+    """Reserve the call's stem, start its agent (its model from `_config`) and register it, SIGTERM and SIGINT deferred from the launch on."""
+    folder = run.run / group.name
+    config = _config(run, folder, stage)
     prompt = _prompt(stage, _refusal(run.run, group.name, stage))
     message: Path | None = None
     stdin: IO[bytes] | int = subprocess.DEVNULL
@@ -434,7 +458,7 @@ def _start(run: _Run, group: _Group, stage: str, running: dict[str, _Call]) -> N
             argv = ["codex", "exec", "-m", config.model, "-c", f"model_reasoning_effort={config.effort}", "--sandbox", "read-only"]
             argv += ["--skip-git-repo-check", "--ephemeral", "-C", str(folder), "--json", "-o", str(message), prompt]
         start, clock = datetime.now().astimezone().isoformat(timespec="seconds"), time.monotonic()
-        with _deferred():
+        with common.files.deferred_signals():
             process = run.launcher(argv, folder, stdin, stdout, stderr)
             running[group.name] = _Call(group, stage, stem, config, group.attempts[stage] + 1, process, stdout, stderr, message, start, clock)
             owned.pop_all()
@@ -574,7 +598,7 @@ def _drive(run: _Run, groups: Sequence[_Group]) -> None:
     except BaseException as error:  # noqa: BLE001 - raised below, once every registered call is killed, reaped and recorded
         errors.append(error)
     try:
-        with _deferred():  # a second SIGTERM or SIGINT keeps no registered call from being killed, reaped and recorded
+        with common.files.deferred_signals():  # a second SIGTERM or SIGINT keeps no registered call from being killed, reaped and recorded
             calls = list(running.values())
             _kill(calls)
             for call in calls:
@@ -582,7 +606,7 @@ def _drive(run: _Run, groups: Sequence[_Group]) -> None:
                     _record(run, call, running, interrupted=True)
                 except BaseException as error:  # noqa: BLE001 - raised below, once every other call is recorded
                     errors.append(error)
-    except BaseException as error:  # noqa: BLE001 - the signal `_deferred` noted meanwhile, raised below
+    except BaseException as error:  # noqa: BLE001 - the signal `deferred_signals` noted meanwhile, raised below
         errors.append(error)
     if errors:  # any failure before a signal's exit, in this order (module design principles)
         raise next((error for error in errors if not _signalled(error)), errors[0])
@@ -640,14 +664,18 @@ def _table(header: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]
     return ["| " + " | ".join(header) + " |", "|" + "---|" * len(header), *("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows), ""]
 
 
-def _report(
+def _report(  # noqa: PLR0913 - the run's name and the five parts it reports
     name: str,
     summaries: Mapping[str, _Summary],
     usage: Mapping[str, Sequence[Mapping[str, _Figure]]],
     stopped: Mapping[str, str],
     leftovers: Sequence[str],
+    held: Mapping[str, model.Models],
 ) -> str:
-    """Return the run report: units by state, deciding stage and refusal per group and in total, disputes, additions, tokens, stops, leftovers."""
+    """Return the report: units by state, deciding stage and refusal per group and in total, disputes, additions, tokens, models, stops, leftovers.
+
+    The models are those of each planned group folder and of each superseded folder (`held`, by folder name).
+    """
     total = _Summary()
     for summary in summaries.values():
         total.states.update(summary.states)
@@ -677,7 +705,9 @@ def _report(
     ]
     header = ["model", "calls", "input", "cached input", "cache creation", "output", "cost USD"]
     body = [[used, len(calls), *(_figure([call[field] for call in calls]) for field in _TOKEN_FIELDS)] for used, calls in sorted(usage.items())]
-    lines += ["", "## Tokens and cost per model (as the CLIs report them)", "", *_table(header, body), "## Stopped groups", ""]
+    lines += ["", "## Tokens and cost per model (as the CLIs report them)", "", *_table(header, body)]
+    configs = [[folder, *(f"{getattr(models, role).model}:{getattr(models, role).effort}" for role in ROLES)] for folder, models in held.items()]
+    lines += ["## Models per group (its `models.yaml`; superseded folders last)", "", *_table(["group", *ROLES], configs), "## Stopped groups", ""]
     lines += [f"- {group}: {reason}" for group, reason in stopped.items()] or ["none"]
     lines += ["", "## Interrupted preparations (hidden folders, kept)", "", *([f"- {folder}" for folder in leftovers] or ["none"])]
     return "\n".join(lines) + "\n"
@@ -720,7 +750,10 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     timeout_min : float
         Time limit of one agent call in minutes; a call found still running beyond it is killed and fails.
     models : Mapping[str, model.ModelConfig]
-        The model of each role (`ROLES`); a model id must start with `claude-` or `gpt-`.
+        The model of each role (`ROLES`); a model id must start with `claude-` or `gpt-`. A resume may name other
+        models than the first start: they apply to every group whose worker stage is not recorded (a folder of such a
+        group prepared with other models is moved aside to `.superseded-<group>.<n>` and prepared again), while a group
+        whose worker stage is recorded keeps the models of its `models.yaml`; `run.yaml` keeps the first start's.
     launcher : Launcher
         Starts each agent process in its own process group; tests inject a fake.
     items : model.ItemMode
@@ -739,13 +772,20 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         outside `common.locks.LOCAL_TYPES`, or a start, apply or recover of the run that holds its mutex.
     ValueError
         Before anything runs: a bound out of range, a run or cache folder inside the project, an unknown model id, works
-        that are not distinct works of the project, a `run.yaml` of another plan, a first plan in a run folder that
-        holds a group, or a group whose works or models differ from its plan. Later: a prepare, an ingest (but for an
-        answer's own refusal), finish or `verify_chain` that refuses.
+        that are not distinct works of the project, a `run.yaml` that is no `review_model.RunPlan` (a group named twice
+        included) or of another plan (its models aside), a first plan in a run folder that holds a group, or a group
+        folder that is no group of the plan, a planned one that is no real directory (a symbolic link), or one that
+        holds other works, another work order or another recorded pass (`review_apply.unplanned`). Later: a prepare,
+        an ingest (but for an answer's own refusal), finish or `verify_chain` that refuses, or, before a call of a group
+        whose worker stage is recorded, a `models.yaml` that is not the file its worker record binds.
     OSError
         If a codex call's final message exists but cannot be read, or any other file operation fails.
     SystemExit
-        With 128 plus the signal number on SIGTERM or SIGINT, after the registered calls' process groups are killed.
+        With 128 plus the signal number on SIGTERM or SIGINT, after the registered calls' process groups are killed;
+        chained from an error that a launch, the end of the start or an atomic publication (`common.files`: a call's
+        evidence or answer, a stage's file, the proposals or the report) raised while the signal was noted, in place of
+        that error, whose traceback is then on stderr. Such a chained exit is a failure: failures end the start before
+        a plain signal's exit (module design principles).
 
     """
     if threading.current_thread() is not threading.main_thread():
@@ -782,7 +822,9 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         common.files.replace_text(run / PROPOSALS, store.dump_record(proposals))
         summaries = {outcome.group: _summary(run / outcome.group, outcome) for outcome in outcomes}
         leftovers = sorted(path.name for path in run.glob(f"{stages.PREPARING}*") if path.is_dir())
-        report = _report(run.name, summaries, _usage(run), stopped, leftovers)
+        superseded = sorted(path.name for path in run.glob(f"{SUPERSEDED}*") if path.is_dir())
+        held = {name: _models(run / name) for name in [group.name for group in groups if os.path.lexists(run / group.name)] + superseded}
+        report = _report(run.name, summaries, _usage(run), stopped, leftovers, held)
         rejects = [  # each with its reasons, the reject's first (`review_stages`)
             f"- {outcome.group} {entry.work}: {'; '.join(entry.reasons)}"
             for outcome in outcomes

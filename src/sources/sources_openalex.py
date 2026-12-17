@@ -1,7 +1,8 @@
 """Lookups of works in OpenAlex by DOI and by title search, as `SourceWork` records.
 
 Responsibilities:
-  - Declare `SourceWork`, the bibliographic record of a work as one source reports it (shared with `sources_crossref`)
+  - Declare `SourceWork`, the bibliographic record of a work as one source reports it (shared with `sources_crossref`),
+    with the DOI whose Crossref print or issue date gave its year once sources_identify dated it
   - Look a work up by DOI (`/works/doi:<doi>`) and search titles (`/works?search=…&per_page=5`)
   - Normalise a DOI: lower case, without a `https://doi.org/`, `dx.doi.org` or `doi:` prefix
 
@@ -56,6 +57,9 @@ class SourceWork:
         Open-access status and URL; None for Crossref.
     referenced_ids : tuple[str, ...]
         OpenAlex ids of the reference list; empty for Crossref.
+    year_doi : str | None
+        The DOI whose Crossref print or issue date gave `year` (sources_identify dates a found work so); None when `year`
+        is the source's own.
 
     """
 
@@ -68,6 +72,7 @@ class SourceWork:
     publication_date: str | None
     open_access: schema.OpenAccess | None
     referenced_ids: tuple[str, ...]
+    year_doi: str | None = None
 
 
 def normalize_doi(doi: str) -> str:

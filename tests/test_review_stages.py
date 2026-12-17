@@ -18,9 +18,12 @@ Responsibilities:
     files in a hidden folder
   - Check that an answer replaced during its parse and restored afterwards is parsed from the bytes its record binds
   - Check a metadata group: its first two pages each rendered alone, a task without vocabulary or targets, the refusal
-    of the statement pass's ingest; the refusal of a checker's ok for a position the gate refused; a checker's
-    objection to a byline quote that leaves out an author and to a submission year, adopted without the arbiter; and
-    the arbiter's choice of an offered bundle, its decline and the refusal of an unoffered ref
+    of the statement pass's ingest; worker, checker and correction tasks that state where quotes go and that a
+    candidate's reason goes only with reject, and the checker's that a refused position gets an objection; that they
+    exempt the byline quote from the minimum length, name the e-mail and IEEE annotations and the other version's name
+    rule (only initials added), while the statement tasks keep the minimum; the refusal
+    of a checker's ok for a position the gate refused; a checker's objection to a submission year, adopted without the
+    arbiter; and the arbiter's choice of an offered bundle, its decline and the refusal of an unoffered ref
   - Check that `verify_chain` passes an untouched chain and refuses an edited task or outcome, a changed owner, target or
     taxonomy file, a changed PDF binding, a missing record, a file changed after the replay, and a task or gated file
     that differs from its replay (a task rewritten, a gated entry replaced under its ref, repeated, its binding or value
@@ -51,7 +54,7 @@ from pydantic import BaseModel, TypeAdapter
 from test_review_gate import PUBLISHED, TITLE_PAGE, correct
 from test_review_manifest import ALPHA, BETA, DELTA, EPSILON, GAMMA, KAPPA, PAGES, PROJECT
 
-from src import common
+from src import common, evidence
 from src.evidence import evidence_text as text
 from src.project import project_schema as schema
 from src.project import project_store as store
@@ -794,10 +797,8 @@ def test_verify_chain_refuses_a_task_or_gated_file_that_differs_from_its_replay(
 
 
 # ---------------------------------------------------------------- the metadata pass
-# The worker's bundle: a byline quote that leaves out an author, and the submission year as publication year; the gate passes both
+# The worker's bundle: the submission year as publication year, which the gate passes (not a byline quote that leaves out an author)
 INCOMPLETE = PUBLISHED | {
-    "names": PUBLISHED["names"][:2],
-    "byline_quote": TITLE_PAGE | {"quote": "Karl Kappa1, Lena Lambda2"},
     "year": 2003,
     "year_quote": TITLE_PAGE | {"quote": "Published online 12 March 2004, received 3 May 2003"},
 }
@@ -806,7 +807,7 @@ INCOMPLETE = PUBLISHED | {
 def _bibliographic_checker(chain: Chain) -> dict[str, Any]:
     """Return the checker's objection to the incomplete bundle with the complete one as its proposal, and no completeness verdict."""
     (position,) = chain.task("checker")["positions"]
-    objection = {"verdict": "objection", "reason": "Mia Mu is missing and 2003 is the submission year", "proposal": correct(PUBLISHED)}
+    objection = {"verdict": "objection", "reason": "2003 is the submission year", "proposal": correct(PUBLISHED)}
     return {"verdicts": [{"work": KAPPA, "item": position["item"], "ref": position["ref"]} | objection], "completeness": []}
 
 
@@ -847,6 +848,29 @@ def test_a_metadata_group_shows_the_first_two_pages_each_alone_and_no_vocabulary
     chain.answer("worker", {"candidates": {KAPPA: [correct(PUBLISHED)]}})
     with pytest.raises(ValueError, match="differs"):  # the statement pass's ingest of a metadata group
         chain.ingest("worker")
+
+
+def test_the_metadata_tasks_state_where_quotes_and_reasons_go_and_that_a_refused_position_gets_an_objection(
+    bibliographic: Mapping[str, Path],
+) -> None:
+    chain = Chain(bibliographic["correcting"])  # read only
+    tasks = [chain.task(stage)["instructions"] for stage in ("worker", "checker", "correction")]
+    value = "The quotes stand only in the value (title_quote, byline_quote, year_quote); quotes, cited, premise and search stay out."
+    reason = "In a candidate, reason goes only with reject; every verdict gives its reason."  # a verdict's reason is required
+    refused = "A position the gate refused gets an objection, with a proposal where you can, never ok."
+    assert [(value in task, reason in task) for task in tasks] == [(True, True)] * 3
+    assert refused in tasks[1]
+
+
+def test_the_metadata_tasks_state_the_byline_rules_the_gate_applies_and_the_statement_tasks_keep_the_minimum(
+    bibliographic: Mapping[str, Path], templates: Mapping[str, Path]
+) -> None:
+    minimum = f"at least {evidence.quotes.MIN_QUOTE_CHARS} letters and digits"  # the title and year quotes keep it
+    metadata = [" ".join(Chain(bibliographic["correcting"]).task(stage)["instructions"]) for stage in ("worker", "checker", "correction")]
+    tokens = ("byline_quote no minimum", minimum, "IEEE", "e-mail", "starting with the same letter", "only initials added", "another script")
+    assert [[token in task for token in tokens] for task in metadata] == [[True] * len(tokens)] * 3
+    statements = [" ".join(Chain(templates["correcting"]).task(stage)["instructions"]) for stage in ("worker", "checker", "correction")]
+    assert [(minimum in task, "no minimum" in task) for task in statements] == [(True, False)] * 3
 
 
 def test_a_checker_ok_for_a_refused_metadata_position_is_refused(bibliographic: Mapping[str, Path], tmp_path: Path) -> None:

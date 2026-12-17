@@ -205,7 +205,7 @@ def _fuzzy(quote: str, ranges: Sequence[tuple[str, int]], searched: Sequence[int
     return max(eligible or rejected, key=lambda check: check.score)
 
 
-def verify_quote(quote: str, pages: Sequence[str], page: int | None) -> QuoteCheck:
+def verify_quote(quote: str, pages: Sequence[str], page: int | None, *, minimum: int = MIN_QUOTE_CHARS) -> QuoteCheck:
     """Check a quote against the page texts and return its locator status.
 
     Parameters
@@ -216,6 +216,9 @@ def verify_quote(quote: str, pages: Sequence[str], page: int | None) -> QuoteChe
         Page texts in order; page 1 is index 0.
     page : int | None
         Stated 1-based page, or None to search every page.
+    minimum : int
+        The letters and digits a quote needs at least, else it is `unverified` as too short; a caller that judges a
+        short quote by other means (the review gate's byline attestation) passes a lower one, never below 1.
 
     Returns
     -------
@@ -242,7 +245,7 @@ def verify_quote(quote: str, pages: Sequence[str], page: int | None) -> QuoteChe
         msg = f"page {page} is outside 1..{len(pages)}"
         raise ValueError(msg)
     normalized = normalize(quote)
-    if sum(char.isalnum() for char in normalized) < MIN_QUOTE_CHARS:
+    if sum(char.isalnum() for char in normalized) < max(minimum, 1):  # an empty quote never verifies
         return QuoteCheck("unverified", None, 0.0, "quote too short")
     texts = [normalize(text) for text in pages]
     ranges = _ranges(texts)

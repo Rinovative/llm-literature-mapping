@@ -4,7 +4,8 @@ Responsibilities:
   - Identify each chosen work by its record DOI, else by a proposed DOI (`proposals`, the review run's identification
     proposals read from the PDF's title block), else by the first DOI on the first two pages of its filed PDF, else by an
     OpenAlex title search; a DOI that OpenAlex does not know (404) is looked up in Crossref; a proposal for a work with a
-    record DOI is reported as unused
+    record DOI is reported as unused; a work not identified yet whose filed PDF has no usable text takes none of these
+    routes (below)
   - Offer the import of PDFs without work (sources_import) the identification of a PDF by its own DOI, the metadata a
     first identification sets, the cache folder and its page texts (`cache_client`, `load_texts`) and the report tables
     (`table`, `literal`), so both follow the same rules
@@ -12,12 +13,19 @@ Responsibilities:
     the PDF check; without it the work stays unresolved with the reason and its record unchanged
   - On a work's first identification, take the bibliographic fields from the identified source, title and author names
     typographically cleaned (sources_typography), and record the source in `metadata.identified_from`; on later runs
-    only report where the source differs
+    only report where the source differs, except for the year of a work whose title page is not attested as the
+    published version (below)
+  - Date every found work once, where it leaves its route (`_dated`): its year is the year of the print or issue date
+    Crossref gives for its DOI (`crossref.issue_year`), else the source's year; the report names that Crossref DOI as the
+    source of a year it dated, and the found work as the source of every other row
   - Add a `cites` relation for every work of the run in the OpenAlex reference list that has no relation from the work yet
   - Check that the first two pages of the filed PDF name the identified title and an author, and report a declared PDF
     that is not filed; the check is `pdf_identity` on the record's metadata (public, the review's scope uses it), run here
     on the record as the found work identifies it; a filed PDF whose text layer is unusable (blank or garbled,
-    `evidence.text.usable_pages`) counts as one without text: no PDF DOI and the PDF check `no_text`
+    `evidence.text.usable_pages`) counts as one without text: an identified work gets the PDF check `no_text`, one not
+    identified yet stays unresolved (below) with the PDF check `not_identified`
+  - Leave a work not identified yet whose filed PDF has no usable text unresolved (route `no_text`, reason: recover the
+    text by OCR first) before any request; a proposal for it is neither used nor reported as unused
   - Publish `<project>/reports/identify.md` with the counts, the problems and the unused proposals of the run
 
 Design principles:
@@ -33,12 +41,23 @@ Design principles:
     open access (a blank URL as None) that is neither empty nor blank replaces the record's value, without alternatives,
     and each change is reported; once `identified_from` is set, these fields never change and source differences are
     reported as not applied; the key never changes
+  - The year of a published version is the year of its volume or issue, never an online-first date, so it comes from
+    Crossref's print or issue date for the work's DOI before the OpenAlex year (an arXiv DOI, no DOI or no such date
+    keeps the source's year); the identity gate's title-search rule and the key-year mismatch compare that year. On a
+    later run the exception to "never change": a differing year of the source the work was identified from (the found
+    work's source and id, else DOI, are its `identified_from`) replaces the year of a work without bibliography or with a
+    bibliography of version `other`, reported as a change, and the citation label of such a bibliography follows it; the
+    year of another found work is a difference not applied, so a title search that the changed year lets reach another
+    work never sets it back (a second run changes no record); a work with a published-version bibliography keeps its
+    year, since its title page decides, and the difference is reported as not applied
   - Identity evidence, per found work: a filed PDF whose text was read decides alone, `match` is evidence and `mismatch`
-    is not, whatever the route; without one, the record's own DOI is evidence (a proposed DOI is not: it merges only with
-    a PDF check `match`, and stays the work's DOI when the answer names none, as a record DOI does), and a title search
-    is when the answer
-    that is merged (after its DOI follow-up) still passes the title-search rule below against the record and one of the
-    record's author surnames is one of the found work's (a record without authors gives none); nothing else counts
+    is not, whatever the route; a filed PDF without usable text lets nothing decide a first identification, so the work
+    stays unresolved until OCR supplies its text; without either (no filed PDF, or a usable text layer without text on
+    its first pages: PDF check `no_text`), the record's own DOI is evidence (a proposed DOI
+    is not: it merges only with a PDF check `match`, and stays the work's DOI when the answer names none, as a record DOI
+    does), and a title search is when the answer that is merged (after its DOI follow-up) still passes the title-search
+    rule below against the record and one of the record's author surnames is one of the found work's (a record without
+    authors gives none); nothing else counts
   - Idempotent: a relation that exists is not added again, and an OpenAlex answer that carries another DOI than the one
     queried (an alias, or the DOI of a title-search hit) counts only when OpenAlex answers that DOI with the same work
     and DOI, and that answer, the request the next run makes, is the one merged; so a second run on the result changes
@@ -62,7 +81,7 @@ This module does NOT:
 Notes:
   Cache folder (outside the project folder):
     `<cache>/api.openalex.org/` and `<cache>/api.crossref.org/` hold the answers (sources_http), `<cache>/pages/` the page
-    texts of the PDFs (evidence.text).
+    texts of the PDFs (evidence.text); the Crossref request that dates a work is the one of its Crossref lookup.
   Comparison:
     a title is matched (title search, PDF check) in lower case after Unicode NFKC and whitespace collapse; an author
     surname in the PDF check after `typography.fold_accents`, NFKC and whitespace collapse on both sides, in any case
@@ -88,6 +107,7 @@ from rapidfuzz import fuzz
 
 from src import common, evidence
 from src.project import project_ids  # concrete modules: `project` is the name of the project folder
+from src.project import project_keys as keys
 from src.project import project_schema as schema
 from src.project import project_store as store
 
@@ -96,7 +116,7 @@ from . import sources_http as http
 from . import sources_openalex as openalex
 from . import sources_typography as typography
 
-Route = Literal["record_doi", "proposal_doi", "pdf_doi", "title_search"]
+Route = Literal["record_doi", "proposal_doi", "pdf_doi", "title_search", "no_text"]
 PdfStatus = Literal["match", "mismatch", "no_text", "not_identified", "missing"]
 TITLE_SIMILARITY = 95  # rapidfuzz ratio a title-search candidate needs
 YEAR_TOLERANCE = 1
@@ -108,6 +128,7 @@ _DOI_TRAILING = ".,;:)]}>'\""
 _PDF_DOI_REJECTED = "PDF DOI rejected: title not in the title block of page 1"
 _PDF_DOI_UNKNOWN = "PDF DOI rejected: unknown to OpenAlex and Crossref"
 _PDF_DOI_FALLS_THROUGH = frozenset({_PDF_DOI_REJECTED, _PDF_DOI_UNKNOWN})  # the title search decides after these rejections
+_NO_TEXT = "the filed PDF has no usable text (blank or garbled, also after OCR if it ran): recover it with scripts/recover_texts.py first"
 _EDGE_DETAIL = "OpenAlex reference list"
 _TYPED = frozenset({"extends", "uses", "compares", "adopts"})
 _REPORT = Path("reports") / "identify.md"
@@ -147,7 +168,8 @@ class WorkResult:
     key : str
         Work key.
     route : Route | None
-        The identification path taken; None when the work has neither DOI nor title.
+        The identification path taken; `no_text` for a work left unresolved because its filed PDF has no usable text; None
+        when the work has neither DOI nor title.
     found : openalex.SourceWork | None
         The identified work; None when unresolved.
     reason : str
@@ -159,7 +181,8 @@ class WorkResult:
     ambiguous : openalex.SourceWork | None
         The answer left unresolved because its OpenAlex identity is ambiguous; kept only to report its differences.
     changes : tuple[Difference, ...]
-        Fields this run's first identification changed, the record value before and the source value after.
+        Fields this run changed (a first identification, or a later run's year and citation label), the record value before
+        and the source value after.
     differences : tuple[Difference, ...]
         Fields whose source value differs, not applied: of a work identified earlier, or of the `ambiguous` answer.
     key_year : int | None
@@ -259,7 +282,8 @@ def _pdf_texts(project: Path, work: schema.Work, cache: Path) -> tuple[str, ...]
     """Return the texts of the first pages of the filed PDF, None without one; refuse a PDF whose sha256 differs from its record.
 
     None stands for both a record without a PDF and a declared PDF that is not filed; `_check_pdf` tells them apart. An
-    unusable text layer (blank or garbled, `evidence.text.usable_pages`) gives no pages: no PDF DOI, PDF check `no_text`.
+    unusable text layer (blank or garbled, `evidence.text.usable_pages`) gives no pages: a first identification stays
+    unresolved (`_identify`), the PDF check of an identified work is `no_text`.
     """
     pdf = work.metadata.pdf
     path = project / "pdfs" / pdf.name if pdf is not None else None
@@ -334,11 +358,18 @@ def _own_doi(client: http.JsonClient, found: openalex.SourceWork, queried: str |
     return None, f"{found.id} carries DOI {found.doi}, which OpenAlex resolves to {shown}"
 
 
+def _dated(client: http.JsonClient, found: openalex.SourceWork | None) -> openalex.SourceWork | None:
+    """Return the found work with the year of Crossref's print or issue date for its DOI and that DOI as `year_doi`, else unchanged."""
+    year = crossref.issue_year(client, found.doi) if found is not None and found.doi else None
+    return found if found is None or year is None else replace(found, year=year, year_doi=found.doi)
+
+
 def identify_by_pdf_doi(client: http.JsonClient, texts: Sequence[str]) -> tuple[str | None, openalex.SourceWork | None, str]:
     """Return the first DOI of the PDF's page texts, the work it identifies and the reason when none.
 
     The DOI counts only when its work's title stands in the PDF's own title block (module Design principles); the work
-    returned is the answer of its own DOI (`_own_doi`). Without a DOI the result is `(None, None, "no DOI in the PDF text")`.
+    returned is the answer of its own DOI (`_own_doi`) with its Crossref print or issue year (`_dated`). Without a DOI the
+    result is `(None, None, "no DOI in the PDF text")`.
     """
     doi = _pdf_doi(texts) if texts else None
     if doi is None:
@@ -346,14 +377,19 @@ def identify_by_pdf_doi(client: http.JsonClient, texts: Sequence[str]) -> tuple[
     found = _by_doi(client, doi)
     if found is None or _title_score(found.title or "", _title_block(texts)) < PDF_TITLE_SIMILARITY:
         return doi, None, _PDF_DOI_REJECTED if found else _PDF_DOI_UNKNOWN
-    return doi, *_own_doi(client, found, doi)
+    own, reason = _own_doi(client, found, doi)
+    return doi, _dated(client, own), reason
 
 
 def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] | None, proposal: str | None) -> WorkResult:
     """Return the identification of one work (no PDF check, no merge); a proposed DOI stands in for a missing record DOI.
 
-    A work found by the proposed DOI whose answer names no DOI takes that DOI, as the record keeps its own DOI.
+    A work found by the proposed DOI whose answer names no DOI takes that DOI, as the record keeps its own DOI. A work
+    not identified yet whose filed PDF has no usable text (`texts == ()`) is left unresolved before any request, route
+    `no_text`: neither the record DOI, a proposal nor a search decides until OCR supplies the text.
     """
+    if texts == () and work.metadata.identified_from is None:
+        return WorkResult(work.key, "no_text", None, _NO_TEXT)
     record_doi = _record_doi(work)
     pdf_doi = _pdf_doi(texts) if texts else None
     unused = proposal if record_doi and proposal else None
@@ -366,7 +402,7 @@ def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] |
         found, reason = _own_doi(client, found, record_doi) if found else (None, f"DOI {record_doi} is unknown to OpenAlex and Crossref")
         if route == "proposal_doi" and found is not None and not found.doi:
             found = replace(found, doi=record_doi)
-        return WorkResult(work.key, route, found, reason, contradiction, unused_proposal=unused)
+        return WorkResult(work.key, route, _dated(client, found), reason, contradiction, unused_proposal=unused)
     rejected = None
     if pdf_doi and texts:
         _, found, reason = identify_by_pdf_doi(client, texts)
@@ -379,7 +415,7 @@ def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] |
     if found is not None:
         found, reason = _own_doi(client, found, None)
         reason = reason and f"title search: {reason}"
-    return WorkResult(work.key, "title_search", found, reason, pdf_doi_rejected=rejected)
+    return WorkResult(work.key, "title_search", _dated(client, found), reason, pdf_doi_rejected=rejected)
 
 
 def _differences(metadata: Mapping[str, Any], found: openalex.SourceWork) -> list[Difference]:
@@ -402,13 +438,30 @@ def _differences(metadata: Mapping[str, Any], found: openalex.SourceWork) -> lis
 
 
 def _merge(data: dict[str, Any], found: openalex.SourceWork) -> tuple[list[Difference], list[Difference]]:
-    """Return the changes and the differences not applied; a first identification sets the differing source values in the JSON data."""
+    """Return the changes and the differences not applied; a first identification sets the differing source values in the JSON data.
+
+    A later run changes only the year, only when the found work is the source the work was identified from (its
+    `identified_from` is the one this merge would record) and only of a work whose title page is not attested as the
+    published version (no bibliography, or version `other`); a bibliography's citation label follows the year. Every other
+    difference is not applied.
+    """
     metadata = data["metadata"]
     differences = _differences(metadata, found)
+    source = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "").model_dump(mode="json")
     if metadata["identified_from"] is not None:
-        return [], differences
+        bibliography = metadata["bibliography"]
+        year = next((difference for difference in differences if difference.field == "year"), None)
+        if year is None or metadata["identified_from"] != source or (bibliography and bibliography["version"] == "published"):
+            return [], differences
+        metadata["year"] = year.source
+        changes = [year]
+        if bibliography:  # the schema requires the label of the bibliography's families and the year
+            label = keys.citation_label([name["family"] for name in bibliography["names"]], found.year)
+            changes.append(Difference("citation_label", metadata["citation_label"], label))
+            metadata["citation_label"] = label
+        return changes, [difference for difference in differences if difference is not year]
     metadata.update({difference.field: difference.source for difference in differences})
-    metadata["identified_from"] = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "").model_dump(mode="json")
+    metadata["identified_from"] = source
     return differences, []
 
 
@@ -579,7 +632,8 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
     proposals : Mapping[str, str] | None
         Proposed DOI by work key (the review run's `identification_proposals.yaml`); a listed work without record DOI is
         identified by it (route `proposal_doi`, merged only with PDF check `match`, and the DOI kept when the answer names
-        none), one with a record DOI keeps it and the proposal is reported as unused. Every key must be a work of the
+        none), one with a record DOI keeps it and the proposal is reported as unused, one not identified yet whose filed
+        PDF has no usable text uses neither (route `no_text`) and its proposal is not reported. Every key must be a work of the
         run, and a proposal for a work without record DOI must name a DOI.
     env : Mapping[str, str]
         Environment that may hold `OPENALEX_API_KEY`; without it the shared quota applies.
@@ -694,6 +748,19 @@ def table(title: str, header: Sequence[str], rows: Sequence[Sequence[object]]) -
     return lines + ["| " + " | ".join(_cell(value) for value in row) + " |" for row in rows]
 
 
+def _source(answer: openalex.SourceWork, field: str) -> str:
+    """Return the source a report row of the answer's field names.
+
+    A year names the Crossref DOI that dated it, else the answer; a citation label (only a later run's, derived) names the
+    bibliography and that year's source; every other field names the answer.
+    """
+    origin = f"{answer.source} {answer.id or answer.doi}"
+    year = f"crossref {answer.year_doi}" if answer.year_doi else origin
+    if field == "citation_label":
+        return f"bibliography, year {year}"
+    return year if field == "year" else origin
+
+
 def render_identify_report(report: IdentifyReport) -> str:
     """Return the report as Markdown in English: the counts, then one table per problem section (no timestamps)."""
     works = report.works
@@ -705,16 +772,16 @@ def render_identify_report(report: IdentifyReport) -> str:
         *(f"| {name} | {count} |" for name, count in report.counts().items()),
     ]
     lines += table("Unresolved works", ["Work", "Path", "Reason"], [(w.key, w.route, w.reason) for w in works if w.found is None])
-    sources = {w.key: f"{answer.source} {answer.id or answer.doi}" for w in works if (answer := w.found or w.ambiguous)}
+    answers = {w.key: answer for w in works if (answer := w.found or w.ambiguous)}
     lines += table(
         "Changed fields",
         ["Work", "Field", "Before", "After", "Source"],
-        [(w.key, d.field, literal(d.record), literal(d.source), sources[w.key]) for w in works for d in w.changes],
+        [(w.key, d.field, literal(d.record), literal(d.source), _source(answers[w.key], d.field)) for w in works for d in w.changes],
     )
     lines += table(
         "Source differences (not applied)",
         ["Work", "Field", "Record", "Source value", "Source"],
-        [(w.key, d.field, literal(d.record), literal(d.source), sources[w.key]) for w in works for d in w.differences],
+        [(w.key, d.field, literal(d.record), literal(d.source), _source(answers[w.key], d.field)) for w in works for d in w.differences],
     )
     lines += table(
         "Key-year mismatches", ["Work", "Key year", "Source year"], [(w.key, w.key_year, w.found and w.found.year) for w in works if w.key_year]

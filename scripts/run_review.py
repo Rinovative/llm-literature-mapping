@@ -55,7 +55,12 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     run.add_argument("--items", choices=["statements", "metadata"], default="statements", help="what the run reviews (default statements)")
     for role in review.run.ROLES:
         default = review.run.DEFAULT_MODELS[role]
-        run.add_argument(f"--{role}", type=_model, default=default, help=f"MODEL:EFFORT (default {default.model}:{default.effort})")
+        run.add_argument(
+            f"--{role}",
+            type=_model,
+            default=default,
+            help=f"MODEL:EFFORT (default {default.model}:{default.effort}); a resume applies it to every group whose worker stage is not recorded",
+        )
     return parser.parse_args(argv)
 
 

@@ -27,7 +27,8 @@ Design principles:
     process that recovers, holding its host, pid and start time, and removed by that process on every exit path; an
     existing one refuses and is never removed by the refused caller
   - SIGTERM and SIGINT are deferred (`common.files.deferred_signals`) while the lock is created and while it is removed,
-    so a signal at any point after its creation ends the process only once the lock is removed again
+    so a signal at any point after its creation ends the process only once the lock is removed again, chained from an
+    error that ended the body, whose traceback then reaches stderr once
   - Documents, pages and text pages are closed on every path
 
 This module does NOT:
@@ -166,10 +167,12 @@ def _locked(cache_dir: Path, sha256: str) -> Iterator[None]:
     """Hold the per-PDF lock `<cache_dir>/<sha256>.lock`, created exclusively and removed on exit; an existing one refuses.
 
     Its creation (with the holder line) and its removal run under `common.files.deferred_signals`, the body does not, so
-    a cancellation still stops the engine at once.
+    a cancellation still stops the engine at once. The exception that left the body is raised again inside the removal's
+    deferral, so a signal noted there ends the process chained from it, its traceback on stderr once.
     """
     lock = cache_dir / f"{sha256}.lock"
     created = False
+    pending: BaseException | None = None
     try:
         with files.deferred_signals():
             try:
@@ -183,10 +186,15 @@ def _locked(cache_dir: Path, sha256: str) -> Iterator[None]:
             finally:
                 os.close(descriptor)
         yield
+    except BaseException as error:
+        pending = error
+        raise
     finally:
         if created:  # a refused caller never removes the lock it found
             with files.deferred_signals():
                 lock.unlink(missing_ok=True)
+                if pending is not None:  # raised again inside: a signal noted during the removal reports it (`deferred_signals`)
+                    raise pending
 
 
 def read_page_texts(pdf: Path) -> PageTexts:
@@ -300,7 +308,8 @@ def recover_page_texts(pdf: Path, cache_dir: Path, *, threads: int) -> Recovery:
     The lock is held from the re-reading of the entry through the publication and removed on every exit path; errors
     of the engine propagate after it is removed. The lock's creation and removal and the publication defer SIGTERM and
     SIGINT (`common.files.deferred_signals`): a signal there raises SystemExit(128 + signal) only after the lock and any
-    temporary file are removed. Call it from the main thread only.
+    temporary file are removed, chained from an error that was propagating (of the engine, say), whose traceback then
+    goes to stderr. Call it from the main thread only.
 
     """
     served = load_page_texts(pdf, cache_dir)

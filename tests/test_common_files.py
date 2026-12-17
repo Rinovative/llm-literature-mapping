@@ -7,7 +7,9 @@ Responsibilities:
   - Check that a publication fsyncs the temporary file and the folder, and that a failed rename keeps the old content
   - Check that a SIGTERM or SIGINT noted while the publication step fails still ends with exit status 128 plus its
     number after the cleanup, chained from the failure, and that the previous handler is restored, also when an
-    interrupt cuts the installation of the two handlers short
+    interrupt cuts the installation of the two handlers short; that a block error with a noted signal reaches stderr
+    with its traceback exactly once, and still ends with the signal's exit when stderr is broken, its writer raising an
+    error or a SystemExit; that of two signals noted in one block the first decides the exit
 
 Design principles:
   - The publication step (`os.replace` or `os.link`) is replaced by a fake that raises the signal in the process and then
@@ -21,8 +23,10 @@ This module does NOT:
 
 import os
 import signal
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NoReturn
 
 import pytest
@@ -115,6 +119,53 @@ def test_a_signal_during_a_failing_publication_still_exits_after_cleanup(
     assert isinstance(caught.value.__cause__, OSError)
     assert list(tmp_path.iterdir()) == []
     assert signal.getsignal(signum) is before
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+def test_a_block_error_with_a_noted_signal_reaches_stderr_before_the_signal_exit(capsys: pytest.CaptureFixture[str]) -> None:
+    error = ValueError("the block's own message")
+
+    def fail() -> NoReturn:
+        signal.raise_signal(signal.SIGINT)  # noted by the handler `deferred_signals` installed
+        raise error
+
+    with pytest.raises(SystemExit) as caught, common.files.deferred_signals():
+        fail()
+    assert (caught.value.code, caught.value.__cause__) == (128 + signal.SIGINT, error)
+    stderr = capsys.readouterr().err
+    assert stderr.count("ValueError: the block's own message") == 1
+    assert stderr.startswith("Traceback")
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+@pytest.mark.parametrize("raised", [BrokenPipeError, SystemExit])  # SystemExit, not an interrupt, which would stop the session
+def test_a_block_error_with_a_noted_signal_still_ends_with_the_signal_exit_when_stderr_is_broken(
+    monkeypatch: pytest.MonkeyPatch, raised: type[BaseException]
+) -> None:
+    error = ValueError("the block's own message")
+
+    def broken(_text: str) -> int:
+        raise raised
+
+    def fail() -> NoReturn:
+        signal.raise_signal(signal.SIGTERM)  # noted by the handler `deferred_signals` installed
+        raise error
+
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(write=broken))
+    with pytest.raises(SystemExit) as caught, common.files.deferred_signals():
+        fail()
+    assert (caught.value.code, caught.value.__cause__) == (128 + signal.SIGTERM, error)
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+def test_the_first_of_two_signals_noted_in_a_block_decides_its_exit() -> None:
+    def signal_twice() -> None:
+        signal.raise_signal(signal.SIGINT)  # first: its exit, not that of the later SIGTERM
+        signal.raise_signal(signal.SIGTERM)
+
+    with pytest.raises(SystemExit) as caught, common.files.deferred_signals():
+        signal_twice()
+    assert (caught.value.code, caught.value.__cause__) == (128 + signal.SIGINT, None)
 
 
 @pytest.mark.usefixtures("stopping_handlers")

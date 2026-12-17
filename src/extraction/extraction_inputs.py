@@ -1,15 +1,15 @@
-"""Inputs the agent steps share: folder containment, PDF page texts, the page file, YAML answer reading and the quote locator.
+"""Inputs the agent steps share: folder containment, PDF page texts, the page file and the quote locator.
 
 Responsibilities:
   - Refuse task, answer and cache folders that resolve into the project folder (`refuse_inside`)
-  - Return the PDF name and page texts of a work, refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`)
+  - Return the PDF name and page texts of a work, refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`),
+    and the page layouts of that file for its page texts (`pdf_layouts`)
   - Render the page file an agent reads (`render_pages`: `=== page <n> ===` before each page, the text made quotable as the
-    notes say) and a Markdown table cell of a report (`table_cell`)
-  - Read a YAML file through the store's loader into a pydantic model, every refusal a ValueError naming the file (`read_model`)
+    notes say)
   - Check a quote against the page texts and build the PDF locator of an accepted check status (`quote_locator`)
 
 Design principles:
-  - One implementation per input rule, so the quote back-fill and the extraction step refuse and locate alike
+  - One implementation per input rule, so the review's stages, gate and apply and the outputs refuse and locate alike
   - The sha256 compared is the one `evidence.text.load_page_texts` computed from the bytes it extracted, so the texts belong
     to the record
   - A locator is built only for the statuses `verified`, `verified_normalized` and `needs_review`; its page is where the
@@ -46,12 +46,8 @@ import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
-import yaml
-from pydantic import BaseModel
-
 from src import evidence
 from src.project import project_schema as schema
-from src.project import project_store as store
 
 ACCEPTED_STATUSES: frozenset[evidence.quotes.QuoteStatus] = frozenset({"verified", "verified_normalized", "needs_review"})
 # The U+FFFE branch of the quote check's line-break pattern (evidence_quotes._LINE_BREAK_HYPHEN), matched alike, and a mark
@@ -76,11 +72,8 @@ def refuse_inside(project: Path, **folders: Path) -> None:
         raise ValueError(msg)
 
 
-def pdf_pages(project: Path, work: schema.Work, cache: Path) -> tuple[str, evidence.text.PageTexts]:
-    """Return the PDF name of the work and its page texts, refusing a missing record or file and a sha256 mismatch.
-
-    The sha256 compared is the one `load_page_texts` computed from the bytes it extracted, so the texts belong to the record.
-    """
+def _pdf_file(project: Path, work: schema.Work) -> tuple[schema.PdfFile, Path]:
+    """Return the PDF record of the work and the path of its file, refusing a missing record or file."""
     pdf = work.metadata.pdf
     if pdf is None:
         msg = f"work {work.key} has no PDF record"
@@ -89,11 +82,29 @@ def pdf_pages(project: Path, work: schema.Work, cache: Path) -> tuple[str, evide
     if not path.is_file():
         msg = f"work {work.key}: PDF {path} is missing"
         raise FileNotFoundError(msg)
+    return pdf, path
+
+
+def pdf_pages(project: Path, work: schema.Work, cache: Path) -> tuple[str, evidence.text.PageTexts]:
+    """Return the PDF name of the work and its page texts, refusing a missing record or file and a sha256 mismatch.
+
+    The sha256 compared is the one `load_page_texts` computed from the bytes it extracted, so the texts belong to the record.
+    """
+    pdf, path = _pdf_file(project, work)
     texts = evidence.text.load_page_texts(path, cache)
     if texts.sha256 != pdf.sha256:
         msg = f"work {work.key}: PDF {path} has sha256 {texts.sha256}, the record names {pdf.sha256}"
         raise ValueError(msg)
     return pdf.name, texts
+
+
+def pdf_layouts(project: Path, work: schema.Work, texts: evidence.text.PageTexts, *, pages: int) -> tuple[evidence.layout.PageLayout | None, ...]:
+    """Return the layouts of the first `pages` pages of the work's PDF for its page texts (`evidence.layout.read_layouts`).
+
+    The PDF is read where `pdf_pages` reads it: a missing record or file refuses as there; bytes of another sha256 than
+    the page texts' refuse.
+    """
+    return evidence.layout.read_layouts(_pdf_file(project, work)[1], texts, pages=pages)
 
 
 def _readable(text: str, following: str = "") -> str:
@@ -117,22 +128,12 @@ def render_pages(pages: Sequence[str]) -> str:
     return "".join(f"=== page {n} ===\n{_readable(text, followers[n - 1])}\n" for n, text in enumerate(pages, start=1))
 
 
-def table_cell(value: object) -> str:
-    """Return a value as a Markdown table cell of a report: empty for None, one line, backslashes, pipes and backticks escaped."""
-    return "" if value is None else " ".join(str(value).split()).replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
-
-
-def read_model[M: BaseModel](path: Path, model: type[M]) -> M:
-    """Return the validated content of a YAML file read with the store's loader; any refusal is a ValueError naming the file."""
-    try:
-        return model.model_validate(store.read_yaml(path))
-    except (ValueError, yaml.YAMLError) as error:  # ValidationError and repeated keys are ValueErrors
-        msg = f"{path}: {error}"
-        raise ValueError(msg) from error
-
-
-def quote_locator(quote: str, page: int, place: str, pages: Sequence[str], pdf: str) -> tuple[evidence.quotes.QuoteCheck, schema.Locator | None]:
+def quote_locator(  # noqa: PLR0913 - the quote, where it stands, the pages, the PDF and the check's minimum length
+    quote: str, page: int, place: str, pages: Sequence[str], pdf: str, *, minimum: int = evidence.quotes.MIN_QUOTE_CHARS
+) -> tuple[evidence.quotes.QuoteCheck, schema.Locator | None]:
     """Return the check of a quote on its stated page and, for an accepted status, its locator in the PDF named `pdf`.
+
+    `minimum` is the quote check's minimum length (`evidence.quotes.verify_quote`).
 
     Raises
     ------
@@ -140,7 +141,7 @@ def quote_locator(quote: str, page: int, place: str, pages: Sequence[str], pdf: 
         If `page` lies outside the PDF (`evidence.quotes.verify_quote`).
 
     """
-    check = evidence.quotes.verify_quote(quote, pages, page)
+    check = evidence.quotes.verify_quote(quote, pages, page, minimum=minimum)
     if check.status not in ACCEPTED_STATUSES:
         return check, None
     source = schema.SourceRef(artifact="pdf", ref=pdf)

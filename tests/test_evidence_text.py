@@ -12,7 +12,11 @@ Responsibilities:
     a held lock (one with undecodable content included), a failing engine, two processes on one PDF, a recovery that
     finished before the lock was taken, a PDF changed before the lock was taken, and a blank OCR entry (refused)
   - Check that a SIGTERM or SIGINT while the lock is created or removed still removes it and then ends with exit status
-    128 plus its number, the previous handlers restored
+    128 plus its number, the previous handlers restored; that a SIGTERM noted while the lock is removed after an engine
+    error ends chained from that error, its traceback on stderr once; that the exit of a SIGINT handled while an engine
+    error propagates ends chained from a failed removal, both errors on stderr once; and that a publication that failed
+    under SIGINT keeps its exit through a removal that notes a SIGTERM, each failure on stderr once, also when the
+    removal fails
 
 Design principles:
   - The PDFs are hand-written, minimal and built once per session in the test, so no binary fixture is versioned
@@ -20,9 +24,11 @@ Design principles:
   - The OCR engine is substituted through `evidence_ocr._engine`; only the page-count case replaces
     `recognize_pages`, because rendering fixes the page count the engine sees, and the cases before the lock replace
     `evidence_text.load_page_texts`, the first load of the recovery
-  - Every recovery case checks that the cache folder holds nothing but the entry afterwards (no lock, no temporary file)
-  - Signals are raised in the process by fakes of `os.open` and `Path.unlink` under handlers the test installs (those of
-    the recovery script, SystemExit(128 + signal)), so a signal no deferral notes ends the test, never the test runner
+  - Every recovery case checks that the cache folder holds nothing but the entry afterwards (no lock, no temporary file),
+    the lock only where its removal fails
+  - Signals are raised in the process by fakes of the engine, `os.open`, `os.replace` and `Path.unlink` under handlers
+    the test installs (those of the recovery script, SystemExit(128 + signal)), so a signal no deferral notes ends the
+    test, never the test runner
 
 This module does NOT:
   - Verify quotes (test_evidence_quotes owns that) or run the real OCR engine (test_evidence_ocr owns that)
@@ -416,4 +422,95 @@ def test_a_signal_while_the_lock_is_created_or_removed_still_removes_it(
         text.recover_page_texts(blank_pdf, tmp_path, threads=1)
     assert stopped.value.code == 128 + signum
     assert (entry.read_bytes(), [path.name for path in tmp_path.iterdir()]) == (before, [entry.name])
+    assert [signal.getsignal(number) for number in _SIGNALS] == handlers
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+def test_a_sigterm_while_the_lock_is_removed_after_an_engine_error_ends_chained_from_it_on_stderr_once(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failure = RuntimeError("engine failed")
+
+    def fail(_image: object) -> NoReturn:
+        raise failure
+
+    _substitute(monkeypatch, fail)
+    entry, before = _entry(blank_pdf, tmp_path)
+    lock, handlers, remove = entry.with_suffix(".lock"), [signal.getsignal(number) for number in _SIGNALS], Path.unlink
+
+    def removing(path: Path, *, missing_ok: bool = False) -> None:
+        if path == lock:
+            signal.raise_signal(signal.SIGTERM)  # noted by the removal's deferral while the engine error propagates
+        remove(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", removing)
+    with pytest.raises(SystemExit) as stopped:
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert (stopped.value.code, stopped.value.__cause__) == (128 + signal.SIGTERM, failure)
+    assert capsys.readouterr().err.count("RuntimeError: engine failed") == 1
+    assert (entry.read_bytes(), [path.name for path in tmp_path.iterdir()]) == (before, [entry.name])
+    assert [signal.getsignal(number) for number in _SIGNALS] == handlers
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+def test_a_sigint_exit_carrying_an_engine_error_through_a_failed_lock_removal_writes_both_errors_on_stderr_once(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failure, removed = RuntimeError("engine failed"), OSError("removal failed")
+
+    def fail(_image: object) -> NoReturn:
+        try:
+            raise failure
+        finally:  # while the engine error propagates: the handler's exit, without a cause, carries it as its context, unwritten
+            signal.raise_signal(signal.SIGINT)
+
+    _substitute(monkeypatch, fail)
+    entry, before = _entry(blank_pdf, tmp_path)
+    lock, handlers, remove = entry.with_suffix(".lock"), [signal.getsignal(number) for number in _SIGNALS], Path.unlink
+
+    def removing(path: Path, *, missing_ok: bool = False) -> None:
+        if path == lock:
+            raise removed
+        remove(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", removing)
+    with pytest.raises(SystemExit) as stopped:
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert (stopped.value.code, stopped.value.__cause__) == (128 + signal.SIGINT, removed)
+    stderr = capsys.readouterr().err
+    assert (stderr.count("RuntimeError: engine failed"), stderr.count("OSError: removal failed")) == (1, 1)
+    assert (entry.read_bytes(), {path.name for path in tmp_path.iterdir()}) == (before, {entry.name, lock.name})  # the failed removal left it
+    assert [signal.getsignal(number) for number in _SIGNALS] == handlers
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+@pytest.mark.parametrize("removal", ["succeeds", "fails"])
+def test_a_publication_that_failed_under_sigint_keeps_its_exit_through_the_lock_removal_each_failure_on_stderr_once(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], removal: str
+) -> None:
+    _substitute(monkeypatch, _reads_recognised)
+    entry, before = _entry(blank_pdf, tmp_path)
+    lock, handlers, remove = entry.with_suffix(".lock"), [signal.getsignal(number) for number in _SIGNALS], Path.unlink
+    published, removed = OSError("publication failed"), OSError("removal failed")
+
+    def publishing(_source: str, _target: Path) -> NoReturn:
+        signal.raise_signal(signal.SIGINT)  # noted by the publication, which ends with 130 chained from its failure
+        raise published
+
+    def removing(path: Path, *, missing_ok: bool = False) -> None:
+        if path == lock:
+            signal.raise_signal(signal.SIGTERM)  # a later signal, noted by the removal's deferral
+            if removal == "fails":
+                raise removed
+        remove(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", publishing)
+    monkeypatch.setattr(Path, "unlink", removing)
+    with pytest.raises(SystemExit) as stopped:
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert (stopped.value.code, stopped.value.__cause__) == (128 + signal.SIGINT, removed if removal == "fails" else published)
+    stderr = capsys.readouterr().err
+    assert (stderr.count("OSError: publication failed"), stderr.count("OSError: removal failed")) == (1, int(removal == "fails"))
+    kept = {entry.name, lock.name} if removal == "fails" else {entry.name}  # a failed removal leaves the lock
+    assert (entry.read_bytes(), {path.name for path in tmp_path.iterdir()}) == (before, kept)
     assert [signal.getsignal(number) for number in _SIGNALS] == handlers

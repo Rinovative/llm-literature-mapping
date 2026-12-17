@@ -9,18 +9,27 @@ Responsibilities:
   - Check each resume state (no folder, a stage's record, a gated file without record moved aside, an answer without
     gated file, a task without answer, no task after a done stage, an outcome without record, a finished group), the
     durable order of a move aside, a preparation interrupted before its group existed (prepared again, its hidden
-    folder kept and listed), and the refusal of a start with other works, group size or models, of a first plan in a
-    run folder that holds a group and of a group whose works or models differ from its plan
+    folder kept and listed), and the refusal of a start with other works or group size (other models alone are a
+    resume), of a first plan in a run folder that holds a group and of a group whose work order differs from its plan
+  - Check a resume with other models: a group whose worker call failed is moved aside whole into its hidden
+    `.superseded-*` folder (every file kept, an answer not ingested included), prepared again and finished with the new
+    worker, `run.yaml` kept, the report naming the models of both folders, and an apply taking the group alone; a group
+    whose worker is recorded runs its checker with the model of its own `models.yaml`, and one whose `models.yaml` is
+    not the file its worker record binds is refused before the call; a planned group folder that is a symbolic link is
+    refused before anything moves
   - Check a failed call then success, a refused answer moved aside and retried with its reason, also after a restart,
     a project that stops loading during a call stopping the start, exhausted attempts in one group while the other
     finishes, a timeout, a codex call without final message and one whose message cannot be read, and SIGTERM between a
     launch and its registration, while a timed-out call is killed and while calls run (every call killed and recorded,
-    no answer); a SIGTERM noted while a call's evidence is written (one evidence per call), and a failed recording or a
-    second SIGTERM at the end of a start (every other call still killed, reaped and recorded; a failed recording after
-    the SIGTERM propagates instead of the signal's exit, also one raised as a `SystemExit` of an unhashable code and the
-    writer's exit chained from a link that failed after a second SIGTERM); a failed recording that ended the start
-    propagating over a SIGTERM or SIGINT noted while the end of the start records another call; an unknown model id and
-    a start off the main thread refused before anything is written
+    no answer); a launch that fails while a SIGTERM is noted (the signal's exit chained from the failure, its message
+    on stderr, the registered call killed and recorded); a SIGTERM noted while a call's evidence is written (one
+    evidence per call), and a failed recording or a second SIGTERM at the end of a start (every other call still
+    killed, reaped and recorded; a failed recording after the SIGTERM propagates instead of the signal's exit, also one
+    raised as a `SystemExit` of an unhashable code and the writer's exit chained from a link that failed after a second
+    SIGTERM); a failed recording that ended the start propagating over a SIGTERM or SIGINT noted while the end of the
+    start records another call; an error that leaves the end of a start while a SIGINT is noted (a failing kill) ending
+    it with the SIGINT's exit chained from that error, over the plain SIGTERM exit that ended the main loop, its
+    traceback on stderr once; an unknown model id and a start off the main thread refused before anything is written
   - Check the run lock shared with apply (a start refuses while another process holds it; an apply in another process
     and in this one refuses while a start holds it), an apply after the runner finished every planned group, which
     applies them all, `identification_proposals.yaml` and `report.md` (exact sums, unknown and partial figures), an
@@ -530,12 +539,11 @@ def test_a_preparation_interrupted_before_its_group_existed_is_prepared_again_an
     assert f"- {leftovers[0]}" in result.report.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("given", [{"works": [BETA, EPSILON]}, {"models": {**MODELS, "arbiter": OTHER}}])
-def test_a_start_with_other_works_or_models_is_refused(at: Root, given: dict[str, Any]) -> None:
+def test_a_start_with_other_works_is_refused(at: Root) -> None:
     plan = (at.run / model.PLAN).read_bytes()
     fake = at.fake()
-    with pytest.raises(ValueError, match="plans other works, group size, groups or models"):
-        at.start(fake, **({"works": [BETA, EPSILON, GAMMA], "group_size": 2} | given))
+    with pytest.raises(ValueError, match="plans other works, group size or groups"):
+        at.start(fake, works=[BETA, EPSILON], group_size=2, models={**MODELS, "arbiter": OTHER})  # other models alone are a resume
     assert (fake.calls, (at.run / model.PLAN).read_bytes()) == ([], plan)
 
 
@@ -543,7 +551,7 @@ def test_a_start_with_another_group_size_and_the_same_groups_is_refused(fresh: R
     assert fresh.start(fresh.fake(), works=[GAMMA], group_size=1).stopped == {}
     plan = (fresh.run / model.PLAN).read_bytes()
     fake = fresh.fake()
-    with pytest.raises(ValueError, match="plans other works, group size, groups or models"):
+    with pytest.raises(ValueError, match="plans other works, group size or groups"):
         fresh.start(fake, works=[GAMMA], group_size=2)
     assert (fake.calls, (fresh.run / model.PLAN).read_bytes()) == ([], plan)
 
@@ -556,26 +564,75 @@ def test_a_first_plan_in_a_run_folder_that_holds_a_group_is_refused(at: Root) ->
     assert (fake.calls, (at.run / model.PLAN).exists()) == ([], False)
 
 
-@pytest.mark.parametrize(
-    ("given", "edit"),
-    [
-        ({"works": [EPSILON, BETA, GAMMA]}, lambda plan: plan["groups"][0].update(works=[EPSILON, BETA])),
-        ({"models": {**MODELS, "arbiter": OTHER}}, lambda plan: plan["models"].update(arbiter=OTHER.model_dump())),
-    ],
-    ids=["works", "models"],
-)
-def test_a_group_whose_works_or_models_differ_from_its_plan_is_refused(
-    at: Root, given: dict[str, Any], edit: Callable[[dict[str, Any]], object]
-) -> None:
+def test_a_first_plan_over_a_dangling_link_at_a_planned_group_path_is_refused(fresh: Root) -> None:
+    fresh.run.mkdir(parents=True)
+    (fresh.run / "g002").symlink_to(fresh.path / "gone")  # no folder `groups` lists, but the path of the second group
+    fake = fresh.fake()
+    with pytest.raises(ValueError, match="holds groups or entries at planned group paths"):
+        fresh.start(fake, works=[BETA, EPSILON, GAMMA], group_size=2)
+    assert (fake.calls, (fresh.run / model.PLAN).exists(), (fresh.run / "g001").exists()) == ([], False, False)
+
+
+def test_a_group_whose_work_order_differs_from_its_plan_is_refused(at: Root) -> None:
     path = at.run / model.PLAN
     plan = store.read_yaml(path)
     assert isinstance(plan, dict)
-    edit(plan)  # run.yaml rewritten to the start's plan, the group folders left as they are
+    plan["groups"][0].update(works=[EPSILON, BETA])  # run.yaml rewritten to the start's plan, the group folders left as they are
     path.write_text(yaml.safe_dump(plan, sort_keys=False), encoding="utf-8")
     fake = at.fake()
-    with pytest.raises(ValueError, match="other works or models than its group"):
-        at.start(fake, **({"works": [BETA, EPSILON, GAMMA], "group_size": 2} | given))
+    with pytest.raises(ValueError, match=r"group folders \['g001'\] .* hold other works, another work order"):
+        at.start(fake, works=[EPSILON, BETA, GAMMA], group_size=2)
     assert fake.calls == []
+
+
+def test_a_resume_with_another_worker_supersedes_a_group_whose_worker_call_failed(fresh: Root) -> None:
+    """A group stopped at its failed worker call (no worker record) is moved aside whole and prepared again with the new worker."""
+    assert list(fresh.start(fresh.fake(lambda _group, _stage, _index: {"exit": 1}), works=[GAMMA], attempts=1).stopped) == ["g001"]
+    stale = "candidates: {}\n"  # a worker answer published but not ingested: it came from the old model and goes with the folder
+    (fresh.run / "g001" / "worker.answer.yaml").write_text(stale, encoding="utf-8")
+    before, plan = {path.name: path.read_bytes() for path in (fresh.run / "g001").iterdir()}, (fresh.run / model.PLAN).read_bytes()
+    fake = fresh.fake()
+    result = fresh.start(fake, works=[GAMMA], models={**MODELS, "worker": OTHER})
+    assert (result.stopped, fake.stages(), fake.calls[0][2][fake.calls[0][2].index("--model") + 1]) == ({}, [("g001", "worker")], OTHER.model)
+    aside = fresh.run / ".superseded-g001.1"
+    assert ({path.name: path.read_bytes() for path in aside.iterdir()}, review_apply.groups(fresh.run)) == (before, ["g001"])
+    assert ((fresh.run / "g001" / "outcome.record.json").is_file(), (fresh.run / model.PLAN).read_bytes()) == (True, plan)  # the first start's plan
+    report = result.report.read_text(encoding="utf-8")
+    assert "| g001 | claude-other:high | gpt-test-checker:max | claude-test-arbiter:high |" in report
+    assert "| .superseded-g001.1 | claude-test-worker:high | gpt-test-checker:max | claude-test-arbiter:high |" in report
+    assert [group.group for group in review_apply.apply(fresh.project, fresh.run, fresh.cache).groups] == ["g001"]  # the hidden folder is no group
+
+
+def test_a_resume_with_another_checker_keeps_the_models_of_a_group_whose_worker_is_recorded(at: Root) -> None:
+    for name in (*(f"g001/checker.{suffix}" for suffix in ("answer.yaml", "gated.yaml", "record.json")), *_LATER):
+        (at.run / name).unlink()
+    fake = at.fake()
+    result = at.start(fake, works=[BETA, EPSILON, GAMMA], group_size=2, models={**MODELS, "checker": OTHER})
+    argv = fake.calls[0][2]
+    assert (result.stopped, fake.stages(), argv[0], argv[argv.index("-m") + 1]) == ({}, [("g001", "checker")], "codex", "gpt-test-checker")
+    assert (list(at.run.glob(".superseded-*")), (at.run / "g001" / "outcome.record.json").is_file()) == ([], True)
+
+
+def test_a_models_yaml_other_than_its_worker_record_binds_refuses_the_start_before_the_call(at: Root) -> None:
+    for name in (*(f"g001/checker.{suffix}" for suffix in ("answer.yaml", "gated.yaml", "record.json")), *_LATER):
+        (at.run / name).unlink()
+    path = at.run / "g001" / "models.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace("gpt-test-checker", "gpt-edited"), encoding="utf-8")  # after the worker's record
+    fake = at.fake()
+    with pytest.raises(ValueError, match=r"models\.yaml is not the file worker\.record\.json binds"):
+        at.start(fake, works=[BETA, EPSILON, GAMMA], group_size=2)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("dangling", [False, True], ids=["link", "dangling-link"])
+def test_a_planned_group_folder_that_is_a_symbolic_link_is_refused_before_anything_moves(fresh: Root, dangling: bool) -> None:  # noqa: FBT001 - parametrised
+    assert list(fresh.start(fresh.fake(lambda _group, _stage, _index: {"exit": 1}), works=[GAMMA], attempts=1).stopped) == ["g001"]
+    target = (fresh.run / "g001").rename(fresh.path / "g001")  # the stopped group, reached through a link from now on
+    (fresh.run / "g001").symlink_to(fresh.path / "gone" if dangling else target)  # a dangling link is no folder `groups` lists
+    fake = fresh.fake()
+    with pytest.raises(ValueError, match="must name a real directory"):
+        fresh.start(fake, works=[GAMMA], models={**MODELS, "worker": OTHER})  # other models: the link would be moved aside
+    assert (fake.calls, (fresh.run / "g001").is_symlink(), list(fresh.run.glob(".superseded-*"))) == ([], True, [])
 
 
 # ---------------------------------------------------------------- failures
@@ -674,6 +731,28 @@ def test_sigterm_between_a_launch_and_its_registration_still_kills_the_call(fres
     assert (evidence["interrupted"], evidence["timed_out"], evidence["exit_status"]) == (True, False, -signal.SIGKILL)
     assert (fresh.run / "g001.worker.call.1.out").is_file()
     assert not (fresh.run / "g001" / "worker.answer.yaml").exists()
+
+
+def test_a_launch_that_fails_while_a_sigterm_is_noted_exits_with_the_signal_and_its_error_on_stderr(
+    fresh: Root, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake, launched = fresh.fake(lambda _group, _stage, _index: {"sleep": 30}), []
+    failure = OSError(errno.EIO, "launch failed")
+
+    def launcher(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        if launched:  # the second launch notes a SIGTERM, then fails before its process exists
+            signal.raise_signal(signal.SIGTERM)
+            raise failure
+        launched.append(fake(argv, cwd, stdin, stdout, stderr))
+        return launched[-1]
+
+    with pytest.raises(SystemExit) as stopped:
+        fresh.start(launcher, works=[GAMMA, EPSILON], group_size=1)
+    assert (stopped.value.code, stopped.value.__cause__, launched[0].poll()) == (128 + signal.SIGTERM, failure, -signal.SIGKILL)
+    assert capsys.readouterr().err.count("OSError: [Errno 5] launch failed") == 1
+    assert sorted(path.name for path in fresh.run.glob("*.call.*.json")) == ["g001.worker.call.1.json"]  # the registered call only
+    evidence = _evidence(fresh, "g001.worker.call.1")
+    assert (evidence["interrupted"], evidence["exit_status"]) == (True, -signal.SIGKILL)
 
 
 def test_a_timed_out_call_stays_registered_until_it_is_killed_and_reaped(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -830,6 +909,30 @@ def test_a_failed_recording_that_ended_the_start_takes_precedence_over_a_signal_
         fresh.start(launcher, works=[GAMMA, EPSILON], group_size=1)
     assert [process.poll() for process in launched] == [0, -signal.SIGKILL]  # the ended call reaped, the other killed and reaped
     assert sorted(path.name for path in fresh.run.glob("*.call.*.json")) == ["g001.worker.call.1.json", "g002.worker.call.1.json"]
+
+
+def test_an_error_that_leaves_the_end_of_a_start_while_a_signal_is_noted_ends_it_with_that_signal_chained_from_the_error(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake, launched = fresh.fake(lambda _group, _stage, _index: {"sleep": 30}), []
+    killpg, failure = os.killpg, RuntimeError("kill failed")  # no OSError, which `_kill` suppresses: it leaves the deferring block
+
+    def launcher(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        launched.append(fake(argv, cwd, stdin, stdout, stderr))
+        signal.raise_signal(signal.SIGTERM)  # the main loop ends with the plain SIGTERM exit, the call registered
+        return launched[-1]
+
+    def failing(group: int, number: int) -> None:  # the end of the start kills the call, a SIGINT is noted, then the kill fails
+        killpg(group, number)
+        signal.raise_signal(signal.SIGINT)
+        raise failure
+
+    monkeypatch.setattr(os, "killpg", failing)
+    with pytest.raises(SystemExit) as stopped:
+        fresh.start(launcher, works=[GAMMA])
+    assert (stopped.value.code, stopped.value.__cause__) == (128 + signal.SIGINT, failure)  # a failure: before the SIGTERM exit
+    assert capsys.readouterr().err.count("RuntimeError: kill failed") == 1
+    assert launched[0].wait() == -signal.SIGKILL
 
 
 def test_an_unknown_model_id_is_refused_before_anything_runs(fresh: Root) -> None:

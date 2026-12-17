@@ -7,13 +7,16 @@ Responsibilities:
     relations, its quotes by destination and cardinality, the materialized owner against the schema and its selected
     readings against the effective value; return `Gated` or `Refused` with every reason
   - Judge and apply the bibliographic bundle of a metadata item (module notes): the quotes on one of the first two
-    pages, the attestation of title, byline and year, the citation label, and one audit entry per changed field
+    pages (a published version's on the first that prints its title), the attestation of title, byline and year (a
+    byline the page's text refuses judged again on its layout view, module notes), the citation label, and one audit
+    entry per changed field
   - Give an item's value after a candidate (`result`): the value a gated candidate carries and the apply compares its
     applied value with
 
 Design principles:
-  - Pure: the project and the page texts by work key come in, nothing is read or written; a gated candidate carries the
-    binding of the cited work's page texts (`project_checks.binding`), never one passed in
+  - Pure: the project and the page texts and page layouts by work key come in, nothing is read or written; a gated
+    candidate carries the binding of the cited work's page texts (`project_checks.binding`), never one passed in; the
+    layout, pinned with PDFium by the page texts' extractor, adds no binding
   - A quote counts only as `verified` or `verified_normalized` (`extraction_inputs.quote_locator`) on the page texts of
     the PDF the record of the work it cites names (same sha256); a quote-required item without an accepted primary
     quote, a refused quote or a surplus quote refuses the candidate, and so do missing page texts of the cited work
@@ -48,46 +51,269 @@ Notes:
   metadata item); `invalid_bundle` (an action other than correct or reject, a malformed value) or
   `invalid_evidence_page` (a quote's page below 1, the value model's bound), with `item_out_of_scope` (no page texts
   of the work's declared PDF); `invalid_bundle` (surplus evidence); `insufficient_evidence` (a reject);
-  `invalid_bundle` (a published version without a title that is not blank once cleaned, a four-digit year and title
-  and year quotes, another version with one; a name part blank once cleaned or holding a line break, a digit, a marker
-  or a separator; an all-capitals name or title), `other_changes_publication` (another version with a title or year
-  other than the record's) and `invalid_evidence_page` (the quotes not on one page among the first
+  `invalid_bundle` (a published version without a title that is not blank once cleaned and folded, a four-digit year
+  and title and year quotes, another version with one; a name part blank once cleaned or holding a line break, a digit,
+  a marker symbol or a separator, a middle dot between two letters being none (`Marcel·lí`); an all-capitals name or
+  title), `other_changes_publication` (another version with a
+  title or year other than the record's) and `invalid_evidence_page` (the quotes not on one page among the first
   `sources_identify.TEXT_PAGES`); `quote_not_verified` (each quote checked on that page alone, `verified` or
-  `verified_normalized` only, its locator restored to the physical page), `title_not_attested` (the folded title no
-  span of the folded text that starts and ends neither inside a word nor inside a number: after no word character and
-  no digit with `.` or `,`, before no word character and no `.` or `,` with a digit), `byline_not_attested` or
+  `verified_normalized` only, its locator restored to the physical page; the byline quote without the minimum length
+  `evidence.quotes.MIN_QUOTE_CHARS`, since its every occurrence must be all the names), `title_not_attested` (a
+  published title not this work's identified title, or the title span a byline is anchored to after a reference
+  heading, Anchor, or a page before the quotes' page printing the title, Title block, or a title quote printing it only
+  in a citation box, below; the folded title, accents folded
+  (`typography.fold_accents`), no span of the folded text that starts
+  and ends neither inside a word nor inside a number: after no word character and no digit with `.` or `,`, before no
+  word character and no `.` or `,` with a digit; whitespace may differ only beside a character that is neither a letter
+  nor a digit (`"Experiments"on`), while between two that are, a space of the title needs whitespace and no space
+  needs none or a line break of the page, so `Now here` never attests `Nowhere`), `byline_not_attested` (the byline
+  quote no whole author run right below the title, Title block, after a reference heading, Anchor, a name line
+  continuing it, Name lines, or not the names) or
   `other_changes_publication` (replacing identified names the byline attests loosely), `year_not_attested` (the year
-  no whole unsigned number of the text: after no word character, `.`, `,`, `+` or `-`, before no word character and
-  no `.` or `,` with a digit), `invalid_citation_label` (`project_keys.citation_label` of the families and the
-  effective year); `invalid_record` (the schema).
-  Attestation reads the page's text at each quote: every bounded occurrence of the verified quote on its page, the
-  page's physical line breaks kept and its in-page wraps joined by the verifier's rule (`evidence.quotes.join_wraps`;
-  a wrap the quote keeps as a hyphen and a space is found as well), quote-normalized line by line. Every occurrence
-  must attest; the identified names refuse when any occurrence attests them. The byline must be the occurrence's text
-  alone; title and year lie within it, their boundary rules seeing the page's characters next to it (the quote
-  `2004 of …` where the page prints `.2004 of …` attests no year 2004).
-  Byline attestation: the text folded line by line (`typography.clean_name`, quote normalization, case-folded) must be
-  exactly the names in order, each on one line as `given family` or `family, given` (a hyphen also a space, or a
-  hyphen at a line end: a compound name wrapped), with markers (digits, superscript digits, `*`, `†`, `‡`) at their
-  boundaries, separated by a comma, semicolon or `&`, `and` as a word, a line break not right after a hyphen (a wrap)
-  or whitespace right after a marker, never by a plain space; so no name part holds a marker or a separator. Only
-  another version keeping the identified display names (its names' displays equal to `authors`) is attested loosely
-  (accents folded; each part of a given word, apart at a hyphen or after a period, also as its initial, and an initial
-  for any whole word it starts). Stored values: names after
-  `clean_name`, a published title after `clean_title`; a title or name equal to the identified one but for case takes
-  the identified casing. Another version keeps title and year; the label is derived from the families and the
-  effective year. Audit: one `corrected` per changed field of title, authors, year and citation label, and of a
-  bibliography that existed, with its previous value and the PDF and page in the reason.
+  no whole unsigned number of the text: after no word character, `.`, `,`, `+` or `-`, before no word character and no
+  `.` or `,` with a digit),
+  `invalid_citation_label` (`project_keys.citation_label` of the families and the effective year); `invalid_record`
+  (the schema).
+  Attestation reads the page's text at each quote: every bounded occurrence of the verified quote on its page, also
+  one overlapping another (`Li Li` in `Li Li` above `Li`), the page's physical line breaks kept and its in-page wraps
+  joined by the verifier's rule (`evidence.quotes.join_wraps`; a wrap the quote keeps as a hyphen and a space is found
+  as well), quote-normalized line by line. Every occurrence must attest; the identified names refuse when any
+  occurrence attests them. An occurrence that starts inside a citation box does not count, nor does a title quote's
+  occurrence there count as a title block: a paragraph from a line starting `To cite this article:` (Taylor & Francis's
+  cover page) to the first blank line or line starting `To link to this article:`, else to the page's end; a page whose
+  byline quote stands only there refuses it. Nor does a title span on a line of a box count (starting or ending on one,
+  or crossing one), also in an occurrence starting above the box (`Lattice Studies` quoted with a box below it printing
+  the title): that occurrence attests no title and anchors no byline, other occurrences still may, and one occurrence
+  that counts must so attest the title. A byline occurrence that counts but reaches into a box refuses the byline
+  whatever the others attest (`Karl Kappa` quoted down to a `Lena Lambda` printed in a box below him). The byline must
+  be the occurrence's text alone; title and year lie within it, their boundary rules seeing the page's characters next
+  to it (the quote `2004 of …` where the page prints `.2004 of …` attests no year 2004). The year quote may stand
+  anywhere on the page.
+  Title block: a published version's quotes stand on the first of the page texts that prints the title span outside a
+  citation box (searched as for `title_not_attested` in each run of an earlier page's folded text between its citation
+  boxes, its wraps joined, so a cover printing the title only in its `To cite this article:` box is none, nor one
+  printing `LATTICE MODELS OF` above such a box and `GRANULAR FLOW: A REVIEW` below it: a box is a barrier no title
+  span crosses, the text outside it as printed), so a running head repeating title and names on a later page is no
+  title block. Every occurrence of the byline quote stands right below the title span of an occurrence of the title
+  quote, where the title stands (searched as for `title_not_attested`, on no line of a citation box) in that quote's
+  text up to the byline, so a title quote reaching into or past the byline counts only where the title itself stands
+  (`Graph U-Nets` quoted with the names below it). The byline starts on the span's last line or on one of the next two
+  non-blank lines; from the span's end to it no separator (a separator character of Byline attestation or `and`) ends
+  the text, its first line holds no letter before it but the span's or a leading `By` (`By`, `by` or `BY` alone at the
+  line's start, as Osher prints it), and no line between is a name line. After it, its last line holds no letter but in
+  annotations (Byline attestation, `Kamyar Azizzadenesheli kamyara@nvidia.com` quoted without the e-mail) and ends with
+  no separator. Of the lines after it holding a letter but in annotations and `and` (lines of annotations, marks or
+  separators alone skipped, as IEEE prints `, Senior Member, IEEE` and `,`), the first and the first that is no
+  affiliation line (Affiliation lines; affiliation lines skipped, so `Seismological Laboratory` hides no left-out
+  `Kamyar Azizzadenesheli` below it) open with no separator before a letter, annotations opening them skipped, and the
+  latter is no name line. Another version takes no title quote and is held to the edges alone: no letter before it on
+  its first line, a leading `By` included, and no `By` opening it (prose broken as `By Lena Lambda` / `we mean …` is no
+  byline), no separator ending the text since the page's start, and the same after it.
+  Anchor: a published title is this work's identified title, `fuzz.partial_ratio` of it and the record's title, both
+  folded as titles with whitespace collapsed, at least `sources_identify.PDF_TITLE_SIMILARITY`, since the
+  identification's PDF check found the record's title printed in this PDF (a subtitle added or other typography
+  passes). No line of the page's text that starts before a byline occurrence is a reference heading (`References` or
+  `Bibliography` at the line's start, optionally numbered, any case); one before every title span the byline is
+  anchored to (also a line the span starts within) refuses the title as well. So a title and byline printed in a
+  reference list (a reference, a self-citation `Part II`) never pass as the work's; other headings (an `Abstract` or
+  `Keywords` column printed before the title block) and the title quote's other occurrences (a citation in the page's
+  foot) do not count. Known residuals: a title starting with `References` or `Bibliography` refuses its byline; a
+  title like the identified one whose byline stands before every reference heading (a citation in a page head or in
+  the text, a list headed `Literatur`) passes, the checker remaining as a guard.
+  Byline attestation: the text folded line by line (`typography.clean_name`, quote normalization, accents folded by
+  `typography.fold_accents`) must be exactly the names in order (the printed name, not where its given names end: a
+  printed `Ana Maria Kappa` attests family `Kappa` as well as `Maria Kappa` under any separator, the split being the
+  candidate's and the checker's), never compared Unicode case-insensitively: an ASCII
+  letter in either case, any other character case-folded on both sides (a dotless i never attests an i); each name on one
+  line as `given family` or `family, given` (a hyphen also a space, or a hyphen at a line end: a compound name
+  wrapped), or as `given family` wrapped once: a line break where a space stands between two of its words, nothing
+  else, the person's only line break (no hyphen of it at a line end), after one printed word or after an initial (one
+  letter, a period or not), and neither of its two lines on its own an identified author's name (`authors`, compared
+  as names are; `_wrapped` reads the printed lines): `Thomas M.` above `Trusketta`, `Zhongqiang` above `Zhang`; never
+  `family, given`, and none of `Lena Lambda` above `Mia Mu`, `Jean Pierre` above `Dupont`, `Jean-` above `Pierre`
+  above `Dupont`, or `Prince` above `Mia Mu` where `Prince` or `Mia Mu` is identified; the person then holding both
+  lines (Affiliation lines; known residual: where no line is an identified author's name alone, as without an
+  identified list, a line ending in a one-word name or an initial reads as such a wrap where the candidate names its
+  last person and the next as one, the checker remaining the guard); with markers at their
+  boundaries, alone or in a run such as `a,b,*` or `* 1 2` (a letter only after a comma), a run also opened by a comma
+  glued to the name and to a whole token of marker symbols not glued to a letter (`Alieva,1 Qing`, `Allen,1, 2`,
+  `Zhou,‡`; `Smith,1Jones` and `Kappa,12Mia` hold no such run, only a mark leading the next name): digits, superscript
+  digits and the marker symbols
+  `*`, `†`, `‡`, U+2217 and U+204E (asterisk forms), `✱` (U+2731), `⋆` (U+22C6), `★`, `☆`, `§`, `¶`, `‖` (U+2016),
+  `#`, `⇑` (U+21D1) and `✉` (U+2709); after a name also a single lowercase letter a-z, compared as printed before
+  accent folding, so that a letter printed with an accent or beside one is no marker (`Wei Chenǵ,` never attests
+  `Chen`): any such letter apart from the name, after whitespace or after a comma in a run, when after optional
+  whitespace a separator character, a line end or a marker symbol follows it, or `and`, never a name word (`Gomes c`,
+  `Mohseni n`, `Cuitino c,n`; the name is matched whole before it, so it hides no letter of it, and `Costa e Silva`
+  or `Ortega y Gasset` keep their particle), while one glued to the name only when the page prints it as an
+  affiliation mark (`typography.affiliation_letters` of the page's text, so `Wei Cheng,` never
+  attests `Chen`) and before a comma, semicolon, `&`, a line end, `and` or, after optional whitespace, a digit, a
+  superscript digit, `*`, `†`, `‡` or an asterisk form (U+2217, U+204E, `✱`; `Fadaia *,`, `Gordera` before U+2217),
+  never before another marker symbol or separator character (so `Wei Cheng★,` and `Wei Cheng·` attest no `Chen`);
+  such page-printed letters, alone or as a comma list of them, also right after a marker symbol (not a digit), before
+  what may follow a letter apart from the name (`Winovich†a`, `Daneker†b,c`, `Lin*e,f,g`; `Lin*q` refuses where the
+  page prints no `q`); and the annotations after a name, in a run like markers
+  and tried before them (so `Kappa a@x.org` and `Kappa 123@x.org` hold an address, no mark): an e-mail address starting
+  a token after whitespace on its line (`rahman79@purdue.edu`) and an IEEE grade (`Member`, `Senior Member`, `Fellow`,
+  `Life Fellow`, `Life Senior Member`, `Student Member` or `Graduate Student Member`, then `, IEEE`, any case) after a
+  comma or in parentheses, or after whitespace with the whole grade on the name's line (`Chen Senior Member, IEEE`; not
+  on the next line, not `Chen Senior Member,` above `IEEE`, `Senior Member IEEE` is no grade, and one after whitespace
+  counts only right after a name: on a line below the byline and in a name line, Title block and Name lines, `Senior
+  Member, IEEE` alone is words), an academic degree or an ASCE grade after a comma on the name's line, exactly
+  `Ph.D.`, `PhD`, `M.S.`, `MS`, `M.Sc.`, `MSc`, `B.S.`, `BS`, `B.Sc.`, `BSc`, `M.D.` or `MD`, or `S.M.ASCE`,
+  `A.M.ASCE`, `M.ASCE`, `F.ASCE`, `Dist.M.ASCE` or `Aff.M.ASCE`, each period also followed by one space (`Kumar, M.S.,
+  Ph.D.`, `Choi, S.M.ASCE1`, `Aff. M. ASCE2`; `Choi, M.ASME` and `P.E.` refuse, and a line of degrees alone binds to no
+  person, Affiliation lines),
+  and an ORCID after optional whitespace: four hyphenated groups of four ASCII digits 0-9 (the last character may be
+  `X`) in matching parentheses or brackets, valid under ISO 7064 Mod 11-2, read by one parser (`_malformed`); any other
+  ORCID-like span (four hyphenated groups of digits of any script with every bracket glued to them, bracketed or not: a
+  wrong check character, another digit script, unmatched or doubled brackets as in `((0000-0002-1825-0097)`, a digit
+  too many) is no annotation and refuses the byline, in its text and beside it on its first and last lines. The
+  persons are separated by a
+  separator character (a comma, semicolon, `&`, bullet `•` or middle dot `·`, the latter not between two letters, where
+  it stands in a name: `Marcel·lí`), `and` as a word, a line break not right after a hyphen (a wrap), whitespace right
+  after a marker symbol, a vertical bar with whitespace on both sides on one line (`Dimitris Dimitriou | Katerina
+  Samara`, also after a mark: `Karl Kappa¹ | Lena Lambda`), one separator wherever these rules know separators: a
+  letter mark may stand before it, no name part holds a bar (`invalid_bundle`), a bar without whitespace on both sides
+  separates none (`Kappa|Lambda` refuses), one at an edge of the byline continues the author list (`Karl Kappa |`
+  quoted as `Karl Kappa` refuses) and a name line splits at it (Name lines), or whitespace alone between two persons
+  with a given name when the names are the record's author list (their displays equal to `authors`, a display also
+  equal but for case to an identified name that is an all-capitals copy in its family or given part, `Karl Kappa` for
+  `Karl KAPPA`, Stored values; `Michaël Defferrard Xavier Bresson`), whose whole names fix where
+  each person starts and ends (family names alone fix only where one ends, so a left-out person would join the next
+  one's given names: `Karl Kappa Lena Lambda Mia Mu` attests no `Karl Kappa` and `Lena Lambda Mia Mu` for a record of
+  `Karl Kappa` and `Mia Mu`): so a single-word name never splits `Karl Kappa` into `Karl` and `Kappa`, `Ana Maria Kappa
+  Lena Lambda` attests `Ana Maria` and `Kappa Lena Lambda` only for a record listing them so, and no name part holds a
+  marker symbol or a separator. Its cost: a published version's byline with whitespace alone between persons attests
+  only the record's display names, so one printing a given name otherwise (`Eric P. Xing` for the record's `Eric Poe
+  Xing`, `John P. Zaniewski` for `John P Zaniewski`) refuses. A leading `By` may open the text below a title span
+  (Title block).
+  Only another version keeping the identified display names (its names the record's author list as above) is attested
+  loosely, and the identified names it would replace are looked for loosely (`other_changes_publication`): the family
+  exact (accents folded) and the given part printed as the given words (each part of a given word, apart at a hyphen
+  or after a period, also as its initial, and an initial for any whole word it starts) or in a wider form: the first
+  given word so read followed only by initials (single letters, a period or not, also joined by a hyphen), so that
+  middle names may be missing and only initials added (`Andrew Stuart` for `Andrew M. Stuart`, `Nathaniel A. Trask`
+  for `Nathaniel Trask`, `John Melrose` for `J. R. Melrose`), or a single name word (Name lines: letters, apart at an
+  apostrophe or a period) starting with the first given word's letter (`Mikhail` and `M'Barek` for `Michael`,
+  `Seungjae` for `Seung Jae`), wrapped once at most as above, before the family or before an initial. A name without
+  a given name is its family alone, and one whose given part folds to no word (an accent alone) has no wider form. A
+  wider form holds only for a person set apart by separators: none by whitespace alone before it (the text's start, a
+  separator or a line break), and after it, past its markers and annotations, a separator or the text's end; so
+  `Karl A. B. Kappa Mia Mu`, parted by whitespace alone (also readable as `Karl A.`, `B. Kappa` and `Mia Mu`),
+  attests no `Karl Kappa` and `Mia Mu`, while `Karl A. B. Kappa, Mia Mu` does. A person tries its wider forms so
+  bounded before the given words, so `Müller, Nathaniel A.` and `Müller,
+  Mikhail` commit to no shorter reading of their given part. Refused: another first letter, an added whole given word
+  (`Andrew Gordon Wilson` for `Andrew Wilson`), a first word spelled otherwise with initials after it (`Max L. Mu` for
+  `Mia Mu`), a byline in another script, and, the persons matched whole in order, a left-out person between two
+  (`Karl Kappa, Max Lambda Mia Mu` for `Karl Kappa` and `Mia Mu`). Known residual: a different person with the same
+  family name and the same first letter at the same position of another version (`Max Mu` for `Mia Mu`) is taken as
+  the identified one, the checker remaining as the guard.
+  Affiliation lines: a text that is not the names as a whole has each line classified once: a line holding a person of
+  the byline (also a line of a person wrapped over it and the next) is kept, an affiliation line is dropped and any
+  other line refuses. An affiliation line is no section heading (`Abstract`, `Introduction`, `Keywords`, `Summary`,
+  `References`, `Bibliography`, and Elsevier's `Article info`, `Highlights` and `Graphical abstract` at the line's
+  start, optionally numbered, any case), no line of academic degrees alone (a degree binds to its person's
+  line: `Karl Kappa,` / `M.S.` / `Mia Mu` refuses) and, accents folded and its e-mail addresses removed (no sign, so
+  a left-out coauthor's line `Lena Lambda lambda@x.org` refuses), is a single word or none, holds no letter, holds a
+  number of at least three digits (a postal code or street number; a marker digit is none, so a left-out coauthor's
+  line `John Roe2` refuses), `@` or a whole UK postcode (an outward code
+  of one or two capitals, a digit and an optional capital or digit, then an inward code of a digit and two capitals as
+  in `SW7 2AZ`, `OX26ED`; so `London, SW7 2AZ, UK` drops, while the left-out `Lena Lambda2`, `Lena Lambda 12`, `Wei LI2`
+  and `Hazime MORI2` hold none and refuse), holds one of the case-sensitive signs `Univ`, `Institut`, `Depart`, `Dept`,
+  `Laborat`, `Lab`, `School`, `College`, `Center`, `Centre`, `Facult`, `Research`, `Polytechn`, `Politecn`, `Hochschule`, `Academ`,
+  `Akadem`, `Hospital`, `Clinic`, `GmbH`, `Inc.`, `Ltd`, `Corporation`, `Company`, `ETH`, `Ecole`, or is a place line,
+  whose last comma-separated part (the whole line without a comma), a final period aside, is a country of `_COUNTRIES`,
+  the closed list of the countries in the cutover's refusal census and those among the 50 largest research outputs,
+  in their printed spellings (`USA`, `U.S.A.`, `United States`, `UK`, `United Kingdom`, `Korea`, `Republic of Korea`,
+  also Hong Kong and Taiwan; Jordan is none), and whose other parts are a single word each (none when the line is the
+  country alone). So `Shanghai, China`, `Hangzhou, Zhejiang, China` and `Cranfield, United Kingdom` drop, while a
+  country elsewhere on the line (`China Road 5`, a left-out `Jordan Lee`) is no sign, nor is one after a part of two
+  words or more (a left-out `Lena Lambda, Shanghai, China`). A dropped line
+  stays an empty line, a boundary no name crosses (not even a compound name wrapped at its hyphen); the text attests
+  when its first and last lines are kept and the kept lines alone are the names in order. Known residuals: a coauthor
+  the candidate leaves out whose line holds a sign (a surname containing `Lab`, a name beside a postal code), who is
+  printed `family, given` with a listed country as given name (`Cohen, Israel`) or whose line is one word (a mononym
+  such as `Prince`, a single word) is dropped as an affiliation line and is no name line, so it is detected neither
+  between the names nor after the byline; the title block, the edges of the occurrence and the checker remain as
+  guards. A place line with a part of two words and no sign (`New York, USA`) refuses its byline.
+  Name lines: a line continues an author run when it is no affiliation line and no section heading and, accents
+  folded, its annotations (no IEEE grade after whitespace alone, Byline attestation) and markers dropped (not a marker
+  glued before a letter, an affiliation's leading mark as in `1Caltech`) and split
+  at its separators and bars, holds name words alone, two of them in a row at least. A name word is, in each part apart at a
+  hyphen, a particle (`van`, `von`, `der`, `den`, `de`, `del`, `della`, `da`, `di`, `du`, `la`, `le`, `y`, `bin`,
+  `ibn`, `al`) or letters apart at an apostrophe or a period starting with a capital followed by a lowercase letter or
+  an apostrophe (`Lena`, `McDonald`, `O'Neil`) or capitals of two characters at least (`MORI`, the initials `A.` and
+  `J.-P.`). So `Munich, Germany` (single words between separators), `Physics-based Simulation Group` and lowercase text
+  are none. Known residuals: an organisation, place, heading or figure label printed like a person on the first line
+  after the byline that is no affiliation line, also below its affiliation lines (`Google Brain`, `KU Leuven, Belgium`,
+  `Morgantown, West Virginia, USA`, Elsevier's `ARTICLE INFO`), refuses it, and so does a line opening with a bullet
+  there (JOSS's `• Review`); a left-out coauthor's line with a lone letter mark and no separator opening it
+  (`Sônia M. Gomes c`) is no name line, nor is a left-out one-word coauthor's line (a mononym such as `Prince`), which
+  holds no two name words in a row and is an affiliation line (Affiliation lines), the checker remaining as the guard;
+  names after the title on its own line (`A REVIEW Karl Kappa` above a quoted `Lena Lambda`) are not seen, since that
+  line's rest is compared folded, where a subtitle the title leaves out looks alike; another version's line above its
+  byline is not checked, having no title span.
+  Layout view: only when the rules above refuse the byline with `byline_not_attested` alone (a title a reference
+  heading refuses with it, or `other_changes_publication`, keeps the page's reasons) and the quotes' page has a layout
+  (`evidence.layout`; none for an OCR entry, a page after the first `sources_identify.TEXT_PAGES`, a page whose
+  characters do not rebuild its text, a work without layouts given), the byline is judged again by the same rules on
+  a view: T(page), the page's joined text (`_lines`) with the edits below at every byline occurrence that must attest.
+  Each such occurrence and each title occurrence maps to its image in T(page), its own text with the edits inside it,
+  which must be nonempty and meet no edit across its edges, so the view loses no occurrence and joins nothing the
+  edits did not join (no wrap is joined a second time); the title and year checks and the stored locators stay those
+  of the page itself. The view counts only when it refuses no byline; else the page's reasons stand. A line of the
+  joined text has a layout only when it is one line of the page with as many words. The name font is the font of the
+  word holding the occurrence's first letter after a leading `By` and markers, the first quoted person's; without a
+  layout of that word there is no view. The author region runs from the occurrence's first line through its lines and
+  the annotation lines right after them: lines whose font is at least 0.5 pt smaller than the name font, or of its
+  size and lighter by a factor of 1.3 where the name font is so much heavier (bold names over regular affiliations),
+  and none of whose words holding a letter is set in the name font (its size and font name); a line as large as the
+  name font or larger is never one, nor is a reference heading or a `To cite this article:` or `To link to this
+  article:` line, which T never edits. T only (a) drops each annotation line of the region after its first line and
+  (b) writes `, ` for the space between two words of the occurrence on a name-font line at a gutter, a gap of at least
+  1 em and 3 times every other gap of those words (none with a negative gap or no ordinary one, none beside a
+  separator or bar already printed). There is no view when a line T would drop holds an ORCID-like span other than a
+  valid ORCID (Byline attestation), or when the occurrence's kept lines holding a letter cannot be read in text order,
+  since one has no layout, baseline or box, or two stand on one baseline (within 0.5 pt) with the later starting left
+  of the earlier's right edge (columns read out of order). T never edits a line where a title occurrence's title stands
+  (a title quote reaching into the byline protects only the title's own lines), a line before the occurrence or a
+  page without layout. The calibration: the cutover's name lines hold words 0.27 to 0.5 em apart and gutters of 1.9
+  to 4.3 em; affiliations stand 2 pt smaller or in the regular cut of the bold names (pdfium's weights CMBX10 570 /
+  CMR10 345, Helvetica-Bold 740 / Helvetica 520). Residuals: a person printed on a line of their own in a smaller or
+  lighter font than the other authors is dropped like an affiliation, and every smaller line below the byline falls
+  into its region, so the line that follows it there is the next one in the name font's size or larger, the checker
+  remaining the guard.
+  Cost: persons, separators and marker runs are matched whole (atomic groups, possessive quantifiers; an annotation is
+  closed words or one e-mail token taken possessively from a token's start, so a scan of a line stays linear), so no
+  match backtracks over the ways to read the text before it, and lines are classified once, never tried as slices (a
+  person wrapped over a line break is looked for once at each start of the text, its wrap among a bounded set, the
+  lines before each counted in one pass over the starts). A
+  title or year is searched once in an occurrence, the title once more per byline and title occurrence in the title
+  quote's text up to the byline and once per run of a page before the quotes' page between its citation boxes: its
+  pattern is characters with only whitespace between them, whose leftmost match ends first. An ORCID-like span takes
+  a run of glued brackets whole from its start. A byline occurrence has as name lines the first line after it holding
+  a letter but in annotations and `and` that is no affiliation line, each line up to it classified once, and, per
+  title occurrence, at most one line between.
+  A reference heading is looked for once per byline occurrence and title span it is anchored to, in the lines before.
+  Stored values: names after `clean_name`, a published title after `clean_title`; a title or name equal to the
+  identified one but for case takes the identified casing, a name only when the identified one is no all-capitals copy
+  in its family or given part (an identified `Yaxin LI` leaves the candidate's `Yaxin Li`, which still counts as the
+  identified name, Byline attestation). Another version keeps title and year; the label is derived
+  from the families and the effective year. Audit: one `corrected` per changed field of title, authors, year and
+  citation label, and of a bibliography that existed, with its previous value and the PDF and page in the reason.
 
 """
 
+import functools
+import itertools
 import re
-import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_jsonable_python
+from rapidfuzz import fuzz
 
 from src import evidence
 from src.extraction import extraction_inputs as inputs
@@ -103,13 +329,70 @@ from . import review_manifest
 from . import review_model as model
 
 _VERIFIED = frozenset({"verified", "verified_normalized"})
-_MARK = "[0-9¹²³⁰⁴-⁹*†‡]"  # a digit, a superscript digit, *, dagger, double dagger
-_MARKERS = rf"(?:\s*{_MARK}+(?:\s*,\s*{_MARK}+)*)?"  # affiliation markers at an author span's boundary: "1,2", "*", "†"
-# between two authors: a comma, semicolon or & (an "and" or & may follow), "and" as a word, a line break (not after a
-# hyphen, a wrap), whitespace after a marker
-_SEPARATOR = rf"(?:\s*[,;&]\s*(?:(?:and|&)\s+)?|\s+and\s+|(?<!-)\s*\n\s*|(?<={_MARK})\s+)"
+_GLUING = "*†‡\N{ASTERISK OPERATOR}\N{LOW ASTERISK}✱"  # *, †, ‡ and the asterisk forms: the marker symbols a glued letter mark may precede
+_SYMBOLS = f"{_GLUING}⋆★☆§¶‖#⇑✉"  # the marker symbols (module notes)
+_MARK = f"[0-9¹²³⁰⁴-⁹{_SYMBOLS}]"  # a digit, a superscript digit or a marker symbol
+_MARKERS = rf"(?:\s*{_MARK}+(?:\s*,\s*{_MARK}+)*)?+"  # affiliation markers before an author span, taken whole: "1,2", "*", "†"
+_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")  # the letters a-z that can be affiliation markers
+_APART = ",;&·•"  # the separator characters between two authors: comma, semicolon, &, middle dot, bullet
+_INSIDE = r"(?<=[^\W\d_])·(?=[^\W\d_])"  # a middle dot between two letters stands in a name (Marcel·lí), separating no persons
+_BAR = r"[^\S\n]+\|[^\S\n]+"  # a vertical bar with whitespace on both sides on one line, a separator (`Kappa | Lambda`)
+# between two authors, taken whole: a separator character (an "and" or & may follow), "and" as a word, a line break
+# (not after a hyphen, a wrap), a spaced bar, whitespace after a marker symbol (tried last, so `Kappa¹ | Lambda` holds a bar)
+_BETWEEN = rf"\s*(?!{_INSIDE})[{_APART}]\s*(?:(?i:and|&)\s+)?|\s+(?i:and)\s+|(?<!-)\s*\n\s*|{_BAR}|(?<={_MARK})\s+"
+_SEPARATOR = rf"(?>{_BETWEEN})"  # taken whole; whitespace alone also separates the record's persons (`_attested`)
+_BY = re.compile(r"\s*(?:By|by|BY)\s+")  # a leading "By" before the first name, at the start of the byline's first line
+_EMAIL = r"(?<![\w.+-])[\w.+-]++@[\w-]++(?:\.[\w-]++)++"  # an e-mail address token, from a token's start: a scan stays linear
+_GRADES = r"(?:Member|Senior Member|Fellow|Life Fellow|Life Senior Member|Student Member|Graduate Student Member)"  # IEEE's grades
+_GRADE = rf"(?i:{_GRADES},\s*IEEE)"
+_DEGREE = r"(?:Ph\.D\.|PhD|M\.S\.|MS|M\.Sc\.|MSc|B\.S\.|BS|B\.Sc\.|BSc|M\.D\.|MD)(?![^\W\d_])"  # an academic degree, exactly these
+_ASCE = r"(?:(?:(?:S|A|Dist|Aff)\. ?)?M|F)\. ?ASCE(?![^\W\d_])"  # an ASCE grade, exactly these, a period also followed by a space
+_DIGITS = r"[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]"  # an ORCID: four hyphenated groups of four ASCII digits, the last may be X
+_ORCID = rf"\({_DIGITS}\)|\[{_DIGITS}\]"  # an ORCID in matching brackets, the one form admitted (`_malformed` judges its check)
+# four hyphenated digit groups, any script, with every bracket glued to them (`((0000-…)` holds two), bracketed or not; a
+# run of brackets is taken whole from its start, so a scan stays linear
+_ORCID_LIKE = re.compile(r"(?<![(\[{])[(\[{]*+(?<!\d)\d++(?:-\d++){3}[Xx]?[)\]}]*+")
+# after a name, like a marker run: an IEEE grade after a comma or in parentheses, a degree or an ASCE grade after a comma on
+# the name's line, an e-mail address, an ORCID; the annotations a line may open with, also below the byline (module notes)
+_NOTES = rf"\s*,\s*(?:{_GRADE}|\({_GRADE}\))|[^\S\n]*,[^\S\n]*(?:{_DEGREE}|{_ASCE})|\s*\({_GRADE}\)|[^\S\n]+{_EMAIL}|\s*(?:{_ORCID})"
+_ANNOTATION = rf"{_NOTES}|[^\S\n]+(?i:{_GRADES},[^\S\n]*IEEE)"  # and right after a name, an IEEE grade after whitespace on its line
+_DEGREES = re.compile(rf"[\s,]*{_DEGREE}(?:[\s,]+{_DEGREE})*[\s,]*")  # a line of degrees alone, no affiliation line: they bind to a name's line
 _GAP = r"(?: |(?<=\.))"  # between the words of a name, on one line: a space, or none after an initial's period
-_UNNAMED = re.compile(rf"\d|{_MARK}|[,;&]|\band\b", re.IGNORECASE)  # what no name part holds: a marker or a separator
+_UNNAMED = re.compile(rf"\d|{_MARK}|(?!{_INSIDE})[{_APART}|]|\band\b", re.IGNORECASE)  # what no name part holds: a marker or a separator
+_LETTER = re.compile(r"[^\W\d_]")
+_SIGN = re.compile(  # an affiliation sign of a line with its accents folded (module notes, Affiliation lines)
+    r"\d{3}|@|Univ|Institut|Depart|Dept|Laborat|Lab|School|College|Center|Centre|Facult|Research|Polytechn|Politecn"
+    r"|Hochschule|Academ|Akadem|Hospital|Clinic|GmbH|Inc\.|Ltd|Corporation|Company|ETH|Ecole"
+    r"|\b[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}\b"  # a whole UK postcode (SW7 2AZ, OX26ED, EC1A 1BB), never a capitals family with a marker
+)
+_COUNTRIES = frozenset(  # a place line's last part (module notes, Affiliation lines): the census's and the 50 largest research outputs'
+    {"China", "PR China", "P.R. China", "USA", "U.S.A.", "United States", "United States of America", "UK", "U.K.", "United Kingdom"}
+    | {"Germany", "Japan", "India", "Italy", "France", "Canada", "Australia", "Spain", "Korea", "South Korea", "Republic of Korea"}
+    | {"Brazil", "Russia", "Russian Federation", "Iran", "Netherlands", "The Netherlands", "Switzerland", "Turkey", "Turkiye", "Poland"}
+    | {"Sweden", "Taiwan", "Belgium", "Denmark", "Saudi Arabia", "Egypt", "Pakistan", "Portugal", "Austria", "Malaysia", "Mexico"}
+    | {"Israel", "Czech Republic", "Czechia", "Singapore", "Norway", "Indonesia", "Finland", "South Africa", "Greece", "Hong Kong"}
+    | {"Thailand", "New Zealand", "Ireland", "Argentina", "Chile", "Romania", "Nigeria", "Hungary", "Colombia", "Vietnam", "Ukraine"}
+    | {"Bangladesh", "Iraq", "Luxembourg"}
+)
+_HEADING = re.compile(  # a section heading at a line's start (module notes, Affiliation lines)
+    r"(?:[\divx]+[.)]?\s*)?(?:abstract|introduction|keywords|summary|references|bibliography|article\s+info|highlights|graphical\s+abstract)\b",
+    re.IGNORECASE,
+)
+_REFERENCES = re.compile(r"(?:[\divx]+[.)]?\s*)?(?:references|bibliography)\b", re.IGNORECASE)  # a reference heading (module notes, Anchor)
+_CONTINUED = re.compile(rf"(?:[{_APART}|]|\band)\s*$", re.IGNORECASE)  # a text ending with a separator or a bar: the author list goes on
+# a next line opening with a separator or a bar before a name, after the annotations opening it
+_OPENS = re.compile(rf"(?:{_NOTES})*+\s*(?:[{_APART}|]|and\b)[^\S\n]*[^\W\d_]", re.IGNORECASE)
+_BREAK = re.compile(rf"[{_APART}|]|\band\b", re.IGNORECASE)  # a separator or a bar, which ends a run of name words (module notes, Name lines)
+_SHAPED = re.compile(r"[^\W\d_]+(?:['.][^\W\d_]*)*")  # letters, apart at an apostrophe or a period: O'Neil, J., J.P., Jr.
+_PARTICLES = frozenset({"van", "von", "der", "den", "de", "del", "della", "da", "di", "du", "la", "le", "y", "bin", "ibn", "al"})
+_TO_CITE = re.compile(r"To cite this article:")  # at a line's start, opening Taylor & Francis's citation box (module notes)
+_TO_LINK = re.compile(r"To link to this article:")  # at a line's start, the line after that box
+_LEAD = re.compile(rf"\s*(?:{_BY.pattern})?{_MARKERS}\s*")  # what may stand before the first person: a leading "By" and markers
+# Layout view (module notes), calibrated on the cutover's title pages: an annotation line is at least 0.5 pt smaller than
+# the name font, or as large and the name font at least 1.3 times as heavy (CMBX10 570 / CMR10 345, Helvetica-Bold 740 /
+# Helvetica 520, NimbusRomNo9L-Medi 816 / -Regu 555); a gutter is a word gap of at least 1 em and 3 times every other gap
+# of the line (names 0.27-0.5 em apart, gutters 1.9-4.3 em); two rows within 0.5 pt of one baseline stand on one
+_SMALLER, _BOLDER, _GUTTER, _BIMODAL, _BASELINE = 0.5, 1.3, 1.0, 3.0, 0.5
 _FIELDS = ("title", "authors", "year", "citation_label")  # the bibliographic fields a metadata item decides together
 _FILLED = frozenset({"keep", "correct", "add", "remove"})
 _EXISTING = frozenset({"keep", "correct", "remove"})
@@ -130,6 +413,8 @@ _ACTIONS: Mapping[str, frozenset[str]] = {
 
 type _Data = dict[str, Any]
 type _Owner = schema.Work | schema.Resource
+type _Layouts = Mapping[str, Sequence[evidence.layout.PageLayout | None]]
+type _Seen = Mapping[str, Sequence[re.Match[str]]]  # the occurrences of the title and byline quotes in a page's text
 
 
 class _RefusalError(ValueError):
@@ -154,8 +439,10 @@ def _filed(project: store.Project, texts: Mapping[str, evidence.text.PageTexts],
 class _Quotes:
     """The candidate's quotes turned into locator data on the pages of the works they cite, collecting every refusal."""
 
-    def __init__(self, project: store.Project, texts: Mapping[str, evidence.text.PageTexts], candidate: model.Candidate, cites: str) -> None:
-        self.project, self.texts, self.candidate, self.cites = project, texts, candidate, cites
+    def __init__(
+        self, project: store.Project, texts: Mapping[str, evidence.text.PageTexts], layouts: _Layouts, candidate: model.Candidate, cites: str
+    ) -> None:
+        self.project, self.texts, self.layouts, self.candidate, self.cites = project, texts, layouts, candidate, cites
         self.reasons: list[str] = []
         self.used: set[str] = set()
 
@@ -415,14 +702,26 @@ def _add(data: _Data, item: model.Item, value: _Data, quotes: _Quotes, new_id: s
 
 
 def _fold(text: str, *, title: bool = False, accents: bool = False) -> str:
-    """Return a name (a title) cleaned as stored, quote-normalized and case-folded; with `accents`, also without accents."""
-    folded = evidence.quotes.normalize((typography.clean_title if title else typography.clean_name)(text)).casefold()
-    return "".join(char for char in unicodedata.normalize("NFKD", folded) if not unicodedata.combining(char)) if accents else folded
+    """Return a name (a title) cleaned as stored, quote-normalized and case-folded line by line; with `accents`, also without accents."""
+    clean = typography.clean_title if title else typography.clean_name
+    folded = "\n".join(evidence.quotes.normalize(clean(line)) for line in text.split("\n"))
+    return (typography.fold_accents(folded) if accents else folded).casefold()
+
+
+def _printed(line: str) -> str:
+    """Return a byline line folded as a name without accents, a lowercase letter printed with or beside an accent upper case."""
+    text = evidence.quotes.normalize(typography.clean_name(line))
+    parts = [typography.fold_accents(char) for char in text]  # an accented letter folds to its base, an accent to nothing
+    shown = "".join(
+        char.upper() if char.islower() and (part != char or (char.isascii() and "" in parts[max(index - 1, 0) : index + 2])) else char
+        for index, (char, part) in enumerate(zip(text, parts, strict=True))
+    )
+    return "".join(char if char.isascii() else char.casefold() for char in typography.fold_accents(shown))
 
 
 def _literal(text: str) -> str:
-    """Return the pattern of a folded name part: its characters, a hyphen also wrapped at a line end or printed as a space."""
-    return "".join(r"(?:-\n?| )" if char == "-" else re.escape(char) for char in text)
+    """Return the pattern of a folded name part: an ASCII letter in either case, else as folded, a hyphen also wrapped or a space."""
+    return "".join(r"(?:-\n?| )" if char == "-" else f"[{char}{char.upper()}]" if char in _LETTERS else re.escape(char) for char in text)
 
 
 def _given(word: str, *, loose: bool) -> str:
@@ -431,7 +730,7 @@ def _given(word: str, *, loose: bool) -> str:
         return _literal(word)
     rest = r"(?:[^\W\d_]*(?![^\W\d_]))?\.?"  # after an initial's letter: the rest of a whole word or nothing, then a period or not
     patterns = [
-        rf"{re.escape(part[0])}{rest}" if re.fullmatch(r"[^\W\d_]\.?", part) else rf"(?:{_literal(part)}|{re.escape(part[0])}\.?)"
+        rf"{_literal(part[0])}{rest}" if re.fullmatch(r"[^\W\d_]\.?", part) else rf"(?:{_literal(part)}|{_literal(part[0])}\.?)"
         for part in re.split(r"-|(?<=\.)(?!$)", word)  # parts apart at a hyphen or after a period: "Jean-Pierre", "J.-P.", "J.P."
         if part
     ]
@@ -439,19 +738,164 @@ def _given(word: str, *, loose: bool) -> str:
 
 
 def _person(family: str, given: str | None, *, loose: bool) -> str:
-    """Return the pattern of a name printed on one line `given family` or `family, given` (`loose` as for `_given`)."""
-    surname = _literal(_fold(family, accents=loose))
+    """Return the alternatives of a name printed `given family`, also wrapped once (module notes), or `family, given` (`loose` as for `_given`)."""
+    surname = _literal(_fold(family, accents=True))
     if given is None:
         return surname
-    first = _GAP.join(_given(word, loose=loose) for word in _fold(given, accents=loose).split())
-    return rf"(?:{first}{_GAP}{surname}|{surname} ?, ?{first})"
+    words = [_given(word, loose=loose) for word in _fold(given, accents=True).split()]
+    # a line break between two of its words, the printed lines judged by `_wrapped`
+    wraps = (f"{_GAP.join(words[:index])}\n{_GAP.join([*words[index:], surname])}" for index in range(1, len(words) + 1))
+    return "|".join([_GAP.join([*words, surname]), *wraps, rf"{surname} ?, ?{_GAP.join(words)}"])
 
 
-def _attested(people: Sequence[Sequence[tuple[str, str | None]]], text: str, *, loose: bool) -> bool:
-    """Whether a byline text is exactly the people in order, each one of its (family, given) splits, with separators and markers."""
-    spans = ["(?:" + "|".join(_person(family, given, loose=loose) for family, given in splits) + ")" for splits in people]
-    folded = "\n".join(_fold(line, accents=loose) for line in text.splitlines())  # line by line: a line break separates
-    return re.fullmatch(r"\s*" + _SEPARATOR.join(rf"{_MARKERS}\s*{span}{_MARKERS}" for span in spans) + r"\s*", folded) is not None
+def _wider(family: str, given: str | None) -> str:
+    """Return the wider loose alternatives of a name, also wrapped once, "" without a given word once folded (module notes).
+
+    The printed given part is the first given word (as for loose `_given`) followed only by initials, or a single name word
+    (`_SHAPED`, `M'Barek`) starting with that word's letter; `given family` or `family, given` as for `_person`.
+    """
+    words = _fold(given or "", accents=True).split()
+    if not words:  # no given name, or one of accents alone
+        return ""
+    initial = r"[^\W\d_]\.?(?![^\W\d_])"
+    initials, word = rf"(?:(?:-\n?|{_GAP}){initial})*", _given(words[0], loose=True)
+    first = rf"(?:{word}{initials}|(?={_literal(words[0][0])})(?>{_SHAPED.pattern}))"
+    surname = _literal(_fold(family, accents=True))
+    # wrapped before the family or before an initial, the printed lines judged by `_wrapped`
+    return rf"{first}(?:{_GAP}|\n){surname}|{word}{initials}\n{initial}{initials}{_GAP}{surname}|{surname} ?, ?{first}"
+
+
+def _trailing(letters: frozenset[str]) -> str:
+    """Return the pattern of the markers after an author span, taken whole: annotations, symbols and letter marks (module notes)."""
+    evidenced = "".join(sorted(letters & _LETTERS))
+    # apart from the name it follows, any lowercase letter (no letter of the name) before a separator, a spaced bar, a line
+    # end, a marker symbol or "and", never before a name word ("Costa e Silva")
+    before = rf"(?=\s*(?:[{_APART}\n]|$|{_MARK})|\s+(?i:and)\s|{_BAR})"
+    spaced = f"[a-z]{before}"
+    # glued to it, a letter the page prints as a mark before a comma, ;, &, a line end, a (superscript) digit, *, †, ‡, an asterisk
+    # form or "and"
+    glued = rf"[{evidenced}](?=\s*(?:[,;&\n0-9¹²³⁰⁴-⁹{_GLUING}]|$)|\s+(?i:and)\s)" if evidenced else "(?!)"
+    # right after a marker symbol, such letters alone or as a comma list, before what may follow a letter apart ("†b,c")
+    labels = rf"(?<=[{_SYMBOLS}])[{evidenced}](?:,[{evidenced}])*+{before}" if evidenced else "(?!)"
+    mark = rf"{_MARK}+(?![^\W\d_])"  # marker symbols glued to a letter start the next name
+    # an annotation first, since a letter or digit mark could take the start of an address ("Kappa a@x.org"); a comma glued
+    # to marker symbols opens a run too ("Allen,1, 2"), their token taken whole, so "Kappa,12Mia" leaves "12" leading "Mia"
+    first = rf"{_ANNOTATION}|\s*{_MARK}+|,{_MARK}++(?![^\W\d_])|\s+{spaced}|{glued}"
+    return rf"(?:(?:{first})(?:{_ANNOTATION}|\s*,\s*(?:{mark}|{spaced})|\s*{mark}|{labels})*+)?+"
+
+
+def _wrapped(person: str, whole: str) -> bool:
+    """Whether a person's printed text holds no name wrap or one as admitted (module notes, Byline attestation).
+
+    A name wrap, a line break not after a hyphen, is the person's only line break, after one printed word or an initial,
+    and neither of its two lines is on its own the name of an identified author (`whole`, the pattern of such a name).
+    """
+    if not re.search(r"(?<!-)\n", person):  # no name wrap: at most a compound wrapped at its hyphen
+        return True
+    above, _, below = person.partition("\n")
+    alone = len(above.split()) == 1 or re.search(r"(?<![^\W\d_])[^\W\d_]\.?$", above) is not None  # one word, or ending with an initial
+    return "\n" not in below and alone and not any(re.fullmatch(whole, line) for line in (above, below))
+
+
+def _affiliation(line: str) -> bool:
+    """Whether a byline line that holds no person of the byline is an affiliation line (module notes): a sign, no heading."""
+    folded = re.sub(_EMAIL, " ", typography.fold_accents(line))  # an e-mail address is no sign: "Lena Lambda lambda@x.org" is a person
+    *parts, place = (part.strip() for part in folded.split(","))  # a place line: single words before a country, or the country alone
+    placed = bool({place, place.removesuffix(".")} & _COUNTRIES) and all(len(part.split()) == 1 for part in parts)
+    signed = _SIGN.search(folded) is not None or placed
+    return not (_HEADING.match(folded) or _DEGREES.fullmatch(folded)) and (len(folded.split()) <= 1 or not _LETTER.search(folded) or signed)
+
+
+def _word(token: str) -> bool:
+    """Whether a token is a name word (module notes, Name lines): each part apart at a hyphen a particle or capitalized."""
+    parts = [part for part in token.split("-") if part]
+    return bool(parts) and all(
+        part in _PARTICLES
+        or (_SHAPED.fullmatch(part) and part[0].isupper() and (part[1:2].islower() or part[1:2] == "'" or (len(part) > 1 and part.isupper())))
+        for part in parts
+    )
+
+
+def _named(line: str) -> bool:
+    """Whether a line continues an author run, a name line (module notes, Name lines): name words alone, two of them in a row."""
+    folded = typography.fold_accents(line)
+    dropped = re.sub(rf"{_NOTES}|{_MARK}(?![^\W\d_])", " ", folded)  # annotations and markers, not one before a letter
+    runs = [run.split() for run in _BREAK.split(dropped)]
+    named = all(map(_word, itertools.chain.from_iterable(runs))) and any(len(run) > 1 for run in runs)
+    return named and not (_affiliation(line) or _HEADING.match(folded))
+
+
+def _attested(  # noqa: PLR0913 - the people, the text and what reads them
+    people: Sequence[Sequence[tuple[str, str | None]]], text: str, *, loose: bool, letters: frozenset[str], spaced: bool, authors: Sequence[str]
+) -> bool:
+    """Whether a byline text is exactly the people in order, each one of its (family, given) splits, with separators and markers.
+
+    `letters` are the page's affiliation letters (`typography.affiliation_letters`), the only letters taken as markers
+    glued to a name; `spaced` says the people are the record's author list (their displays equal to its `authors`), whose
+    whole names fix where each person starts and ends, which lets whitespace alone separate two persons with a given name.
+    With `loose`, a person tries its wider forms (`_wider`) first, bounded by a lookahead over its markers to a separator
+    or the end and refused after whitespace alone (a captured group the person's guard reads), then its given words.
+    A person's printed text is judged by `_wrapped` against `authors`, the record's display names.
+    A text that is not the names as a whole has each line classified once (module notes): a line holding a person of the
+    byline is kept, an affiliation line dropped as an empty line, which no name crosses, and any other line refuses; the
+    text must start and end with a kept line, and the kept lines alone must be the people in order. Persons, separators
+    and marker runs are matched whole, so no match backtracks into the ways of reading the text before it.
+    """
+    if _malformed(text):  # an ORCID-like span other than a valid bracketed ORCID is no annotation: text no person nor mark consumes
+        return False
+    trailing = _trailing(letters)
+    bound = rf"(?={trailing}(?:{_BETWEEN}|\s*$))"  # after a person its markers, then a separator (not whitespace alone) or the end
+    whole = "|".join(_GAP.join(map(_literal, _fold(name, accents=True).split())) for name in authors) or "(?!)"  # an identified author's name
+
+    def person(splits: Sequence[tuple[str, str | None]], guard: str = "") -> str:  # one split whole, a bounded wider form tried first
+        wider = "|".join(filter(None, (_wider(family, given) for family, given in splits))) if loose else ""
+        today = "|".join(_person(family, given, loose=loose) for family, given in splits)
+        return f"(?>{guard}(?:{wider}){bound}|{today})" if wider else f"(?>{today})"
+
+    given = [spaced and any(name is not None for _, name in splits) for splits in people]  # whitespace alone separates two such persons
+    body = "".join(  # whitespace alone captured, so the guard refuses a wider form of the person after it; each person captured
+        rf"(?>{_BETWEEN}|(?P<alone{index}>[^\S\n]+)){_MARKERS}\s*(?P<person{index}>{person(splits, f'(?(alone{index})(?!))')}){trailing}"
+        if index and given[index - 1] and given[index]
+        else rf"{_SEPARATOR if index else ''}{_MARKERS}\s*(?P<person{index}>{person(splits)}){trailing}"
+        for index, splits in enumerate(people)
+    )
+    names = re.compile(rf"\s*(?:{_BY.pattern})?{body}\s*")  # a leading "By" may open the text
+
+    def exactly(byline: str) -> bool:  # the people in order, each wrapped as admitted if at all
+        found = names.fullmatch(byline)
+        return found is not None and all(_wrapped(found[f"person{index}"], whole) for index in range(len(people)))
+
+    raw = text.split("\n")
+    lines = [_printed(line) for line in raw]  # line by line: a line break separates
+    joined = "\n".join(lines)
+    if exactly(joined):
+        return True
+    persons = "|".join(map(person, people))
+    named = re.compile(rf"(?<![^\W\d_])(?:{persons}){trailing}(?![^\W\d_])")  # a person of the byline on the line
+    # a person wrapped at a line break not after a hyphen as admitted holds both of its lines, looked for at every start, the
+    # lines counted in one pass over the starts in order
+    wrapped, row, offset = set[int](), 0, 0
+    for found in re.finditer(rf"(?=(?<![^\W\d_])({persons}){trailing}(?![^\W\d_]))", joined):
+        if re.search(r"(?<!-)\n", found[1]) and _wrapped(found[1], whole):
+            row, offset = row + joined.count("\n", offset, found.start()), found.start()
+            wrapped |= {row, row + 1}
+    kept = [line if index in wrapped or named.search(line) else "" for index, line in enumerate(lines)]
+    if any(not line and not _affiliation(original) for original, line in zip(raw, kept, strict=True)):
+        return False
+    return bool(kept[0] and kept[-1]) and exactly("\n".join(kept))
+
+
+def _malformed(text: str) -> bool:
+    """Whether the text holds an ORCID-like span that is no bracketed ASCII ORCID valid under ISO 7064 Mod 11-2 (module notes)."""
+    for found in _ORCID_LIKE.finditer(text):
+        if not re.fullmatch(_ORCID, found[0]):  # unmatched, doubled or no brackets, another digit script, a digit too many or too few
+            return True
+        digits, total = found[0][1:-1].replace("-", ""), 0
+        for digit in digits[:-1]:
+            total = (total + int(digit)) * 2
+        if digits[-1] != "0123456789X"[(12 - total % 11) % 11]:  # the check character, 10 written as X
+            return True
+    return False
 
 
 def _lines(text: str) -> str:
@@ -460,25 +904,347 @@ def _lines(text: str) -> str:
 
 
 def _occurrences(quote: str, page: str) -> list[re.Match[str]]:
-    """Return every bounded occurrence of a verified quote in the page's text, line breaks kept and wraps joined (module notes)."""
+    """Return every bounded occurrence of a verified quote in the page's text, overlapping ones too (module notes)."""
     text = _lines(page)
     found: dict[tuple[int, int], re.Match[str]] = {}
     for form in (quote, quote.replace("- ", "-\n")):  # a page's wrap the quote keeps as a hyphen and a space joins too
         words = r"\s+".join(map(re.escape, _lines(form).split()))
-        found |= {match.span(): match for match in re.finditer(rf"(?<!\w){words}(?!\w)", text)}
+        bounded, starts = re.compile(rf"(?<!\w){words}(?!\w)"), re.finditer(rf"(?=(?<!\w){words}(?!\w))", text)  # at every start
+        found |= {match.span(): match for start in starts if (match := bounded.match(text, start.start()))}
     return list(found.values())
 
 
-def _inside(pattern: str, occurrence: re.Match[str], folded: str) -> bool:
-    """Whether a fixed-length pattern matches in the folded text of an occurrence, its lookarounds seeing the page's text around it."""
-    before = occurrence.string[: occurrence.start()]
-    found = re.compile(pattern).search(before + folded + occurrence.string[occurrence.end() :], len(before))  # the first match ends first
-    return found is not None and found.end() <= len(before) + len(folded)
+def _referenced(text: str, end: int) -> bool:
+    """Whether a line of the text that starts before `end` is a reference heading, accents folded (module notes, Anchor)."""
+    return any(_REFERENCES.match(typography.fold_accents(line)) for line in text[:end].split("\n"))
+
+
+def _outside(found: re.Match[str], titles: Sequence[re.Match[str]] | None, span: str) -> list[str]:
+    """Return the reasons a byline occurrence is no whole author run right below a title span after no reference heading.
+
+    `titles` are the occurrences of the title quote, None for another version; `span` is the title's pattern. An
+    occurrence reaching into a citation box is none (counted, it refuses and is never uncounted), a title span on a line
+    of a box anchors nothing, and a reference heading before every title span the byline is anchored to refuses the
+    title as well (module notes, Title block, Anchor, Name lines).
+    """
+    text, start, end = found.string, found.start(), found.end()
+    rows, row, last = text.split("\n"), text.count("\n", 0, start), (text + "\n").index("\n", end)
+    led = text.rfind("\n", 0, start) + 1  # the start of the byline's first line, where a leading "By" may stand alone before it
+    by, boxed = _BY.fullmatch(text, led, start) is not None, _boxed(text)
+    if _in_box(found, boxed):  # its first line outside every box (`_counted`), a later one inside; the view never edits a box's first line
+        return ["byline_not_attested: the byline quote reaches into a citation box"]
+
+    def between(title: re.Match[str]) -> tuple[list[str], bool] | None:  # the non-blank lines between a title span above the byline and it
+        cut = text[title.start() : start].rstrip(" ")  # the title quote's text up to the byline, none for one after it; spaces stay the page's
+        folded = _fold(cut, title=True, accents=True)
+        stop = _inside(span, text, title.start(), title.start() + len(cut), folded)
+        tail = "" if stop is None else folded[stop.end() - title.start() :]  # from the title span's end to the byline
+        lines = [line for line in rows[row - tail.count("\n") + 1 : row] if line.strip()]
+        edge = not ((_LETTER.search(tail.rpartition("\n")[2]) and not by) or _CONTINUED.search(tail))  # no letter before it on its line
+        if stop is None or _in_box(stop, boxed) or len(lines) > 1 or not edge:  # in a box, or not on its last line or one of the next two
+            return None
+        return lines, _referenced(stop.string, stop.start())  # and whether a reference heading precedes the span
+
+    spans: list[tuple[list[str], bool]]  # per title span the byline is anchored to: the non-blank lines between them, a reference heading before it
+    if titles is None:  # another version, no title quote: no letter before it on its line nor "By" opening it, no separator ending the text before it
+        spans = [] if _LETTER.search(text, led, start) or _BY.match(text, start) or _CONTINUED.search(text, 0, start) else [([], False)]
+    else:
+        spans = [anchor for anchor in map(between, titles) if anchor is not None]
+    rest = re.sub(_ANNOTATION, "", text[end:last])  # the rest of its last line, after its last name an annotation like a marker run
+    # the first line after it holding a letter but in annotations and "and" (lines of annotations, marks or separators alone
+    # skipped), and the first such line that is no affiliation line, the line the checks judge (module notes, Title block)
+    below = (line for line in rows[text.count("\n", 0, end) + 1 :] if _LETTER.search(_BREAK.sub("", re.sub(_NOTES, "", line))))
+    first = next(below, "")
+    after = next((line for line in itertools.chain([first], below) if not _affiliation(line)), "")
+    malformed = _malformed(text[led:start]) or _malformed(text[end:last])  # an ORCID-like span beside it on its first or last line
+    edges = _LETTER.search(rest) or malformed or _CONTINUED.search(text, start, last) or _OPENS.match(first) or _OPENS.match(after)
+    if not spans or edges:
+        return ["byline_not_attested: the byline quote is no whole author run right below the title"]
+    if _referenced(text, start):  # also before the title spans it is anchored to, which stand above it
+        title = ["title_not_attested: a section heading precedes the title block"] if all(headed for _, headed in spans) else []
+        return [*title, "byline_not_attested: a section heading precedes the title block"]
+    continued = _named(after) or all(any(map(_named, lines)) for lines, _ in spans)
+    return ["byline_not_attested: a name line continues the author run"] if continued else []
+
+
+def _inside(pattern: str, text: str, start: int, end: int, folded: str) -> re.Match[str] | None:
+    """Return a pattern's match within `folded`, the folded text[start:end], its lookarounds seeing the text around it.
+
+    The match is on the text with `folded` in place of text[start:end]; None without such a match. The pattern is
+    characters with only whitespace between them, so its leftmost match ends first and one search decides.
+    """
+    found = re.compile(pattern).search(text[:start] + folded + text[end:], start)
+    return found if found is not None and found.end() <= start + len(folded) else None
+
+
+def _title(title: str, identified: str, occurrences: Sequence[re.Match[str]] | None, span: str, earlier: Sequence[str]) -> str:
+    """Return why a published title is not attested at its quote, or "" (module notes, `title_not_attested`, Anchor, Title block).
+
+    `title` is folded as a title, `identified` is the record's title, `occurrences` are those of the verified title quote
+    (None when it is not verified, refused as such), each of which must hold the title span, one that counts (`_free`)
+    on no line of a citation box (`_in_box`), `span` is the title's pattern and `earlier` are the page texts before the
+    quotes' page, none of which may print the title outside a citation box (a span across one prints none).
+    """
+    if fuzz.partial_ratio(" ".join(title.split()), " ".join(_fold(identified, title=True, accents=True).split())) < identify.PDF_TITLE_SIMILARITY:
+        return "the title is not this work's identified title"
+    if occurrences is not None:
+        stops = [_inside(span, found.string, *found.span(), _fold(found[0], title=True, accents=True)) for found in occurrences]
+        if not stops or None in stops:
+            return "the whole title is no bounded span of the page's text at the title quote"
+        boxed = _boxed(occurrences[0].string)
+        if not any(stop is not None and _free(found, boxed) and not _in_box(stop, boxed) for found, stop in zip(occurrences, stops, strict=True)):
+            return "the title stands only in a citation box at the title quote"
+    runs = ((number, run) for number, page in enumerate(earlier, 1) for run in _unboxed(_lines(page)))  # each searched alone
+    printed = next((number for number, run in runs if re.search(span, _fold(run, title=True, accents=True))), 0)
+    return f"page {printed} before it prints the title; the title block is on the first page that prints it" if printed else ""
+
+
+def _spaced(title: str) -> str:
+    """Return the pattern of a folded title, its whitespace as the module notes say (`title_not_attested`)."""
+    chars = [("", False)] + [(char, title[index - 1 : index].isspace()) for index, char in enumerate(title) if not char.isspace()]
+    return "".join(  # each character after the gap from the one before: none before the first
+        ("" if not before else r"\s*" if not (before.isalnum() and char.isalnum()) else r"\s+" if spaced else r"(?:\s*\n\s*)?") + re.escape(char)
+        for (before, _), (char, spaced) in itertools.pairwise(chars)
+    )
 
 
 def _each(occurrences: Sequence[re.Match[str]], holds: Callable[[re.Match[str]], bool]) -> bool:
     """Whether a test holds at every occurrence of a quote in the page's text, of which there is at least one."""
     return bool(occurrences) and all(holds(occurrence) for occurrence in occurrences)
+
+
+def _boxed(text: str) -> set[int]:
+    """Return the indices of the lines of a page's joined text that stand in a citation box (module notes).
+
+    A `To cite this article:` paragraph runs from such a line to the first blank line or `To link to this article:`
+    line, else to the page's end.
+    """
+    rows, boxed, opened = text.split("\n"), set[int](), None
+    for index, line in enumerate(rows):
+        if opened is not None and (not line.strip() or _TO_LINK.match(line)):
+            boxed.update(range(opened, index))
+            opened = None
+        if opened is None and _TO_CITE.match(line):
+            opened = index
+    return boxed | set(range(len(rows) if opened is None else opened, len(rows)))
+
+
+def _unboxed(text: str) -> list[str]:
+    """Return the runs of a page's joined text outside its citation boxes, each box a barrier no title span crosses (module notes, Title block)."""
+    boxed = _boxed(text)
+    runs = itertools.groupby(enumerate(text.split("\n")), lambda row: row[0] in boxed)
+    return ["\n".join(line for _, line in run) for inside, run in runs if not inside]
+
+
+def _free(found: re.Match[str], boxed: set[int]) -> bool:
+    """Whether an occurrence of a quote in the page's text counts: its first line stands in no citation box (`_boxed`)."""
+    return found.string.count("\n", 0, found.start()) not in boxed
+
+
+def _in_box(found: re.Match[str], boxed: set[int]) -> bool:
+    """Whether a span of a text with the page's lines starts or ends on a line of a citation box (`_boxed`) or crosses one."""
+    first = found.string.count("\n", 0, found.start())
+    return not boxed.isdisjoint(range(first, first + found[0].count("\n") + 1))
+
+
+def _counted(seen: _Seen) -> tuple[list[re.Match[str]], list[re.Match[str]] | None]:
+    """Return the byline occurrences that must attest and the title occurrences that may anchor them: none in a citation box.
+
+    An occurrence counts when its first line stands in no citation box (`_free`), a title occurrence anchoring only
+    through a title span on none of its lines (`_outside`); the title occurrences are None for another version.
+    """
+    bylines, titles = seen.get("byline", []), seen.get("title")
+    boxed = _boxed(next((found.string for found in [*bylines, *(titles or [])]), ""))
+    return [found for found in bylines if _free(found, boxed)], None if titles is None else [found for found in titles if _free(found, boxed)]
+
+
+def _boundary(row: str) -> bool:
+    """Whether a line of the page's joined text bounds the layout view: a reference heading or a citation box's first or last line."""
+    return bool(_REFERENCES.match(typography.fold_accents(row)) or _TO_CITE.match(row) or _TO_LINK.match(row))
+
+
+def _annotation(row: str, line: evidence.layout.Line | None, name: evidence.layout.Font) -> bool:
+    """Whether a line of the page's joined text is an annotation line beside the name font (module notes, Layout view).
+
+    Its font is smaller by `_SMALLER` pt at least, or as large and lighter than a bold name font, and none of its words
+    with a letter is set in the name font (its size and font name); a line without layout and a boundary line are none.
+    """
+    if line is None or line.font is None or _boundary(row):
+        return False
+    font, words = line.font, zip(line.words, row.split(), strict=True)
+    lighter = font.size == name.size and font.weight > 0 and name.weight >= _BOLDER * font.weight
+    named = any((word.font.size, word.font.name) == (name.size, name.name) for word, token in words if _LETTER.search(token))
+    return (font.size <= name.size - _SMALLER or lighter) and not named
+
+
+def _gutters(words: Sequence[evidence.layout.Word], size: float) -> list[int]:
+    """Return the indices of the words a gutter follows: gaps of at least `_GUTTER` em and `_BIMODAL` times every other one, else none."""
+    gaps = [right.box[0] - left.box[2] for left, right in itertools.pairwise(words)]
+    wide = [index for index, gap in enumerate(gaps) if gap >= _GUTTER * size]
+    ordinary = [gap for index, gap in enumerate(gaps) if index not in wide]
+    if not wide or not ordinary or min(gaps) < 0 or min(gaps[index] for index in wide) < _BIMODAL * max(ordinary):
+        return []
+    return wide
+
+
+def _laid(layout: evidence.layout.PageLayout, rows: Sequence[str]) -> list[evidence.layout.Line | None]:
+    """Return the layout line of each line of the page's joined text (`_lines`), None for one joined from several or reworded."""
+    raw = layout.text.splitlines()
+    groups: list[list[int]] = []
+    for index, line in enumerate(raw):  # a raw line joins the one before it where `_lines` joins a wrap
+        if groups and "\n" not in evidence.quotes.join_wraps(f"{raw[index - 1]}\n{line}"):
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+    if len(groups) != len(rows) or len(raw) != len(layout.lines):
+        return [None] * len(rows)
+    found = [layout.lines[group[0]] if len(group) == 1 else None for group in groups]
+    return [line if line is not None and len(line.words) == len(row.split()) else None for line, row in zip(found, rows, strict=True)]
+
+
+def _crossed(lines: Sequence[evidence.layout.Line | None]) -> bool:
+    """Whether lines in text order cannot be read in that order (module notes, Layout view).
+
+    So when one has no layout or baseline, or two stand on one baseline (within `_BASELINE` pt) with the later starting
+    left of the earlier's right edge.
+    """
+    placed = [(line.baseline, line.box) for line in lines if line is not None and line.baseline is not None and line.box is not None]
+    pairs = itertools.combinations(placed, 2)  # each earlier line with each later one
+    return len(placed) != len(lines) or any(abs(one - other) <= _BASELINE and later[0] < earlier[2] for (one, earlier), (other, later) in pairs)
+
+
+def _region(found: re.Match[str], lines: Sequence[evidence.layout.Line | None], offsets: Sequence[int], titled: set[int]) -> dict[range, str] | None:
+    """Return the edits of the layout view at a byline occurrence, by the span of the page's text they replace (module notes).
+
+    None when the name font cannot be established (no letter after the leading markers or `By`, or no layout of its
+    word), when a line the view would drop holds an ORCID-like span other than a valid ORCID (`_malformed`), or when
+    the rows of the occurrence it keeps holding a letter cannot be read in text order (`_crossed`). `lines` are the
+    layout lines of the text's lines, `offsets` their starts in it, `titled` the lines a title occurrence touches, never
+    edited.
+    """
+    text, (start, end) = found.string, found.span()
+    rows = text.split("\n")
+    first, last = text.count("\n", 0, start), text.count("\n", 0, end)
+    opened = _LEAD.match(found[0])
+    letter = _LETTER.search(text, start + (opened.end() if opened else 0), end)  # the first quoted person's first letter
+    if letter is None:
+        return None
+    head = text.count("\n", 0, letter.start())
+    lead, line = rows[head].count(" ", 0, letter.start() - offsets[head]), lines[head]  # its word on its line
+    if line is None or lead >= len(line.words):
+        return None
+    name = line.words[lead].font  # the name font
+
+    def droppable(row: int) -> bool:  # an annotation line no title occurrence touches
+        return row not in titled and _annotation(rows[row], lines[row], name)
+
+    region = list(range(first, last + 1))  # the occurrence's lines and the annotation lines right after it
+    while region[-1] + 1 < len(rows) and droppable(region[-1] + 1):
+        region.append(region[-1] + 1)
+    dropped = [row for row in region[1:] if droppable(row)]
+    kept = [lines[row] for row in range(first, last + 1) if row not in dropped and _LETTER.search(rows[row])]
+    if any(_malformed(rows[row]) for row in dropped) or _crossed(kept):
+        return None
+    edits = {range(offsets[row] - 1, offsets[row] + len(rows[row])): "" for row in dropped}
+    for row in range(head, last + 1):  # (b) a gutter between two words of the occurrence on a name-font line
+        line = lines[row]
+        if line is None or line.font != name or row in titled or _boundary(rows[row]):
+            continue
+        tokens = rows[row].split(" ")
+        low = lead if row == head else 0
+        high = rows[row].count(" ", 0, end - offsets[row] - 1) if row == last else len(tokens) - 1
+        for index in (low + gap for gap in _gutters(line.words[low : high + 1], name.size)):
+            if tokens[index][-1] in f"{_APART}|" or tokens[index + 1][0] in f"{_APART}|" or tokens[index + 1].casefold() == "and":
+                continue  # a separator already stands there
+            spot = offsets[row] + sum(len(token) + 1 for token in tokens[: index + 1]) - 1
+            edits[range(spot, spot + 1)] = ", "
+    return edits
+
+
+def _edited(text: str, start: int, end: int, edits: Sequence[tuple[range, str]]) -> str | None:
+    """Return text[start:end] with the edits inside it made, None when one reaches over its edge."""
+    parts, at = [], start
+    for span, replacement in edits:
+        if span.start < end and span.stop > start:
+            if span.start <= start and span.stop >= end and not replacement:  # removed whole
+                return ""
+            if span.start < start or span.stop > end:
+                return None
+            parts += [text[at : span.start], replacement]
+            at = span.stop
+    return "".join([*parts, text[at:end]])
+
+
+def _titled(found: re.Match[str], span: str) -> range:
+    """Return the lines of the page's text where the title stands in a title quote's occurrence, all its lines without it."""
+    first, folded = found.string.count("\n", 0, found.start()), _fold(found[0], title=True, accents=True)
+    stop = _inside(span, found.string, *found.span(), folded)  # folding keeps the lines, so its line breaks count them
+    return range(first, first + (folded if stop is None else folded[: stop.end() - found.start()]).count("\n") + 1)
+
+
+def _view(layout: evidence.layout.PageLayout | None, page: str, seen: _Seen, span: str) -> dict[str, list[re.Match[str]]] | None:
+    """Return the occurrences of the title and byline quotes on the layout view of the page, None without one (module notes).
+
+    The view is T(page), the page's joined text with the edits of every byline occurrence that must attest. Each byline
+    occurrence that must attest and each title occurrence maps to its image in T(page): its own text with the edits
+    inside it, which must be nonempty and meet no edit across its edges, so no occurrence is lost and nothing is joined
+    that the edits did not join. `span` is the title's pattern: T never edits a line where the title stands.
+    """
+    bylines, _ = _counted(seen)
+    if layout is None or layout.text != page or not bylines:
+        return None
+    text = bylines[0].string
+    rows = text.split("\n")
+    offsets = list(itertools.accumulate((len(row) + 1 for row in rows[:-1]), initial=0))
+    titled = {row for found in seen.get("title", []) for row in _titled(found, span)}
+    lines, edits = _laid(layout, rows), dict[range, str]()
+    for found in bylines:
+        made = _region(found, lines, offsets, titled)
+        if made is None:
+            return None
+        edits |= made
+    ordered = sorted(edits.items(), key=lambda edit: (edit[0].start, edit[0].stop))
+    if any(before.stop > after.start for (before, _), (after, _) in itertools.pairwise(ordered)):
+        return None
+    viewed = _edited(text, 0, len(text), ordered) or ""
+    views: dict[str, list[re.Match[str]]] = {}
+    for name in [name for name in ("title", "byline") if name in seen]:
+        views[name] = []
+        for found in bylines if name == "byline" else seen[name]:
+            image = _edited(text, *found.span(), ordered)  # None for an edit across its edge, "" for an occurrence removed whole
+            moved = found.start() + sum(len(replacement) - len(edit) for edit, replacement in ordered if edit.stop <= found.start())
+            mapped = re.compile(re.escape(image)).match(viewed, moved) if image else None
+            if mapped is None:
+                return None
+            views[name].append(mapped)
+    return views
+
+
+def _byline(  # noqa: PLR0913 - the occurrences and what the byline is judged against
+    seen: _Seen,
+    *,
+    span: str,
+    people: Sequence[Sequence[tuple[str, str | None]]],
+    letters: frozenset[str],
+    kept: bool,
+    listed: bool,
+    identified: Sequence[Sequence[tuple[str, str | None]]] | None,
+    authors: Sequence[str],
+) -> list[str]:
+    """Return the byline's reasons at the occurrences of the title and byline quotes (module notes).
+
+    `identified` are the record's names whose loose attestation refuses replacing them, None where that does not apply;
+    `authors` are the record's display names, which no line of a name wrap is on its own (`_wrapped`).
+    """
+    bylines, titles = _counted(seen)  # titles None for another version, which takes no title quote (or an unverified one)
+    if outside := next(filter(None, (_outside(occurrence, titles, span) for occurrence in bylines)), []):
+        return outside
+    attested = functools.partial(_attested, letters=letters, authors=authors)
+    if not _each(bylines, lambda occurrence: attested(people, occurrence[0], loose=kept, spaced=listed)):
+        return ["byline_not_attested: the page's text at the byline quote is not exactly these names in order, with separators and markers"]
+    if identified is not None and any(attested(identified, occurrence[0], loose=True, spaced=True) for occurrence in bylines):
+        return ["other_changes_publication: the byline shows the identified people in order; another version keeps their names"]
+    return []
 
 
 def _splits(display: str) -> list[tuple[str, str | None]]:
@@ -497,13 +1263,20 @@ def _display(name: _Data) -> str:
     return name["family"] if name["given"] is None else f"{name['given']} {name['family']}"
 
 
-def _cased(names: list[_Data], identified: Sequence[str]) -> None:
-    """Give a name equal to an identified display name but for case that name's casing, in place."""
+def _cased(names: list[_Data], identified: Sequence[str]) -> list[str]:
+    """Give a name equal to an identified display name but for case that name's casing, in place, unless it is an all-capitals copy.
+
+    Return per name the identified display name it so equals, also an all-capitals copy, else its own display name.
+    """
+    equal: list[str] = []
     for name in names:
         display = _display(name)
         kept = next((entry for entry in identified if entry.casefold() == display.casefold() and len(entry) == len(display)), display)
-        name["family"] = kept[len(kept) - len(name["family"]) :]
-        name["given"] = None if name["given"] is None else kept[: len(name["given"])]
+        family, given = kept[len(kept) - len(name["family"]) :], None if name["given"] is None else kept[: len(name["given"])]
+        if not (_shouting(family) or _shouting(given)):  # an identified `Yaxin LI` leaves the worker's `Yaxin Li`
+            name["family"], name["given"] = family, given
+        equal.append(kept)
+    return equal
 
 
 def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, value: _Data, quotes: _Quotes) -> tuple[_Data, str]:
@@ -521,13 +1294,14 @@ def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, val
         {"family": typography.clean_name(entry["family"]), "given": entry["given"] and typography.clean_name(entry["given"])}
         for entry in value["names"]
     ]
-    _cased(names, metadata["authors"])
+    equal = _cased(names, metadata["authors"])
     title = typography.clean_title(value["title"] or "") if published else metadata["title"]
     title = metadata["title"] if _fold(title, title=True) == _fold(metadata["title"], title=True) else title
+    folded = _fold(title, title=True, accents=True)
     parts = [(entry[part], name[part]) for entry, name in zip(value["names"], names, strict=True) for part in ("family", "given") if entry[part]]
     reasons: list[str] = []
-    if published and not (title and value["year"] in range(1000, 10000) and given["title"] and given["year"]):
-        reasons.append("invalid_bundle: a published version needs its title (not blank once cleaned), a four-digit year and both quotes")
+    if published and not (folded.strip() and value["year"] in range(1000, 10000) and given["title"] and given["year"]):
+        reasons.append("invalid_bundle: a published version needs its title (not blank once cleaned and folded), a four-digit year and both quotes")
     if not published and (given["title"] or given["year"]):
         reasons.append("invalid_bundle: another version takes no title or year quote")
     if any(raw.splitlines() != [raw] or not cleaned or _UNNAMED.search(cleaned) for raw, cleaned in parts):
@@ -544,30 +1318,36 @@ def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, val
         raise _RefusalError(reasons)
     locators: dict[str, _Data] = {}
     for name, quote in supplied.items():  # on the selected page alone: no hit on another page, no word joined across pages
-        check, locator = inputs.quote_locator(quote["quote"], 1, quote["place"], [texts.pages[page - 1]], pdf)
+        minimum = 1 if name == "byline" else evidence.quotes.MIN_QUOTE_CHARS  # a byline's every occurrence must be all the names
+        check, locator = inputs.quote_locator(quote["quote"], 1, quote["place"], [texts.pages[page - 1]], pdf, minimum=minimum)
         if locator is None or locator.status not in _VERIFIED:
             reasons.append(f"quote_not_verified: the {name} quote, {check.status}: {check.reason}")
         else:
             locators[name] = locator.model_dump(mode="json") | {"page": page}
     seen = {name: _occurrences(locator["quote"], texts.pages[page - 1]) for name, locator in locators.items()}  # the page's text there
-    span = rf"(?<!\w)(?<!\d[.,]){re.escape(_fold(title, title=True))}(?!\w)(?![.,]\d)"  # neither inside a word nor inside a number
-    if "title" in seen and not _each(seen["title"], lambda found: _inside(span, found, _fold(found[0], title=True))):
-        reasons.append("title_not_attested: the whole title is no bounded span of the page's text at the title quote")
+    span = rf"(?<!\w)(?<!\d[.,]){_spaced(folded)}(?!\w)(?![.,]\d)"  # neither inside a word nor inside a number
+    if published and (cause := _title(folded, metadata["title"], seen.get("title"), span, texts.pages[: page - 1])):
+        reasons.append(f"title_not_attested: {cause}")
     displays = [_display(name) for name in names]
-    kept = not published and displays == metadata["authors"]  # another version naming the identified people keeps their names
-    people = [[(name["family"], name["given"])] for name in names]
-    if "byline" in seen and not _each(seen["byline"], lambda found: _attested(people, found[0], loose=kept)):  # the occurrence alone
-        reasons.append("byline_not_attested: the page's text at the byline quote is not exactly these names in order, with separators and markers")
-    elif (
-        "byline" in seen
-        and not published
-        and not kept
-        and any(_attested([_splits(name) for name in metadata["authors"]], found[0], loose=True) for found in seen["byline"])
-    ):
-        reasons.append("other_changes_publication: the byline shows the identified people in order; another version keeps their names")
+    # the record's author list, whose whole names fix where each person starts and ends, a name in all capitals there case aside
+    listed = equal == metadata["authors"]
+    kept = not published and listed  # another version naming the identified people keeps their names
+    people, letters = [[(name["family"], name["given"])] for name in names], typography.affiliation_letters(texts.pages[page - 1])
+    if "byline" in seen:  # the layout view only where the flat check refuses the byline (module notes, Layout view)
+        identified = None if published or kept else [_splits(name) for name in metadata["authors"]]
+        judge = functools.partial(
+            _byline, span=span, people=people, letters=letters, kept=kept, listed=listed, identified=identified, authors=metadata["authors"]
+        )
+        flat, laid = judge(seen), quotes.layouts.get(item.cites, ())
+        refused = bool(flat) and all(reason.startswith("byline_not_attested") for reason in flat)  # a refused title keeps its reasons
+        view = _view(laid[page - 1] if refused and page <= len(laid) else None, texts.pages[page - 1], seen, span)
+        viewed = judge(view) if view is not None else flat
+        reasons += flat if any(reason.startswith("byline_not_attested") for reason in viewed) else viewed
     year = value["year"] if published else metadata["year"]
     token = rf"(?<![\w.,+-]){year}(?!\w|[.,]\d)"  # a whole unsigned number (normalized, a minus sign or dash reads as -)
-    if "year" in seen and not _each(seen["year"], lambda found: _inside(token, found, evidence.quotes.normalize(found[0]))):
+    if "year" in seen and not _each(
+        seen["year"], lambda found: _inside(token, found.string, *found.span(), evidence.quotes.normalize(found[0])) is not None
+    ):
         reasons.append(f"year_not_attested: {year} is no whole unsigned four-digit number of the page's text at the year quote")
     try:
         label = keys.citation_label([name["family"] for name in names], year)
@@ -593,6 +1373,7 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
     candidate: model.Candidate,
     texts: Mapping[str, evidence.text.PageTexts],
     *,
+    layouts: _Layouts,
     run: str,
     decided_by: str,
     new_id: str | None = None,
@@ -612,6 +1393,9 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
     texts : Mapping[str, evidence.text.PageTexts]
         Page texts by work key: the cited work's and those of relation targets; a quote is checked only on the page
         texts of the PDF its work's record names (same sha256).
+    layouts : Mapping[str, Sequence[evidence.layout.PageLayout | None]]
+        Page layouts by work key (`evidence.layout.read_layouts`), read only for the byline of a metadata item (module
+        notes, Layout view); a work or page without one is judged on its text alone.
     run, decided_by : str
         The run and the role or model the audit entries name.
     new_id : str | None
@@ -630,7 +1414,7 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
 
     """
     data, audit = record.model_dump(mode="json"), []
-    quotes = _Quotes(project, texts, candidate, item.cites)
+    quotes = _Quotes(project, texts, layouts, candidate, item.cites)
     validated = _value(item, candidate)
     value = validated.model_dump(mode="json") if validated is not None else {}
     previous: object = None
@@ -816,6 +1600,7 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     candidate: model.Candidate,
     texts: Mapping[str, evidence.text.PageTexts],
     *,
+    layouts: _Layouts,
     run: str,
     group: str,
 ) -> model.Gated | model.Refused:
@@ -832,6 +1617,8 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     texts : Mapping[str, evidence.text.PageTexts]
         Page texts by work key: the cited work's, always needed, and the relation targets a `cited` quote or a kept
         `cited` locator needs; each must be of the PDF its work's record names (same sha256).
+    layouts : Mapping[str, Sequence[evidence.layout.PageLayout | None]]
+        Page layouts by work key, as `materialize` reads them: only a metadata item's byline uses them.
     run, group : str
         The run and group the reference names (`model.candidate_ref`).
 
@@ -856,7 +1643,7 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     if not reasons:
         record: _Owner = project.works[item.owner] if item.owner_kind == "work" else project.resources[item.owner]
         try:
-            new, _ = materialize(project, item, record, candidate, texts, run=run, decided_by="gate")
+            new, _ = materialize(project, item, record, candidate, texts, layouts=layouts, run=run, decided_by="gate")
         except _RefusalError as refusal:
             reasons = refusal.reasons
         except ValidationError as error:

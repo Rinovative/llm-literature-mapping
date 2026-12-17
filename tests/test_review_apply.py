@@ -13,17 +13,22 @@ Responsibilities:
     verified one, a project lock held by another process or by a call in the same process, a run lock held by another
     process (apply and recover, the staging untouched), a file system type outside the list (of the project or only of
     the run folder), an existing crash marker or temporary file, a journal of the run that names another project
-    (that staging kept), and a plan of the runner that names a group without folder (an earlier attempt's staging not
-    moved aside); and that an apply after an attempt that died before its marker moves that attempt's staging
+    (that staging kept), a plan of the runner that names a group without folder (an earlier attempt's staging not
+    moved aside), a plan that does not name a group folder or names it with other works or another work order, and a
+    group file or plan that changes right after the plan check (a manifest back in its chain's order, the plan edited);
+    and that an apply after an attempt that died before its marker moves that attempt's staging
     and journal aside into `<run>/apply.abandoned.1/` and completes, while a further apply moves the completed staging
     into `<run>/apply.abandoned.2/` and is refused, the records left as applied
   - Check the apply of a metadata group: a correction, a confirmation and another version each write the four
     bibliographic checks (confirmed or corrected per field) with one binding and audit each changed field with its
     previous value, the legacy label included, while a refused and an out-of-scope work lose their earlier checks with
-    a `check_withdrawn` entry each and the report names every work's version; a plan of the other pass refuses; a crash
+    a `check_withdrawn` entry each and the report names every work's version; a plan of the other pass refuses (its
+    recorded pass is not the plan's, `review_apply.unplanned`); a crash
     after one replacement is recovered once, without a second audit; an arbiter's decline withdraws exactly the four
     checks of its work, each audited with the whole check and the reason, while its other check stays, the group's
-    accepted work gets its four and a work outside the run keeps its own
+    accepted work gets its four and a work outside the run keeps its own; a byline whose persons a PDF's title page
+    sets apart by gutters alone is gated on the page's layout at the worker's ingest and again at the apply's replay,
+    which writes its three authors, while the same page texts served as an OCR entry, without layout, refuse it
   - Check the durable order of apply and of a recover that finds a target already new (the marker's folder synced
     before the first replacement, every target's folder after its replacement and before the marker's removal); that a
     crash after the marker, before any replacement, after one of two or between a temporary file and its rename, leaves
@@ -35,7 +40,8 @@ Responsibilities:
 
 Design principles:
   - The project and page cache of test_review_stages (fake PDFs, hand-written page texts), with a claim to correct, a
-    relation to remove, an earlier check of a cell and a resource link of the reviewed work added before the chains
+    relation to remove, an earlier check of a cell and a resource link of the reviewed work added before the chains;
+    the layout case gives KAPPA a PDF that test_evidence_layout's builder writes, its page texts read by pypdfium2
   - The chains are built once per module through the stage functions; each test copies them, and the test of two
     groups owning one resource adds a group over ALPHA to its copy
   - The mount table is a test file naming the root as ext4, so the local file system check passes wherever tests run
@@ -57,11 +63,14 @@ from typing import Any
 import pytest
 import yaml
 from test_common_locks import held
+from test_evidence_layout import _pdf
 from test_review_gate import OTHER, PREPRINT, PUBLISHED, correct
 from test_review_manifest import ALPHA, BETA, BINDING, GAMMA, GRAPH, KAPPA, MU, UNVERIFIED
 from test_review_stages import ADDITION, CONTACT, MODELS, SEARCH, _write_project
 
 from src.common import common_files, common_locks
+from src.evidence import evidence_ocr as ocr
+from src.evidence import evidence_text as text
 from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
@@ -949,8 +958,64 @@ def test_a_plan_of_another_pass_refuses_the_metadata_apply(bibliographic: Path, 
         {"project": "demo", "group_size": 3, "groups": [{"name": "m1", "works": [KAPPA, BETA, GAMMA]}], "models": MODELS}
     )
     (root.run / model.PLAN).write_text(store.dump_record(plan), encoding="utf-8")  # the statement pass
-    with pytest.raises(ValueError, match="a run reviews one pass"):
+    with pytest.raises(ValueError, match=r"group folders \['m1'\] .* or another pass"):
         root.apply()
+
+
+@pytest.mark.parametrize(
+    ("works", "outside"),
+    [
+        pytest.param([KAPPA, BETA, GAMMA], "m2", id="a-group-folder-outside-the-plan"),
+        pytest.param([KAPPA, BETA], None, id="other-works"),
+        pytest.param([BETA, KAPPA, GAMMA], None, id="another-work-order"),
+    ],
+)
+def test_a_group_folder_the_plan_does_not_match_refuses_the_apply_before_it_writes(
+    bibliographic: Path, tmp_path: Path, works: list[str], outside: str | None
+) -> None:
+    root = _metadata_run(bibliographic, tmp_path, PUBLISHED, {})
+    if outside is not None:
+        shutil.copytree(root.run / "m1", root.run / outside)  # a group only a hand call of the stage functions makes
+    groups = [{"name": "m1", "works": works}]
+    plan = model.RunPlan.model_validate({"project": "demo", "group_size": 3, "groups": groups, "models": MODELS, "items": "metadata"})
+    (root.run / model.PLAN).write_text(store.dump_record(plan), encoding="utf-8")
+    records, files = root.records(), _files(root.run)
+    with pytest.raises(ValueError, match=rf"group folders \['{outside or 'm1'}'\] .* are no group of run\.yaml or hold other works"):
+        root.apply()
+    _unchanged(root, records)
+    assert {name: data for name, data in _files(root.run).items() if name != review_apply.RUN_LOCK} == files
+
+
+@pytest.mark.parametrize("swapped", ["m1/manifest.yaml", model.PLAN], ids=["a-group-file", "the-plan"])
+def test_a_group_file_or_plan_that_changes_right_after_the_plan_check_refuses_the_apply_before_it_writes(
+    bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped: str
+) -> None:
+    """The check sees m1 and its plan in one order; right after it, m1's manifest is back in its chain's order or the plan in another."""
+    root = _metadata_run(bibliographic, tmp_path, PUBLISHED, {})
+    manifest, plan, path = root.run / "m1" / "manifest.yaml", root.run / model.PLAN, root.run / swapped
+    entries = store.read_yaml(manifest)
+    assert isinstance(entries, list)
+    fields = {"project": "demo", "group_size": 3, "models": MODELS, "items": "metadata"}
+    built, other = (
+        store.dump_record(model.RunPlan.model_validate(fields | {"groups": [{"name": "m1", "works": works}]})).encode()
+        for works in ([KAPPA, BETA, GAMMA], [BETA, KAPPA, GAMMA])  # the order m1 was built in, and another
+    )
+    after = {manifest: manifest.read_bytes(), plan: other}  # a valid chain its plan does not match
+    seen = {manifest: yaml.safe_dump([entries[1], entries[0], entries[2]], sort_keys=False).encode(), plan: built}
+    for file, data in after.items():
+        file.write_bytes(seen[file] if file == path else data)
+    check, records = review_apply.unplanned, root.records()
+
+    def checked(*args: object) -> list[str]:
+        found = check(*args)  # type: ignore[arg-type]
+        path.write_bytes(after[path])
+        return found
+
+    monkeypatch.setattr(review_apply, "unplanned", checked)
+    with pytest.raises(ValueError, match="changed since apply checked"):
+        root.apply()
+    _unchanged(root, records)
+    assert list(root.run.glob("apply*")) == []
 
 
 def test_a_crash_in_a_metadata_apply_is_recovered_once(bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -998,3 +1063,51 @@ def test_an_arbiter_decline_withdraws_the_four_checks_of_its_work_and_no_other_c
     ]
     assert sorted(check.field for check in project.works[MU].checks) == BIBLIOGRAPHIC  # the accepted work of the group
     assert [check.field for check in project.works[BETA].checks] == [check["field"] for check in EARLIER]  # outside the run
+
+
+LAID_OUT: list[list[tuple[str, float, float, float, str]]] = [  # KAPPA's title page, its persons apart by gutters alone, a second page
+    [
+        ("F2", 9, 20, 260, "LATTICE MODELS OF GRANULAR FLOW: A REVIEW"),
+        *(("F2", 10, x, 230, person) for x, person in ((20, "Karl Kappa"), (140, "Lena Lambda"), (270, "Mia Mu"))),
+        ("F1", 8, 20, 200, "Published online 12 March 2004, received 3 May 2003."),
+    ],
+    [("F1", 10, 20, 230, "Lattice models are reviewed in the second section of this paper.")],
+]
+APART = "Karl Kappa Lena Lambda Mia Mu"  # the byline as the page's text prints it, no separator between the persons
+
+
+def _laid_out_run(base: Path, tmp_path: Path, extractor: str) -> Root:
+    """Give KAPPA the laid-out PDF, its page texts cached under the extractor, and ingest the worker's bundle quoting the byline."""
+    root = Root(shutil.copytree(base, tmp_path / "root"))
+    pdf = root.project / "pdfs" / f"{KAPPA}.pdf"
+    pdf.write_bytes(_pdf(LAID_OUT))
+    texts = text.read_page_texts(pdf)
+    assert APART in texts.pages[0].splitlines()
+    _rewrite(root.project, KAPPA, lambda work: work["metadata"]["pdf"].update(sha256=texts.sha256))
+    entry = {"sha256": texts.sha256, "extractor": extractor, "pages_sha256": texts.pages_sha256, "pages": list(texts.pages)}
+    (root.cache / f"{texts.sha256}.json").write_text(json.dumps(entry), encoding="utf-8")
+    stages.prepare_worker(root.project, [KAPPA], root.run, "m1", root.cache, MODELS, items="metadata")
+    _answer(root, "worker", {"candidates": {KAPPA: [correct(PUBLISHED, byline_quote=PUBLISHED["byline_quote"] | {"quote": APART})]}})
+    stages.ingest_worker(root.project, root.run, "m1", root.cache, MODELS, items="metadata")
+    stages.prepare_checker(root.project, root.run, "m1", root.cache)
+    return root
+
+
+def test_a_byline_apart_at_gutters_alone_is_gated_on_its_layout_at_the_ingest_and_the_apply(bibliographic: Path, tmp_path: Path) -> None:
+    root = _laid_out_run(bibliographic, tmp_path, text.TEXT_LAYER)
+    (position,) = _task(root, "checker")["positions"]
+    assert position["state"] == "gated"
+    _answer(root, "checker", _metadata_verdicts(root, {}))
+    stages.ingest_checker(root.project, root.run, "m1", root.cache)
+    stages.finish(root.project, root.run, "m1", root.cache)
+    root.apply()  # its replay gates the bundle again, on the layout
+    work = store.load_project(root.project).works[KAPPA]
+    assert (work.metadata.authors, work.metadata.citation_label) == (FINAL["authors"], FINAL["citation_label"])
+    assert sorted(check.field for check in work.checks) == BIBLIOGRAPHIC
+
+
+def test_a_byline_apart_at_gutters_alone_is_refused_without_layout(bibliographic: Path, tmp_path: Path) -> None:
+    root = _laid_out_run(bibliographic, tmp_path, ocr.EXTRACTOR)  # the same page texts as an OCR entry, which has no layout
+    (position,) = _task(root, "checker")["positions"]
+    assert position["state"] == "refused"
+    assert [reason.partition(":")[0] for reason in position["reasons"]] == ["byline_not_attested"]

@@ -109,10 +109,13 @@ _TAXONOMY = tuple(f"{field.name}.yaml" for field in dataclasses.fields(store.Tax
 _MANIFESTS = TypeAdapter(list[model.WorkManifest])
 _JUDGED = TypeAdapter(list[model.Judged])
 _UNFIT = "does not fit its unit: a completeness slot takes only keep, an addition an add with its proposal id"
+_MINIMUM = f"at least {evidence.quotes.MIN_QUOTE_CHARS} letters and digits"
+_QUOTE = (  # the minimum length goes into the braces
+    "A quote is verbatim from the page texts in the language of the PDF, never translated, with {}: {{page, place, quote}}, "
+    "page the PDF page (=== page <n> ===) where the quote starts, place the section, figure or table."
+)
 _FORMAT = (
-    f"A quote is verbatim from the page texts in the language of the PDF, never translated, with at least "
-    f"{evidence.quotes.MIN_QUOTE_CHARS} letters and digits: {{page, place, quote}}, page the PDF page (=== page <n> ===) "
-    "where the quote starts, place the section, figure or table.",
+    _QUOTE.format(_MINIMUM),
     "A candidate is {item, action, value, quotes, cited, premise, search, readings, proposal, reason}; leave out what does "
     "not apply. Text values are written in the task language.",
     "Write every string in double quotes, since YAML reads an unquoted NO, Yes, On or Off as a boolean; pages and "
@@ -173,31 +176,67 @@ _ARBITER = (
     "the option that holds, or decline when none does; a declined item stays unchanged and unchecked.",
     _FORMAT[-1],
 )
+_SAME = (  # another version keeps the current names (the gate's loose attestation, review_gate module notes)
+    "the byline shows the current authors in the current order (the same family names, accents aside; each given part "
+    "printed as the current given names, each word as itself or its initial and an initial also as a word it starts "
+    "(each part of a hyphenated or dotted given name likewise, so J.-P. for Jean-Pierre), or "
+    "as the current first given name so printed followed by initials only, so middle names may be missing but only "
+    "initials added, never a whole given name, or as one word starting with the same letter as the current first given "
+    "name; these last two only for a person set apart by separators, not by whitespace alone; punctuation aside)"
+)
 _BUNDLE = (
     "A metadata.bibliography item is answered with action correct and the complete value {version, names, title, year, "
     "title_quote, byline_quote, year_quote}, also when it agrees with the current value, or with reject and a reason when "
     "a component is missing or ambiguous; an identity item with propose_identity {doi, title} and one quote on page 1, or reject.",
     "version: published when the PDF is the published version of the work, other for a preprint, a report or an unclear version.",
     "names: every author in byline order, {family, given}, given null when the byline prints none, family without comma "
-    "or parenthesis. Names and title in their conventional mixed case, never in all capitals; one equal to the current "
-    "value but for case keeps the current casing.",
-    "published: title the whole printed title with its subtitle, year the explicit publication year of this document; "
-    "title_quote, byline_quote and year_quote each {page, place, quote}, all on the same page, 1 or 2. A page with only a "
-    "copyright, submission or ambiguous date gives no publication year: reject.",
+    "or parenthesis. Names and title in their conventional mixed case, never in all capitals, also where the page prints "
+    "them in capitals (the quotes stay verbatim; letters are compared case aside); one equal to the current value but for "
+    "case keeps the current casing, unless it is a name with a part of the current value in all capitals: then it takes "
+    "the conventional mixed case (Yaxin LI becomes Yaxin Li).",
+    "published: title the whole printed title with its subtitle, year the explicit publication year of this document, "
+    "for an article in a volume or issue the year of that volume or issue (the version of record), never an earlier "
+    "online-first date; title_quote, byline_quote and year_quote each {page, place, quote}, all on the same page, 1 or 2: "
+    "the first page that prints the title. A page with only a copyright, submission, online-first or ambiguous date gives "
+    "no publication year: reject.",
     "other: title and year exactly the current ones (year null when it is null), no title_quote and no year_quote, the "
-    "byline_quote required. When the byline shows the current authors in the current order (spelling, script, accents, "
-    "initials or punctuation aside), names are the current authors, each split so that 'given family' is the current "
-    "name; when a person is missing, added or in another order, the names as printed.",
-    "byline_quote: the byline verbatim, exactly the author names with their separators (comma, semicolon, line break, "
-    "and, &) and affiliation markers (digits, superscript digits, *, †, ‡), nothing else; the title quote holds the whole "
-    "title, the year quote the phrase that dates the document.",
-    *_FORMAT,
+    f"byline_quote required. When {_SAME}, names are the current authors, each split so that 'given family' is the "
+    "current name; otherwise, also for a byline in another script, the names as printed.",
+    "byline_quote: the byline verbatim, the author names with nothing else but: their separators (comma, semicolon, &, "
+    "bullet •, middle dot · not between two letters, a vertical bar | with a space on both sides, and, line break, "
+    "whitespace after a digit or marker symbol, and whitespace alone between two names with a given name only when the "
+    "names are exactly the current authors, cased as above); a line break inside one person printed 'given family' (the "
+    "person's only line break, after one printed word or after an initial, nothing else between the two parts, neither "
+    "part alone a current author's name: 'Thomas M.' above 'Truskett'); "
+    "affiliation markers (digits, superscript digits, single lowercase letters, glued to a name (before a comma, "
+    "semicolon, &, and, a line end, a digit, *, †, ‡ or an asterisk form \N{ASTERISK OPERATOR}, \N{LOW ASTERISK}, ✱) "
+    "or right after a marker symbol, alone or as a comma list, only where the page prints that letter as an affiliation "
+    "mark (Lin†e,f,g), *, †, ‡, \N{ASTERISK OPERATOR}, \N{LOW ASTERISK}, ✱, ⋆, ★, ☆, §, ¶, ‖, #, ⇑, ✉; a run may open "
+    "with a comma glued to the name: Allen,1, 2); after a name an e-mail address after whitespace, an IEEE grade "
+    "(Member, Senior Member, Fellow, Life Fellow, Life Senior Member, Student Member or Graduate Student Member) printed "
+    "', Member, IEEE' or '(Member, IEEE)', or printed ' Member, IEEE' after whitespace alone with the whole grade on the "
+    "name's own line, an academic degree or ASCE grade after "
+    "a comma on the name's own line (exactly Ph.D., PhD, M.S., MS, M.Sc., MSc, B.S., BS, B.Sc., BSc, M.D. or MD; exactly "
+    "S.M.ASCE, A.M.ASCE, M.ASCE, F.ASCE, Dist.M.ASCE or Aff.M.ASCE, a space allowed after each period; other titles or "
+    "memberships are not allowed) or an ORCID in "
+    "matching parentheses or brackets as printed ([0000-0002-1825-0097]: ASCII digits whose last character is the ISO "
+    "7064 Mod 11-2 check character; any other ORCID-like number in or beside the byline refuses it); any affiliation "
+    "line printed between two names, also one printed in a smaller "
+    "or lighter font than the names; a leading By below a published title. A copy of byline and title in a 'To cite this "
+    "article:' box (a Taylor & Francis cover page) counts for nothing: quote the byline below the title, never the box "
+    "nor a passage reaching into it. "
+    "The title quote holds the whole title, the year quote the phrase that dates the document.",
+    "The quotes stand only in the value (title_quote, byline_quote, year_quote); quotes, cited, premise and search stay out.",
+    "In a candidate, reason goes only with reject; every verdict gives its reason.",
+    _QUOTE.format(f"{_MINIMUM} (the byline_quote no minimum: it is the whole author run instead)"),
+    *_FORMAT[1:],
 )
 _REVIEW = (
     "Verify independently: the version; the title with its subtitle; the complete byline, every person in count and "
     "order (a byline quote that leaves out an author is wrong); that the year is the publication year of this document, "
-    "not a submission, acceptance or copyright date. For another version, the current author list changes only for a "
-    "wrong or missing person or another order, never for spelling, script, initials, punctuation or presentation alone.",
+    "for an article in a volume or issue that volume's or issue's year, not a submission, acceptance, online-first or "
+    f"copyright date. For another version, the current author list stays when {_SAME}, "
+    "and is otherwise the names as printed, also for a byline in another script.",
 )
 # The instructions of each stage by what the run reviews; the metadata pass has no completeness slot and no vocabulary
 _INSTRUCTIONS: Mapping[model.ItemMode, Mapping[model.Stage, Sequence[str]]] = MappingProxyType(
@@ -217,6 +256,7 @@ _INSTRUCTIONS: Mapping[model.ItemMode, Mapping[model.Stage, Sequence[str]]] = Ma
                     "verdicts: exactly one per position, {work, item, ref, verdict, reason, proposal}: ok when the decision "
                     "holds, without proposal; objection with the reason and, where you can, a proposal: a complete candidate "
                     "for the same item.",
+                    "A position the gate refused gets an objection, with a proposal where you can, never ok.",
                     *_REVIEW,
                     *_BUNDLE,
                 ),
@@ -389,6 +429,14 @@ def _gate_texts(group: _Group, candidates: Iterable[model.Candidate]) -> _Texts:
     named = [value.get("target") for value in values if isinstance(value, dict)]
     extra = sorted({key for key in named if isinstance(key, str) and key not in group.texts})
     return {**group.texts, **_texts(group.project, group.loaded, extra, group.cache)}
+
+
+def _layouts(group: _Group, texts: Mapping[str, evidence.text.PageTexts]) -> dict[str, tuple[evidence.layout.PageLayout | None, ...]]:
+    """Return the layouts of the pages the metadata pass shows of the group's works, read from their PDFs; none otherwise."""
+    if group.items != "metadata":  # only a metadata item reads them (review_gate, Layout view)
+        return {}
+    works, shown = group.loaded.works, identify.TEXT_PAGES
+    return {key: inputs.pdf_layouts(group.project, works[key], found, pages=shown) for key, found in texts.items() if key in group.manifests}
 
 
 def _vocabulary(loaded: store.Project) -> model.Vocabulary:
@@ -925,12 +973,13 @@ def _answered(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> tupl
         _same(group, name, text)
     answer, candidates = _validate(group, stage, pending)
     texts = _gate_texts(group, [candidate for *_, candidate in candidates])
+    layouts = _layouts(group, texts)
     entries = [
         model.Judged(
             work=work,
             item=unit,
             candidate=candidate,
-            result=review_gate.gate(group.loaded, group.manifests[work], candidate, texts, run=group.run.name, group=group.name),
+            result=review_gate.gate(group.loaded, group.manifests[work], candidate, texts, layouts=layouts, run=group.run.name, group=group.name),
         )
         for work, unit, candidate in candidates
     ]
