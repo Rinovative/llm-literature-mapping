@@ -150,7 +150,7 @@ No product covers the data model and the outputs; Elicit and ORKG come closest, 
 
 ### 4.5 Quote verification
 
-Three stages: exact match after normalisation (Unicode, ligatures, quotes and apostrophes, whitespace); exact match with line-end hyphenation undone, recorded as `verified_normalized`; fuzzy match from 90 % similarity, recorded as `needs_review` and never as verified. In stage 2, on top of the normalisation of stage 1, a line-end hyphen is undone only before a lowercase letter, and pdfium's hyphen mark (U+FFFE) between a letter and a letter that is not lowercase reads as a hyphen (`Navier`, mark, `Stokes` matches `Navier-Stokes`). Two readings are known to be false and stay visible as a normalized match: a suspended hyphen at a line end before a lowercase word (`Ein-` / `und`) is joined, and a formula glyph that pdfium could not map between two letters reads as a hyphen. Quotes have a minimum length, and numbers and negations must match exactly. Scanned PDFs without a text layer get `no_text`; Docling remains an option for them in Slurm. The sample of the check report (D2) draws from the verified statements and takes all of them when there are fewer than 10.
+Three stages: exact match after normalisation (Unicode, ligatures, quotes and apostrophes, whitespace); exact match with line-end hyphenation undone, recorded as `verified_normalized`; fuzzy match from 90 % similarity, recorded as `needs_review` and never as verified. In stage 2, on top of the normalisation of stage 1, a line-end hyphen is undone only before a lowercase letter, and pdfium's hyphen mark (U+FFFE) between a letter and a letter that is not lowercase reads as a hyphen (`Navier`, mark, `Stokes` matches `Navier-Stokes`). Two readings are known to be false and stay visible as a normalized match: a suspended hyphen at a line end before a lowercase word (`Ein-` / `und`) is joined, and a formula glyph that pdfium could not map between two letters reads as a hyphen. Quotes have a minimum length, and numbers and negations must match exactly. A scanned PDF without a text layer gets `no_text` until `scripts/recover_texts.py` (RapidOCR in a Slurm job) replaces its empty text-layer cache entry with the recognised text, which every later check is then bound to through the OCR extractor. The sample of the check report (D2) draws from the verified statements and takes all of them when there are fewer than 10.
 
 ### 4.6 Generators
 
@@ -249,7 +249,7 @@ API keys live in `../runtime/secrets/api.env` (one `NAME=value` per line, for ex
 - Source of the author surnames in a key: the citation label, as now, or the identified authors once checked against the PDF's title page; OpenAlex lists wrong or incomplete authors for some works (Rino decides).
 - General usability, which Rino left for a later discussion: details of operation such as command names, the prompts after `init` and the flow in `CLAUDE.md`, refined when P5 builds them and tested with Rino's fresh project.
 - Topic and material of Rino's fresh test project (P5).
-- Docling for scanned PDFs, only if such PDFs turn up.
+- Scanned PDFs: their text is recovered with RapidOCR (Apache-2.0, runs on CPU, models bundled with the package) instead of Docling.
 - A write lock per project folder for all writing steps, needed once several agents write to one project at the same time (deferred).
 - Before the repository goes public: licence file, English README for colleagues, Claude's check of history and documentation; then Rino publishes it.
 

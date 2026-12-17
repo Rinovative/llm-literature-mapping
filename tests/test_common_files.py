@@ -1,16 +1,19 @@
-"""Tests of the atomic text publication: creation, replacement and the deferred SIGTERM.
+"""Tests of the atomic text publication: creation, replacement and the deferred SIGTERM and SIGINT.
 
 Responsibilities:
   - Check that `replace_text` creates and replaces a file and `write_new_text` and `write_new_bytes` refuse an existing
     path, all without a temporary file left behind, and that `replace_text` publishes through a named temporary file
     created exclusively, so an existing file or symbolic link of that name refuses and stays untouched
   - Check that a publication fsyncs the temporary file and the folder, and that a failed rename keeps the old content
-  - Check that a SIGTERM noted while the publication step fails still ends with exit status 143 after the cleanup,
-    chained from the failure, and that the previous SIGTERM handler is restored
+  - Check that a SIGTERM or SIGINT noted while the publication step fails still ends with exit status 128 plus its
+    number after the cleanup, chained from the failure, and that the previous handler is restored, also when an
+    interrupt cuts the installation of the two handlers short
 
 Design principles:
-  - The publication step (`os.replace` or `os.link`) is replaced by a fake that raises SIGTERM in the process and then fails,
-    so the signal only reaches the handler of the publication, never the test runner
+  - The publication step (`os.replace` or `os.link`) is replaced by a fake that raises the signal in the process and then
+    fails, so the signal only reaches the handler of the publication
+  - The test installs handlers of its own for both signals (SystemExit(128 + signal), as the recovery script does), so a
+    signal the publication fails to defer ends the test, never the test runner
 
 This module does NOT:
   - Dump or load project records (test_project_store owns them)
@@ -18,12 +21,28 @@ This module does NOT:
 
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
 from src import common
+
+_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def _stop(signum: int, _frame: object) -> NoReturn:
+    raise SystemExit(128 + signum)
+
+
+@pytest.fixture
+def stopping_handlers() -> Iterator[None]:
+    """Install `_stop` for SIGTERM and SIGINT during the test and restore the runner's handlers afterwards."""
+    previous = {number: signal.signal(number, _stop) for number in _SIGNALS}
+    yield
+    for number, handler in previous.items():
+        signal.signal(number, handler)
 
 
 def test_replace_text_creates_or_replaces_and_leaves_no_temporary_file(tmp_path: Path) -> None:
@@ -77,20 +96,38 @@ def test_replace_text_fsyncs_file_and_folder_and_keeps_the_old_content_when_the_
     assert [entry.name for entry in tmp_path.iterdir()] == ["file.txt"]
 
 
+@pytest.mark.usefixtures("stopping_handlers")
+@pytest.mark.parametrize("signum", _SIGNALS, ids=["sigterm", "sigint"])
 @pytest.mark.parametrize(("publish", "step"), [(common.files.replace_text, "replace"), (common.files.write_new_text, "link")])
-def test_a_sigterm_during_a_failing_publication_still_exits_after_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publish: Callable[[Path, str], None], step: str
+def test_a_signal_during_a_failing_publication_still_exits_after_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publish: Callable[[Path, str], None], step: str, signum: signal.Signals
 ) -> None:
     def fail(_source: str, _target: Path) -> None:
-        signal.raise_signal(signal.SIGTERM)  # handled synchronously by the handler the publication installed
+        signal.raise_signal(signum)  # handled synchronously by the handler the publication installed
         msg = "injected failure"
         raise OSError(msg)
 
-    before = signal.getsignal(signal.SIGTERM)
+    before = signal.getsignal(signum)
     monkeypatch.setattr(os, step, fail)
     with pytest.raises(SystemExit) as caught:
         publish(tmp_path / "file.txt", "text")
-    assert caught.value.code == 128 + signal.SIGTERM
+    assert caught.value.code == 128 + signum
     assert isinstance(caught.value.__cause__, OSError)
     assert list(tmp_path.iterdir()) == []
+    assert signal.getsignal(signum) is before
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+def test_an_interrupt_between_the_two_installations_restores_the_installed_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = signal.signal
+
+    def interrupted(number: signal.Signals, handler: object) -> object:
+        if number == signal.SIGINT:  # the interrupt the previous SIGINT handler raises before the second installation
+            raise KeyboardInterrupt
+        return install(number, handler)
+
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(signal, "signal", interrupted)
+    with pytest.raises(KeyboardInterrupt), common.files.deferred_signals():
+        pass
     assert signal.getsignal(signal.SIGTERM) is before

@@ -1,27 +1,72 @@
-"""Tests of the page-text reader and its sha256-keyed cache.
+"""Tests of the page-text reader, its sha256-keyed cache and the recovery of a blank text layer by OCR.
 
 Responsibilities:
   - Check page order and text of a small PDF with a text layer, and a PDF without one
   - Check the cache round trip, the refusal of a cache file not bound to the PDF, the extractor and its own pages
-    (substituted pages, another extractor, another PDF, the first cache format, another shape) and the missing cache folder
+    (substituted pages, another extractor, an older OCR extractor, another PDF, the first cache format, another shape)
+    and the missing cache folder
+  - Check the recovery per branch: recovered (and served afterwards), has_text, nothing_recognised, another page count,
+    a held lock (one with undecodable content included), a failing engine, two processes on one PDF, a recovery that
+    finished before the lock was taken, a PDF changed before the lock was taken, and a blank OCR entry (refused)
+  - Check that a SIGTERM or SIGINT while the lock is created or removed still removes it and then ends with exit status
+    128 plus its number, the previous handlers restored
 
 Design principles:
   - The PDFs are hand-written, minimal and built once per session in the test, so no binary fixture is versioned
   - Tampered cache files start from the file the code published, so each case changes exactly one property
+  - The OCR engine is substituted through `evidence_ocr._engine`; only the page-count case replaces
+    `recognize_pages`, because rendering fixes the page count the engine sees, and the cases before the lock replace
+    `evidence_text.load_page_texts`, the first load of the recovery
+  - Every recovery case checks that the cache folder holds nothing but the entry afterwards (no lock, no temporary file)
+  - Signals are raised in the process by fakes of `os.open` and `Path.unlink` under handlers the test installs (those of
+    the recovery script, SystemExit(128 + signal)), so a signal no deferral notes ends the test, never the test runner
 
 This module does NOT:
-  - Verify quotes (test_evidence_quotes owns that)
+  - Verify quotes (test_evidence_quotes owns that) or run the real OCR engine (test_evidence_ocr owns that)
 """
 
 import json
-from collections.abc import Callable
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
 from importlib import metadata
 from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
 
+from src.common import common_locks as locks
+from src.evidence import evidence_ocr as ocr
 from src.evidence import evidence_text as text
+
+RECOGNISED = "Recovered text"
+_Recognise = Callable[[Any], list[tuple[tuple[float, float, float, float], str]]]
+_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+# Recovers the PDF argv[1] into the cache argv[2] with an engine that marks argv[3] and waits for the file argv[4]
+_BLOCKING_RECOVERY = """
+import sys, time
+from pathlib import Path
+from src.common import common_locks as locks
+from src.evidence import evidence_ocr, evidence_text
+pdf, cache, started, gate = map(Path, sys.argv[1:5])
+def build(threads):
+    def recognise(image):
+        started.touch()
+        while not gate.exists():
+            time.sleep(0.01)
+        return [((0.0, 0.0, 10.0, 10.0), "Recovered text")]
+    return recognise
+evidence_ocr._engine = build
+try:
+    print(evidence_text.recover_page_texts(pdf, cache, threads=1))
+except locks.LockError:
+    print("LockError")
+"""
 
 
 def _pdf(page_texts: list[str | None]) -> bytes:
@@ -89,13 +134,24 @@ def test_cache_round_trip_serves_the_published_file(two_page_pdf: Path, tmp_path
         lambda record: {**record, "pages": ["Text of another PDF", "on two pages"]},
         lambda record: {**record, "pages": []},
         lambda record: {**record, "extractor": "an older extractor"},
+        lambda record: {**record, "extractor": "ocr/0 rapidocr/3.10.1 onnxruntime/1.32.0 pypdfium2/5.15.2"},
         lambda record: {**record, "sha256": "0" * 64},
         lambda record: {"sha256": record["sha256"], "pages": record["pages"]},
         lambda record: {**record, "pages": "x"},
         lambda record: {**record, "pages": [1]},
         lambda record: [record["sha256"]],
     ],
-    ids=["other-pages", "no-pages", "other-extractor", "other-pdf", "first-format", "pages-not-a-list", "page-not-a-string", "not-an-object"],
+    ids=[
+        "other-pages",
+        "no-pages",
+        "other-extractor",
+        "older-ocr-extractor",
+        "other-pdf",
+        "first-format",
+        "pages-not-a-list",
+        "page-not-a-string",
+        "not-an-object",
+    ],
 )
 def test_tampered_cache_file_is_refused(two_page_pdf: Path, tmp_path: Path, tamper: Callable[[dict[str, Any]], object]) -> None:
     cache_file = tmp_path / f"{text.load_page_texts(two_page_pdf, tmp_path).sha256}.json"
@@ -107,3 +163,224 @@ def test_tampered_cache_file_is_refused(two_page_pdf: Path, tmp_path: Path, tamp
 def test_missing_cache_folder_is_refused(two_page_pdf: Path, tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         text.load_page_texts(two_page_pdf, tmp_path / "absent")
+
+
+# ---------------------------------------------------------------- recovery by OCR
+@pytest.fixture(scope="session")
+def blank_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("pdf") / "blank.pdf"
+    path.write_bytes(_pdf([None, None]))
+    return path
+
+
+def _substitute(monkeypatch: pytest.MonkeyPatch, recognise: _Recognise) -> list[int]:
+    """Replace the OCR engine by `recognise`; return the thread counts the engine is built with."""
+    built: list[int] = []
+
+    def build(threads: int) -> _Recognise:
+        built.append(threads)
+        return recognise
+
+    monkeypatch.setattr(ocr, "_engine", build)
+    return built
+
+
+def _reads_recognised(_image: object) -> list[tuple[tuple[float, float, float, float], str]]:
+    return [((0.0, 0.0, 10.0, 10.0), RECOGNISED)]
+
+
+def _entry(pdf: Path, cache: Path) -> tuple[Path, bytes]:
+    """Publish the text-layer entry of the PDF and return its path and bytes."""
+    entry = cache / f"{text.load_page_texts(pdf, cache).sha256}.json"
+    return entry, entry.read_bytes()
+
+
+def _stop(signum: int, _frame: object) -> NoReturn:
+    raise SystemExit(128 + signum)
+
+
+@pytest.fixture
+def stopping_handlers() -> Iterator[None]:
+    """Install `_stop` for SIGTERM and SIGINT during the test, as the recovery script does, and restore the runner's afterwards."""
+    previous = {number: signal.signal(number, _stop) for number in _SIGNALS}
+    yield
+    for number, handler in previous.items():
+        signal.signal(number, handler)
+
+
+def test_a_blank_text_layer_is_recovered_atomically(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(blank_pdf, tmp_path)
+    assert text.recover_page_texts(blank_pdf, tmp_path, threads=3) == "recovered"
+    record = json.loads(entry.read_text(encoding="utf-8"))
+    assert set(record) == {"sha256", "extractor", "pages_sha256", "pages"}
+    assert (record["extractor"], record["pages"]) == (ocr.EXTRACTOR, [RECOGNISED, RECOGNISED])
+    assert record["pages_sha256"] == text._pages_sha256(record["pages"])
+    assert built == [3]
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_a_recovered_entry_is_served(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _substitute(monkeypatch, _reads_recognised)
+    text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    monkeypatch.setattr(text, "_extract", _no_extraction)
+    served = text.load_page_texts(blank_pdf, tmp_path)
+    assert (served.extractor, served.pages) == (ocr.EXTRACTOR, (RECOGNISED, RECOGNISED))
+    assert served.pages_sha256 == text._pages_sha256(served.pages)
+
+
+def test_a_text_layer_with_text_is_left_alone(two_page_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, before = _entry(two_page_pdf, tmp_path)
+    assert text.recover_page_texts(two_page_pdf, tmp_path, threads=1) == "has_text"
+    assert (entry.read_bytes(), built) == (before, [])
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_nothing_recognised_leaves_the_entry(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _substitute(monkeypatch, lambda _image: [])
+    entry, before = _entry(blank_pdf, tmp_path)
+    assert text.recover_page_texts(blank_pdf, tmp_path, threads=1) == "nothing_recognised"
+    assert entry.read_bytes() == before
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_another_page_count_is_refused(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ocr, "recognize_pages", lambda _data, _threads: (RECOGNISED,))
+    entry, before = _entry(blank_pdf, tmp_path)
+    with pytest.raises(ValueError, match="returned 1 pages"):
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert entry.read_bytes() == before
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+@pytest.mark.parametrize(
+    ("holder", "shown"),
+    [(b"other-host pid 7 since 2026-12-14T00:00:00+00:00\n", "other-host pid 7"), (b"\xff\xfe", "")],
+    ids=["holder-line", "undecodable"],
+)
+def test_a_held_lock_refuses_and_stays(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: bytes, shown: str) -> None:
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, before = _entry(blank_pdf, tmp_path)
+    lock = entry.with_suffix(".lock")
+    lock.write_bytes(holder)
+    with pytest.raises(locks.LockError, match=re.escape(f"{lock} is held: {shown}")):
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert lock.read_bytes() == holder
+    assert (entry.read_bytes(), built) == (before, [])
+
+
+def test_a_failing_engine_propagates_and_removes_the_lock(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_image: object) -> NoReturn:
+        msg = "engine failed"
+        raise RuntimeError(msg)
+
+    _substitute(monkeypatch, fail)
+    entry, before = _entry(blank_pdf, tmp_path)
+    with pytest.raises(RuntimeError, match="engine failed"):
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert entry.read_bytes() == before
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_two_processes_on_one_pdf_recover_once(blank_pdf: Path, tmp_path: Path) -> None:
+    cache, started, gate = tmp_path / "cache", tmp_path / "started", tmp_path / "gate"
+    cache.mkdir()
+    argv = [sys.executable, "-c", _BLOCKING_RECOVERY, str(blank_pdf), str(cache), str(started), str(gate)]
+    repo = Path(__file__).resolve().parents[1]
+    first = subprocess.Popen(argv, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)  # noqa: S603 - the test's own interpreter and code
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():  # the first process holds the lock and waits in the engine
+            assert first.poll() is None, first.communicate()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        second = subprocess.run(argv, cwd=repo, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603 - as above
+        gate.touch()
+        out, err = first.communicate(timeout=60)
+    finally:
+        first.kill()
+    assert (second.stdout.strip(), out.strip()) == ("LockError", "recovered"), (second.stderr, err)
+    served = text.load_page_texts(blank_pdf, cache)
+    assert (served.extractor, served.pages) == (ocr.EXTRACTOR, (RECOGNISED, RECOGNISED))
+    assert [path.suffix for path in cache.iterdir()] == [".json"]
+
+
+def test_a_recovery_that_finished_before_the_lock_is_left_alone(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blank = text.load_page_texts(blank_pdf, tmp_path)  # what the first load of this recovery saw
+    _substitute(monkeypatch, _reads_recognised)
+    text.recover_page_texts(blank_pdf, tmp_path, threads=1)  # another recovery published its OCR entry before the lock
+    entry = tmp_path / f"{blank.sha256}.json"
+    before = entry.read_bytes()
+    built = _substitute(monkeypatch, _reads_recognised)
+    monkeypatch.setattr(text, "load_page_texts", lambda _pdf, _cache: blank)
+    assert text.recover_page_texts(blank_pdf, tmp_path, threads=1) == "has_text"
+    assert (entry.read_bytes(), built) == (before, [])
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_a_pdf_changed_before_the_lock_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf, cache = tmp_path / "blank.pdf", tmp_path / "cache"
+    pdf.write_bytes(_pdf([None, None]))
+    cache.mkdir()
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, before = _entry(pdf, cache)
+    load = text.load_page_texts
+
+    def load_then_change(path: Path, cache_dir: Path) -> text.PageTexts:
+        served = load(path, cache_dir)
+        path.write_bytes(_pdf([None]))  # replaced after its entry was read, before the lock is taken
+        return served
+
+    monkeypatch.setattr(text, "load_page_texts", load_then_change)
+    with pytest.raises(ValueError, match="changed after its cache entry"):
+        text.recover_page_texts(pdf, cache, threads=1)
+    assert (entry.read_bytes(), built) == (before, [])
+    assert [path.name for path in cache.iterdir()] == [entry.name]
+
+
+def test_a_blank_ocr_entry_is_refused_and_kept(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(blank_pdf, tmp_path)
+    blank = [" ", "\n"]  # whitespace only: a recovery never publishes such an OCR entry
+    record = {**json.loads(entry.read_bytes()), "extractor": ocr.EXTRACTOR, "pages": blank, "pages_sha256": text._pages_sha256(blank)}
+    entry.write_text(json.dumps(record), encoding="utf-8")
+    before = entry.read_bytes()
+    with pytest.raises(ValueError, match=re.escape(f"cache file {entry}")):
+        text.load_page_texts(blank_pdf, tmp_path)
+    with pytest.raises(ValueError, match=re.escape(f"cache file {entry}")):
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert (entry.read_bytes(), built) == (before, [])
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+@pytest.mark.usefixtures("stopping_handlers")
+@pytest.mark.parametrize(("signum", "step"), [(signal.SIGTERM, "creation"), (signal.SIGINT, "removal")], ids=["sigterm-creation", "sigint-removal"])
+def test_a_signal_while_the_lock_is_created_or_removed_still_removes_it(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signum: signal.Signals, step: str
+) -> None:
+    _substitute(monkeypatch, lambda _image: [])
+    entry, before = _entry(blank_pdf, tmp_path)
+    lock, handlers = entry.with_suffix(".lock"), [signal.getsignal(number) for number in _SIGNALS]
+    create, remove = os.open, Path.unlink
+
+    def creating(path: Path, flags: int, mode: int = 0o777) -> int:
+        descriptor = create(path, flags, mode)
+        if path == lock:
+            signal.raise_signal(signum)  # the lock exists, its holder line is not written yet
+        return descriptor
+
+    def removing(path: Path, *, missing_ok: bool = False) -> None:
+        if path == lock:
+            signal.raise_signal(signum)  # the lock still exists
+        remove(path, missing_ok=missing_ok)
+
+    if step == "creation":
+        monkeypatch.setattr(os, "open", creating)
+    else:
+        monkeypatch.setattr(Path, "unlink", removing)
+    with pytest.raises(SystemExit) as stopped:
+        text.recover_page_texts(blank_pdf, tmp_path, threads=1)
+    assert stopped.value.code == 128 + signum
+    assert (entry.read_bytes(), [path.name for path in tmp_path.iterdir()]) == (before, [entry.name])
+    assert [signal.getsignal(number) for number in _SIGNALS] == handlers

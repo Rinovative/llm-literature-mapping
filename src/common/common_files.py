@@ -5,26 +5,32 @@ Responsibilities:
     and `write_new_bytes` link it to a path that does not exist yet, `replace_text` renames a text over a path that may exist,
     through a temporary file of a random name or of the name its caller gives
   - Flush a folder's entries to disk (`sync_folder`), for callers that order several publications against a crash
+  - Defer SIGTERM and SIGINT while a block runs and act on the first one noted after it (`deferred_signals`), for the
+    publication here and for callers whose block must not be cut short (the per-PDF lock of evidence_text)
 
 Design principles:
   - `write_new_text` and `write_new_bytes` never overwrite: the hard link fails when the path exists, unlike a rename
   - A reader sees the old or the new content of the path, never a partial text
   - Durable on return: the temporary file is fsynced before its publication and the folder after it, so a crash after
     the call never loses the new name or finds it with partial content
-  - Leaves no temporary file behind: SIGTERM (a Slurm cancellation or time limit) is deferred while one exists, and a
-    deferred SIGTERM ends the process after the cleanup also when the write or the publication failed; a temporary
-    name the caller gives is created exclusively, so an existing file or symbolic link of that name is never written
+  - Leaves no temporary file behind: SIGTERM and SIGINT (a Slurm cancellation or time limit, an interrupt) are deferred
+    while one exists, and a deferred signal ends the process after the cleanup also when the write or the publication
+    failed; a temporary name the caller gives is created exclusively, so an existing file or symbolic link of that name
+    is never written
 
 This module does NOT:
   - Create folders, choose paths or keep a backup of the replaced file
 """
 
+import contextlib
 import os
 import signal
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
+
+_SIGNALS = (signal.SIGTERM, signal.SIGINT)  # a Slurm cancellation or time limit, an interrupt
 
 
 def sync_folder(folder: Path) -> None:
@@ -36,14 +42,46 @@ def sync_folder(folder: Path) -> None:
         os.close(descriptor)
 
 
+@contextlib.contextmanager
+def deferred_signals() -> Iterator[None]:
+    """Only note SIGTERM and SIGINT while the block runs; then restore the previous handlers and act on the first one noted.
+
+    Raises
+    ------
+    SystemExit
+        With 128 plus the number of the first signal noted, once the block has ended and the previous handlers are back;
+        chained from the exception that left the block, if any. Without a noted signal, that exception propagates as is.
+
+    Notes
+    -----
+    A handler, not a signal mask, because library threads (numpy) would otherwise receive the process-directed signal.
+    Call it from the main thread only (`signal.signal` refuses elsewhere).
+
+    """
+    noted: list[int] = []
+    previous: dict[signal.Signals, Any] = {}
+    try:  # installed inside: an interrupt between the two installations still restores the one already installed
+        for installed in _SIGNALS:
+            previous[installed] = signal.signal(installed, lambda signum, _frame: noted.append(signum))
+        yield
+    except BaseException as error:
+        if noted:  # the deferred signal still ends the process, with the failure as its cause
+            raise SystemExit(128 + noted[0]) from error
+        raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if noted:
+        raise SystemExit(128 + noted[0])
+
+
 def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], object], temporary: str | None = None) -> None:
     """Write the text (UTF-8) or bytes to a fsynced temporary file next to the path, publish it (a link or a rename), fsync the folder.
 
-    The temporary file has the given name, created exclusively, else a fresh random one.
+    The temporary file has the given name, created exclusively, else a fresh random one. SIGTERM and SIGINT are deferred
+    from before it exists until it is removed again.
     """
-    noted: list[int] = []
-    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: noted.append(signum))
-    try:
+    with deferred_signals():
         handle: IO[bytes] = (
             tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)  # noqa: SIM115 - closed below, before the publication
             if temporary is None
@@ -58,14 +96,6 @@ def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], objec
             sync_folder(path.parent)
         finally:
             Path(handle.name).unlink(missing_ok=True)  # a rename already moved it
-    except Exception as error:
-        if noted:  # the deferred SIGTERM still ends the process, with the failure as its cause
-            raise SystemExit(128 + noted[0]) from error
-        raise
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-    if noted:
-        raise SystemExit(128 + noted[0])
 
 
 def write_new_text(path: Path, text: str) -> None:
@@ -83,14 +113,14 @@ def write_new_text(path: Path, text: str) -> None:
     FileExistsError
         If the path exists.
     SystemExit
-        With 128 plus the signal number when SIGTERM arrived during the write, after the temporary file is gone; also when the
-        write or the link failed, then chained from that error.
+        With 128 plus the signal number when SIGTERM or SIGINT arrived during the write, after the temporary file is gone;
+        also when the write or the link failed, then chained from that error.
 
     Notes
     -----
-    SIGTERM is only noted from before the temporary file exists until it is removed again, so a cancellation never
-    strands it; a noted signal ends the process right after. A handler, not a signal mask, because library threads
-    (numpy) would otherwise receive the process-directed signal. Call it from the main thread only.
+    SIGTERM and SIGINT are only noted (`deferred_signals`) from before the temporary file exists until it is removed
+    again, so a cancellation or an interrupt never strands it; a noted signal ends the process right after. Call it from
+    the main thread only.
 
     """
     _publish(path, text, os.link)  # fails if the path exists, unlike a rename
@@ -139,8 +169,8 @@ def replace_text(path: Path, text: str, *, temporary: str | None = None) -> None
     FileExistsError
         If a file or symbolic link of the temporary name exists; it stays untouched.
     SystemExit
-        With 128 plus the signal number when SIGTERM arrived during the write, after the temporary file is gone; also when the
-        write or the rename failed, then chained from that error.
+        With 128 plus the signal number when SIGTERM or SIGINT arrived during the write, after the temporary file is gone;
+        also when the write or the rename failed, then chained from that error.
 
     Notes
     -----

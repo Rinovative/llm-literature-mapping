@@ -235,7 +235,7 @@ def _write_project(root: Path, cache: Path) -> Path:
 
 
 def _cache(cache: Path, sha256: str, pages: tuple[str, ...]) -> None:
-    record = {"sha256": sha256, "extractor": text._EXTRACTOR, "pages_sha256": text._pages_sha256(pages), "pages": list(pages)}
+    record = {"sha256": sha256, "extractor": text.TEXT_LAYER, "pages_sha256": text._pages_sha256(pages), "pages": list(pages)}
     (cache / f"{sha256}.json").write_text(json.dumps(record), encoding="utf-8")
 
 
