@@ -11,6 +11,17 @@ Responsibilities:
     PDF and a locator that cites anything but the declared PDF
   - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
     item and the PDF text) and the append-only audit of what a correction replaced
+  - Hold the candidate ledger's records and the search bounds of `project.yaml`: a candidate's discoveries (each route
+    with its own fields and level, no other route's), its normalised DOI and its append-only screening decisions
+  - Hold a search run's records: the query plan (`SearchPlan`: queries of one line without URL syntax, at most ten
+    distinct seeds, each an OpenAlex id or a normalised DOI) and the run record (`SearchRun`: a reason exactly when
+    stopped, a result digest exactly when complete, either a plan digest or the pins of a snowball round
+    (`SnowballRound`), never both)
+  - Hold a fetch receipt (`FetchReceipt`: every download attempt of a candidate with its https URL and outcome, a reason
+    exactly when not fetched, digest and size exactly when fetched, and then HTTP status 200) and the name of a fetched
+    PDF (`fetched_pdf_name`), which the receipt's `pdf` must equal for its last fetched attempt
+  - Normalise a DOI (`normalize_doi`: lower case, without a `https://doi.org/`, `dx.doi.org` or `doi:` prefix), the one
+    normaliser of the repository and the form a candidate's DOI must have
   - Resolve a dotted field path on a record (`resolve_field`, a malformed path refused before resolving), the one rule for
     the alternative and check paths and their readers
 
@@ -37,6 +48,7 @@ This module does NOT:
 
 import re
 from collections.abc import Mapping, Sequence
+from http import HTTPStatus
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
@@ -75,13 +87,26 @@ ITEM_NUMBER_PATTERN = r"[1-9][0-9]{0,8}"  # the number of a list-item id (r<n>, 
 _PATH_NAME = rf"[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\[{_SELECTOR}\])?"
 FIELD_PATH_PATTERN = rf"^{_PATH_NAME}(?:\.{_PATH_NAME})*$"  # "implementations[B023].how"
 _PDF_WORDS = r"(?:_[A-Za-z0-9]+)*\.pdf"  # what follows the work key in its PDF name (D6)
+SEARCH_RUN_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"  # a search run id, also its folder name under `candidates/runs/`
+MAX_QUERY_CHARS = 200
+MAX_SEEDS = 10
+FETCHED_DIGEST_CHARS = 12  # hex characters of the sha256 in a fetched PDF's name
+_QUERY_REFUSED = "&=?#\\"  # URL syntax a planned query must not carry into a request
 
 WorkKey = Annotated[str, StringConstraints(pattern=WORK_KEY_PATTERN, max_length=keys.MAX_KEY)]
 ResourceKey = Annotated[str, StringConstraints(pattern=RESOURCE_KEY_PATTERN, max_length=MAX_RESOURCE_KEY_CHARS)]
 Weight = Annotated[float, Field(ge=layout.graph.MIN_WEIGHT, le=layout.graph.MAX_WEIGHT)]
 FieldPath = Annotated[str, StringConstraints(pattern=FIELD_PATH_PATTERN)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+OpenAlexId = Annotated[str, StringConstraints(pattern=OPENALEX_ID_PATTERN)]
+NonBlank = Annotated[str, StringConstraints(pattern=r"\S")]
 _VERIFIED = ("verified", "verified_normalized")
+_DOI_PREFIXES = ("https://", "http://", "doi:")  # what a normalised DOI no longer starts with
+_DOI_RESOLVERS = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:")  # what `normalize_doi` strips
+# The fields a discovery route needs; `rank` is optional for a query hit, every other routed field is refused.
+_ROUTE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {"query": ("question", "query"), "reference": ("parent",), "citation": ("parent",), "seed": ()},
+)
 
 type _Problem = tuple[tuple[str | int, ...], object, str]  # location in the record, offending value, message
 
@@ -89,6 +114,19 @@ type _Problem = tuple[tuple[str | int, ...], object, str]  # location in the rec
 def _filled(text: str | None) -> bool:
     """Whether the text holds more than whitespace."""
     return bool(text and text.strip())
+
+
+def _normalised(doi: str) -> bool:
+    """Whether the DOI has the normalised form: non-blank, lower case, no surrounding spaces, no resolver or `doi:` prefix."""
+    return bool(doi) and doi == doi.strip().lower() and not doi.startswith(_DOI_PREFIXES)
+
+
+def normalize_doi(doi: str) -> str:
+    """Return the DOI in lower case without surrounding whitespace and without a resolver or `doi:` prefix."""
+    text = doi.strip().lower()
+    for prefix in _DOI_RESOLVERS:
+        text = text.removeprefix(prefix)
+    return text
 
 
 def resolve_field(record: BaseModel, path: str) -> object:
@@ -304,8 +342,18 @@ class MatrixSpec(_Record):
     codes: list[MatrixCode] = []
 
 
+class SearchSettings(_Record):
+    """Bounds of a search (`search` in `project.yaml`): the snowball rounds (`depth`), query pages and the parents per round."""
+
+    depth: Annotated[int, Field(ge=1, le=2)] = 1  # a strict int, not Literal[1, 2], which would take YAML `1.0`
+    pages_per_query: Annotated[int, Field(ge=1, le=10)] = 2
+    parents_per_level: Annotated[int, Field(ge=1, le=200)] = 40
+    references_per_parent: Annotated[int, Field(ge=1, le=500)] = 50
+    citation_pages_per_parent: Annotated[int, Field(ge=0, le=10)] = 2
+
+
 class ProjectSettings(_Record):
-    """Content of `project.yaml`."""
+    """Content of `project.yaml`; `search` is optional, its defaults apply to a project that does not set it."""
 
     schema_version: Annotated[int, Field(ge=1, le=2)]  # a strict int: Literal[2] would take YAML `2.0` for 2; 1 is refused below
     name: str
@@ -313,6 +361,7 @@ class ProjectSettings(_Record):
     language: Language
     outputs: list[Output] = []
     search_allowed: bool
+    search: SearchSettings = SearchSettings()
     inclusion_criteria: list[str] = []
     exclusions: list[WorkKey] = []
     edge_type_weights: EdgeTypeWeights
@@ -733,4 +782,268 @@ class Resource(_Record):
     def _check_own_names(self) -> Self:
         """Refuse alternative and check paths that name nothing on the resource, repeated check paths and work-link ids."""
         _refuse(self, _shared_problems(self, self.alternatives, self.checks, ("work_links",)))
+        return self
+
+
+# ---------------------------------------------------------------- candidates/
+class OaLocation(_Record):
+    """An open-access location of a candidate as OpenAlex reports it: PDF and landing URL, version and licence."""
+
+    pdf_url: str | None = None
+    landing_url: str | None = None
+    is_oa: bool
+    version: str | None = None
+    license: str | None = None
+
+
+class Discovery(_Record):
+    """How a search run found a candidate: a query hit of a guiding question, a reference or citation of a parent, or a seed.
+
+    A query hit is level 0 with its guiding question id, query text and optional rank, the 1-based position of the hit in
+    its query's results across pages; a reference
+    or citation names its parent's OpenAlex id and the snowball level 1 or 2; a seed is level 0 without either.
+    """
+
+    run: NonBlank
+    route: Literal["query", "reference", "citation", "seed"]
+    question: NonBlank | None = None
+    query: NonBlank | None = None
+    parent: OpenAlexId | None = None
+    level: Annotated[int, Field(ge=0, le=2)]
+    rank: Annotated[int, Field(ge=1)] | None = None
+
+    @model_validator(mode="after")
+    def _check_route(self) -> Self:
+        """Refuse a route without its fields, with a field another route uses, or at a level it does not reach."""
+        needed = _ROUTE_FIELDS[self.route]
+        allowed = {*needed, "rank"} if self.route == "query" else set(needed)
+        problems: list[_Problem] = [((name,), None, f"route {self.route} needs {name}") for name in needed if getattr(self, name) is None]
+        problems += [
+            ((name,), getattr(self, name), f"route {self.route} does not use {name}")
+            for name in ("question", "query", "parent", "rank")
+            if name not in allowed and getattr(self, name) is not None
+        ]
+        levels = (1, 2) if self.route in ("reference", "citation") else (0,)
+        if self.level not in levels:
+            problems.append((("level",), self.level, f"route {self.route} needs level {' or '.join(map(str, levels))}"))
+        _refuse(self, problems)
+        return self
+
+
+class Reason(_Record):
+    """Why a decision was taken: the inclusion criterion (0-based index), the argument and a verbatim quote of the abstract."""
+
+    criterion: Annotated[int, Field(ge=0)]
+    text: NonBlank
+    quote: NonBlank
+
+
+class Decision(_Record):
+    """A screening decision on a candidate's abstract under the inclusion criteria with the given digest."""
+
+    outcome: Literal["include", "exclude"]
+    criteria_sha256: Sha256
+    reasons: Annotated[list[Reason], Field(min_length=1)]
+    run: str
+    worker: str
+    checker: str
+    arbiter: str | None = None
+
+
+class Candidate(_Record):
+    """Content of `candidates/<id>.yaml`: a work a search found, keyed by its OpenAlex id, with provenance and decisions.
+
+    `doi` is normalised (`normalize_doi`: lower case, no resolver or `doi:` prefix); `discoveries` and `decisions` are
+    append-only, the latest decision under the current criteria digest is the one that counts.
+    """
+
+    id: OpenAlexId
+    doi: str | None = None
+    title: str
+    authors: list[str] = []
+    year: int | None = None
+    type: str | None = None
+    abstract: str | None = None
+    locations: list[OaLocation] = []
+    discoveries: Annotated[list[Discovery], Field(min_length=1)]
+    decisions: list[Decision] = []
+
+    @field_validator("doi")
+    @classmethod
+    def _refuse_raw_doi(cls, value: str | None) -> str | None:
+        if value is not None and not _normalised(value):
+            msg = f"doi {value!r} is not normalised: non-blank, lower case, without surrounding spaces and without a resolver or doi: prefix"
+            raise ValueError(msg)
+        return value
+
+
+class CandidateExclusion(_Record):
+    """Entry of `candidates/exclusions.yaml`: the owner excludes a candidate before it becomes a work."""
+
+    candidate: OpenAlexId
+    reason: NonBlank
+
+
+# ---------------------------------------------------------------- candidates/runs/
+class PlannedQuery(_Record):
+    """A query of a search plan for one guiding question, with the reason for its words."""
+
+    question: NonBlank
+    query: str
+    rationale: NonBlank
+
+    @field_validator("query")
+    @classmethod
+    def _check_query(cls, value: str) -> str:
+        """Refuse a query outside 1 to `MAX_QUERY_CHARS` characters after stripping, of more than one line or with URL syntax."""
+        if not 1 <= len(value.strip()) <= MAX_QUERY_CHARS or value.splitlines() != [value] or any(char in value for char in _QUERY_REFUSED):
+            msg = f"a query holds 1 to {MAX_QUERY_CHARS} characters after stripping on one line, none of {' '.join(_QUERY_REFUSED)}"
+            raise ValueError(msg)
+        return value
+
+
+class SearchPlan(_Record):
+    """Content of `candidates/runs/<run>/plan.yaml`: the accepted queries and the optional seeds (OpenAlex ids or normalised DOIs)."""
+
+    queries: Annotated[list[PlannedQuery], Field(min_length=1)]
+    seeds: Annotated[list[str], Field(max_length=MAX_SEEDS)] = []
+
+    @field_validator("seeds")
+    @classmethod
+    def _check_seeds(cls, value: list[str]) -> list[str]:
+        """Refuse a seed that is neither an OpenAlex id nor a normalised DOI, and a repeated seed."""
+        problems = [
+            f"seed {seed!r} is neither an OpenAlex id nor a normalised DOI"
+            for seed in value
+            if not (re.fullmatch(OPENALEX_ID_PATTERN, seed) or _normalised(seed))
+        ]
+        problems += [f"seed {seed!r} repeats" for seed in sorted({seed for seed in value if value.count(seed) > 1})]
+        if problems:
+            raise ValueError("; ".join(problems))
+        return value
+
+
+class RunRequest(_Record):
+    """A request of a search run: its kind, the URL as the client keys it (without the API key) and the answer's digest (None for a 404)."""
+
+    kind: Literal["query", "seed", "parents", "references", "citations"]
+    url: str
+    sha256: Sha256 | None
+
+
+class SnowballRound(_Record):
+    """What a snowball round pinned before its first request: its level, predecessor, screening, includes and parents.
+
+    `predecessor` is the search run it follows with that run's result digest and the sha256 of the bytes of its
+    `run.yaml`; `screening` the folder name of the applied screening run, with the sha256 of its `run.yaml` and of its
+    `apply.journal.json`; `includes` every candidate with a current include under `criteria_sha256`, mapped to the sha256
+    of that decision's canonical JSON; `parents` the parents in OpenAlex id order and `overflow` the eligible includes
+    beyond `parents_per_level`.
+    """
+
+    level: Annotated[int, Field(ge=1, le=2)]
+    predecessor: Annotated[str, StringConstraints(pattern=SEARCH_RUN_PATTERN)]
+    predecessor_sha256: Sha256
+    predecessor_record_sha256: Sha256
+    screening: NonBlank
+    screening_plan_sha256: Sha256
+    screening_apply_sha256: Sha256
+    criteria_sha256: Sha256
+    includes: dict[OpenAlexId, Sha256]
+    parents: list[OpenAlexId]
+    overflow: list[OpenAlexId]
+
+
+class SearchRun(_Record):
+    """Content of `candidates/runs/<run>/run.yaml`: what a search run requested and recorded, and how it ended.
+
+    `reason` is set exactly when the run stopped, `result_sha256` (the digest of the sorted pairs of candidate id and
+    discovery the run recorded in the ledger, `sources_search.result_sha256`) exactly when it completed; a query run
+    holds its plan's digest `plan_sha256`, a snowball round its pins `snowball`
+    instead; `truncated` holds one line per cut.
+    """
+
+    run: Annotated[str, StringConstraints(pattern=SEARCH_RUN_PATTERN)]
+    plan_sha256: Sha256 | None = None
+    snowball: SnowballRound | None = None
+    settings: SearchSettings
+    status: Literal["running", "complete", "stopped"]
+    reason: NonBlank | None = None
+    seeds_unresolved: list[str] = []
+    requests: list[RunRequest] = []
+    counts: dict[str, int] = {}
+    truncated: list[str] = []
+    result_sha256: Sha256 | None = None
+
+    @model_validator(mode="after")
+    def _check_status(self) -> Self:
+        """Refuse a reason unless stopped, a result digest unless complete, the lack of either where due, and both or neither of plan and pins."""
+        problems: list[_Problem] = []
+        if (self.reason is not None) != (self.status == "stopped"):
+            problems.append((("reason",), self.reason, "a reason is set exactly when the run stopped"))
+        if (self.result_sha256 is not None) != (self.status == "complete"):
+            problems.append((("result_sha256",), self.result_sha256, "a result digest is set exactly when the run is complete"))
+        if (self.plan_sha256 is None) == (self.snowball is None):
+            problems.append((("plan_sha256",), self.plan_sha256, "a query run holds a plan digest, a snowball round its pins, never both"))
+        _refuse(self, problems)
+        return self
+
+
+# ---------------------------------------------------------------- fetched/
+def fetched_pdf_name(candidate: str, sha256: str) -> str:
+    """Return the file name of a fetched PDF: `<candidate id>-<first 12 hex of its sha256>.pdf`."""
+    return f"{candidate}-{sha256[:FETCHED_DIGEST_CHARS]}.pdf"
+
+
+class FetchAttempt(_Record):
+    """A download of one open-access location of a candidate: the https PDF URL, the outcome and the location's version and licence.
+
+    `fetched` holds HTTP status 200, the sha256 and size of the published PDF and no reason; `rejected` (never tried
+    again) and `failed` (transient, tried again) hold the reason and neither digest nor size; `status` is the last HTTP
+    status where there was one.
+    """
+
+    url: Annotated[str, StringConstraints(pattern=r"^https://")]
+    outcome: Literal["fetched", "rejected", "failed"]
+    reason: NonBlank | None = None
+    status: int | None = None
+    sha256: Sha256 | None = None
+    size: Annotated[int, Field(ge=1)] | None = None
+    version: str | None = None
+    license: str | None = None
+
+    @model_validator(mode="after")
+    def _check_outcome(self) -> Self:
+        """Refuse a digest or size unless fetched, a reason or a status other than 200 when fetched, and the lack of either where it belongs."""
+        fetched = self.outcome == "fetched"
+        problems: list[_Problem] = [
+            ((name,), getattr(self, name), f"{name} is set exactly when the outcome is fetched")
+            for name in ("sha256", "size")
+            if (getattr(self, name) is not None) != fetched
+        ]
+        if (self.reason is not None) == fetched:
+            problems.append((("reason",), self.reason, "a reason is set exactly when the outcome is not fetched"))
+        if fetched and self.status != HTTPStatus.OK:
+            problems.append((("status",), self.status, f"a fetched attempt has HTTP status {HTTPStatus.OK.value}"))
+        _refuse(self, problems)
+        return self
+
+
+class FetchReceipt(_Record):
+    """Content of `fetched/<id>.yaml`: every download attempt of a candidate in order and the name of its published PDF.
+
+    `pdf` is set exactly when an attempt is fetched, as the name (`fetched_pdf_name`) of the PDF of the last such attempt.
+    """
+
+    candidate: OpenAlexId
+    attempts: Annotated[list[FetchAttempt], Field(min_length=1)]
+    pdf: str | None = None
+
+    @model_validator(mode="after")
+    def _check_pdf(self) -> Self:
+        """Refuse a PDF name that is not the name of the last fetched attempt's PDF, or none."""
+        digests = [attempt.sha256 for attempt in self.attempts if attempt.sha256 is not None]
+        expected = fetched_pdf_name(self.candidate, digests[-1]) if digests else None
+        if self.pdf != expected:
+            _refuse(self, [(("pdf",), self.pdf, f"pdf must be {expected!r}, the PDF of the last fetched attempt")])
         return self

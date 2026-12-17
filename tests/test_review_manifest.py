@@ -17,6 +17,9 @@ Responsibilities:
   - Check that an out-of-scope work lists as not reviewed what its in-scope manifest would account for: its own
     alternative, one under a resource's `described_by` naming it, a resource proposal naming it and an alternative under
     no item path, while the in-scope manifest of the other work the resource names keeps only its own share
+  - Check that a screening manifest holds the candidate's title and abstract exactly, the abstract's sha256, the
+    criteria with their digest and its one candidate-owned item, is unchanged by another discovery, and refuses a
+    candidate awaiting its abstract and a project without criteria
 
 Design principles:
   - One small project built in memory (`build_project`), its page texts written by hand, so no PDF is read; the gate
@@ -27,12 +30,14 @@ This module does NOT:
 """
 
 import dataclasses
+import hashlib
 from types import MappingProxyType
 from typing import Any
 
 import pytest
 
 from src.evidence import evidence_text as text
+from src.project import project_candidates as candidates
 from src.project import project_schema as schema
 from src.project import project_store as store
 from src.review import review_manifest as manifest
@@ -320,3 +325,27 @@ def test_an_out_of_scope_work_lists_every_alternative_its_manifest_accounts_for_
     shared = {item.id: [reading.index for reading in item.readings] for item in alpha.items if item.owner == "shop-rig"}
     assert shared == {"@shop-rig:work_links[l1]": [3]}
     assert alpha.not_reviewed == ["alternatives[4]: display.title", "@shop-rig:alternatives[2]: description"]
+
+
+def _candidate(abstract: str | None) -> schema.Candidate:
+    discovery = {"run": "s1", "route": "seed", "level": 0}
+    return schema.Candidate.model_validate({"id": "W7", "title": "A title", "abstract": abstract, "discoveries": [discovery]})
+
+
+def test_a_screening_manifest_freezes_title_abstract_and_criteria_and_refuses_an_awaiting_candidate() -> None:
+    abstract = "  We learn\N{NO-BREAK SPACE}operators.\n"  # kept exactly, its surrounding whitespace included
+    settings = PROJECT.settings.model_copy(update={"inclusion_criteria": ["Operators", "Mass"]})
+    found = manifest.build_screening_manifest(_candidate(abstract), settings)
+    assert (found.key, found.title, found.abstract, found.criteria) == ("W7", "A title", abstract, ["Operators", "Mass"])
+    assert found.abstract_sha256 == hashlib.sha256(abstract.encode("utf-8")).hexdigest()
+    assert found.criteria_sha256 == candidates.criteria_sha256(settings)
+    assert [(item.id, item.owner_kind, item.owner, item.kind, item.readings) for item in found.items] == [
+        (manifest.SCREENING, "candidate", "W7", "screening", [])
+    ]
+    seen_again = _candidate(abstract).model_copy(update={"discoveries": [*_candidate(abstract).discoveries] * 2})
+    assert manifest.manifest_sha256(manifest.build_screening_manifest(seen_again, settings)) == manifest.manifest_sha256(found)
+    for awaiting in (None, "", " \n"):
+        with pytest.raises(ValueError, match="needs its abstract"):
+            manifest.build_screening_manifest(_candidate(awaiting), settings)
+    with pytest.raises(ValueError, match="inclusion criterion"):
+        manifest.build_screening_manifest(_candidate(abstract), PROJECT.settings)

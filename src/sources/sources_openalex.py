@@ -4,7 +4,6 @@ Responsibilities:
   - Declare `SourceWork`, the bibliographic record of a work as one source reports it (shared with `sources_crossref`),
     with the DOI whose Crossref print or issue date gave its year once sources_identify dated it
   - Look a work up by DOI (`/works/doi:<doi>`) and search titles (`/works?search=…&per_page=5`)
-  - Normalise a DOI: lower case, without a `https://doi.org/`, `dx.doi.org` or `doi:` prefix
 
 Design principles:
   - Ids are kept in their short form (`W` and digits); a work id of another form is refused, a reference of another
@@ -36,7 +35,6 @@ from . import sources_http as http
 HOST = "api.openalex.org"
 SEARCH_RESULTS = 5
 _ID_PREFIX = "https://openalex.org/"
-_DOI_PREFIXES = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:")
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +48,7 @@ class SourceWork:
     id : str | None
         OpenAlex work id (`W…`); None for Crossref.
     doi : str | None
-        Normalised DOI (`normalize_doi`).
+        Normalised DOI (`schema.normalize_doi`).
     title, authors, year, publication_date
         Bibliographic fields; authors are display names in author order.
     open_access : schema.OpenAccess | None
@@ -75,15 +73,7 @@ class SourceWork:
     year_doi: str | None = None
 
 
-def normalize_doi(doi: str) -> str:
-    """Return the DOI in lower case without surrounding whitespace and without a resolver or `doi:` prefix."""
-    text = doi.strip().lower()
-    for prefix in _DOI_PREFIXES:
-        text = text.removeprefix(prefix)
-    return text
-
-
-def _short_id(value: object) -> str | None:
+def short_id(value: object) -> str | None:
     """Return the `W…` id of an OpenAlex work URL, or None for another value."""
     short = value.removeprefix(_ID_PREFIX) if isinstance(value, str) else ""
     return short if re.fullmatch(schema.OPENALEX_ID_PATTERN, short) else None
@@ -96,7 +86,7 @@ def _text(value: object) -> str | None:
 
 def _work(data: Mapping[str, Any]) -> SourceWork:
     """Return the `SourceWork` of an OpenAlex work object, refusing one without a `W…` id."""
-    work_id = _short_id(data.get("id"))
+    work_id = short_id(data.get("id"))
     if work_id is None:
         msg = f"OpenAlex answered a work without a W id: {data.get('id')!r}"
         raise http.SourceError(msg)
@@ -108,7 +98,7 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
     return SourceWork(
         source="openalex",
         id=work_id,
-        doi=normalize_doi(doi) if (doi := _text(data.get("doi"))) else None,
+        doi=schema.normalize_doi(doi) if (doi := _text(data.get("doi"))) else None,
         title=_text(data.get("title")) or _text(data.get("display_name")),
         authors=tuple(
             name
@@ -118,13 +108,13 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
         year=year if isinstance(year, int) and not isinstance(year, bool) else None,
         publication_date=_text(data.get("publication_date")),
         open_access=schema.OpenAccess(is_oa=is_oa, url=_text(access.get("oa_url"))) if isinstance(is_oa, bool) and isinstance(access, dict) else None,
-        referenced_ids=tuple(short for reference in (references if isinstance(references, list) else []) if (short := _short_id(reference))),
+        referenced_ids=tuple(short for reference in (references if isinstance(references, list) else []) if (short := short_id(reference))),
     )
 
 
 def work_by_doi(client: http.JsonClient, doi: str) -> SourceWork | None:
     """Return the OpenAlex work of the DOI, or None when OpenAlex does not know it (404); its DOI may be an alias of the queried one."""
-    data = client.get(HOST, f"/works/doi:{normalize_doi(doi)}")
+    data = client.get(HOST, f"/works/doi:{schema.normalize_doi(doi)}")
     return None if data is None else _work(data)
 
 

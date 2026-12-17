@@ -9,6 +9,8 @@ Responsibilities:
   - Offer a filed PDF with text whose work is not identified one `identity` item, and list as `not_reviewed` the
     alternatives of the work and of the resources naming it that no item covers, for an out-of-scope work also those its
     items would carry
+  - Build a candidate's screening manifest (`build_screening_manifest`) with its digest (`manifest_sha256`), and name the
+    one rule of a candidate awaiting its abstract (`awaiting`)
 
 Design principles:
   - Pure: the project and the page texts come in, nothing is read or written
@@ -48,14 +50,19 @@ Notes:
   `sources_identify.TEXT_PAGES` pages, the pages its task shows; no manifest lists alternatives as not reviewed.
   Identity item: offered only for text on usable pages (`evidence.text.usable_pages`), never for a blank or garbled
   text layer.
+  Screening pass: a candidate's manifest holds its id, title, abstract (unchanged) with the sha256 of its UTF-8 bytes,
+  the ordered inclusion criteria with their digest and the one item `screening.decision` (owner kind `candidate`, no
+  readings, no PDF); its discoveries and decisions are not part of it, so a later discovery leaves it unchanged.
 
 """
 
+import hashlib
 from collections.abc import Collection, Sequence
 
 from pydantic_core import to_jsonable_python
 
 from src import evidence
+from src.project import project_candidates as candidates
 from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
@@ -67,6 +74,7 @@ PROPOSAL_LISTS = ("relations", "application_evidence", "work_links")
 SLOTS = ("implementations", "relations", "application_evidence")
 IDENTITY = "identity"  # id and path of the identity item
 BIBLIOGRAPHY = "metadata.bibliography"  # id and path of the metadata item of the metadata pass
+SCREENING = "screening.decision"  # id and path of a candidate's one item in the screening pass
 CELL_PREFIX = "matrix.cells."
 
 type _Owner = schema.Work | schema.Resource
@@ -265,3 +273,38 @@ def build_manifest(
     covered = {reading.index for item in found if item.owner_kind == "work" for reading in item.readings}
     uncovered = [_line(index, entry) for index, entry in enumerate(work.alternatives) if index not in covered]
     return model.WorkManifest(key=key, in_scope=True, items=found, not_reviewed=uncovered + unlinked)
+
+
+def awaiting(candidate: schema.Candidate) -> bool:
+    """Whether a candidate awaits its abstract (null, empty or whitespace only), so the screening pass gives it no unit."""
+    return not (candidate.abstract or "").strip()
+
+
+def build_screening_manifest(candidate: schema.Candidate, settings: schema.ProjectSettings) -> model.ScreeningManifest:
+    """Return the frozen input of a candidate in the screening pass: title and abstract exactly as recorded, the criteria and its one item.
+
+    Raises
+    ------
+    ValueError
+        If the candidate awaits its abstract (`awaiting`) or the project has no inclusion criterion.
+
+    """
+    if awaiting(candidate) or candidate.abstract is None or not settings.inclusion_criteria:
+        msg = f"candidate {candidate.id}: screening needs its abstract and at least one inclusion criterion"
+        raise ValueError(msg)
+    key = candidate.id
+    item = model.Item(id=SCREENING, owner_kind="candidate", owner=key, path=SCREENING, kind="screening", value=None, quote_required=True, cites=key)
+    return model.ScreeningManifest(
+        key=key,
+        title=candidate.title,
+        abstract=candidate.abstract,
+        abstract_sha256=hashlib.sha256(candidate.abstract.encode("utf-8")).hexdigest(),
+        criteria=list(settings.inclusion_criteria),
+        criteria_sha256=candidates.criteria_sha256(settings),
+        items=[item],
+    )
+
+
+def manifest_sha256(manifest: model.ScreeningManifest) -> str:
+    """Return the sha256 of a screening manifest's canonical JSON, the digest a screening plan pins per unit."""
+    return hashlib.sha256(model.canonical_json(manifest).encode("utf-8")).hexdigest()

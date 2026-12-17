@@ -28,6 +28,8 @@ Notes:
 
 from typing import Any
 
+from src.project import project_schema as schema
+
 from . import sources_http as http
 from . import sources_openalex as openalex
 
@@ -70,7 +72,7 @@ def _message(client: http.JsonClient, normalized: str) -> dict[str, Any] | None:
         return None
     message = data.get("message")
     answered = message.get("DOI") if isinstance(message, dict) else None
-    if not isinstance(message, dict) or not isinstance(answered, str) or openalex.normalize_doi(answered) != normalized:
+    if not isinstance(message, dict) or not isinstance(answered, str) or schema.normalize_doi(answered) != normalized:
         msg = f"Crossref answered DOI {normalized} without a message object for that DOI (its DOI: {answered!r})"
         raise http.SourceError(msg)
     return message
@@ -88,7 +90,7 @@ def issue_year(client: http.JsonClient, doi: str) -> int | None:
         If the answer has no message object whose `DOI` is the queried DOI.
 
     """
-    message = _message(client, openalex.normalize_doi(doi))
+    message = _message(client, schema.normalize_doi(doi))
     if message is None:
         return None
     issue = message.get("journal-issue")
@@ -106,7 +108,7 @@ def work_by_doi(client: http.JsonClient, doi: str) -> openalex.SourceWork | None
         If the answer has no message object whose `DOI` is the queried DOI.
 
     """
-    normalized = openalex.normalize_doi(doi)
+    normalized = schema.normalize_doi(doi)
     message = _message(client, normalized)
     if message is None:
         return None

@@ -5,23 +5,26 @@ Responsibilities:
     agent, sequentially at most 10 requests per second, with up to 3 retries and exponential backoff on 429 and 5xx
   - Send the OpenAlex API key, when one is given, as the `api_key` query parameter of OpenAlex requests
   - Cache every answer as `<cache>/<host>/<sha256 of the URL without the key>.json`, a 404 as a miss, and serve the cache
-    before any request
+    before any request; that URL (`request_url`) is also the one a search run records; remove the cached answer its
+    caller refused (`forget`), so the next `get` of that request sends it again
   - Read the `NAME=value` lines of an environment file (`read_env_file`)
 
 Design principles:
   - The transport itself sends only https requests to the two hosts and refuses every redirect, so no caller of `fetch`
-    reaches anything else; a caller passes only the query parameters `search` and `per_page`, so no mailto, key or other
-    personal data enters a request or a cache file from outside
+    reaches anything else; a caller passes only the query parameters `search`, `per_page`, `select`, `filter`, `cursor`
+    and `sort`, whose values come from a title, a search plan, an OpenAlex id or a cursor the API returned, so no mailto,
+    key or other personal data enters a request or a cache file from outside
   - The API key appears only in the URL sent, where the client adds it: never in a cache file name or content, an error
     message, a shown URL or the client's `repr`; an answer that holds it in any decoded string, object keys included, is
     refused, fresh or cached; errors from the transport are re-raised with the key masked and without their chained
     cause, which may hold the keyed URL
   - A cache file records the URL it answers and is validated before it is served; a file that does not match is refused,
-    never rebuilt; files are published atomically and never overwritten
+    never rebuilt; files are published atomically, never overwritten, and removed only by a caller's `forget`
   - The transport is injectable, so tests make no network request
 
 This module does NOT:
-  - Interpret the JSON, refresh cached answers, run requests in parallel or read the key from anywhere but its caller
+  - Interpret the JSON or refresh cached answers on its own (a caller that refuses an answer forgets it), run requests in
+    parallel or read the key from anywhere but its caller
 
 Notes:
   Cache file:
@@ -48,7 +51,7 @@ HOSTS = frozenset({"api.openalex.org", "api.crossref.org"})
 USER_AGENT = "llm-literature-mapping"
 KEY_VARIABLE = "OPENALEX_API_KEY"
 _KEY_HOST = "api.openalex.org"
-_PARAMS = frozenset({"search", "per_page"})  # the query parameters of the lookups; the client adds the key itself
+_PARAMS = frozenset({"search", "per_page", "select", "filter", "cursor", "sort"})  # what a caller may pass; the client adds the key
 _MIN_INTERVAL = 0.1  # seconds between two requests: at most 10 per second
 _RETRIES = 3
 _BACKOFF = 1.0  # seconds before the first retry, doubled for every further one
@@ -127,6 +130,25 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def request_url(host: str, path: str, params: Mapping[str, str] | None = None) -> str:
+    """Return the URL `JsonClient.get` requests and keys its cache by: the path quoted, the parameters sorted, no API key.
+
+    Raises
+    ------
+    ValueError
+        If the host is not one of the two or a parameter is not one of the six of `JsonClient.get`.
+
+    """
+    if host not in HOSTS:
+        msg = f"host {host!r} is not one of {sorted(HOSTS)}"
+        raise ValueError(msg)
+    if unknown := set(params or {}) - _PARAMS:
+        msg = f"query parameters {sorted(unknown)} are not among {sorted(_PARAMS)}; the client adds the API key itself"
+        raise ValueError(msg)
+    query = urllib.parse.urlencode(sorted((params or {}).items()))
+    return urllib.parse.urlunsplit(("https", host, urllib.parse.quote(path, safe="/:"), query, ""))
+
+
 @dataclass
 class JsonClient:
     """Cached, paced JSON GET client of the two hosts.
@@ -159,13 +181,14 @@ class JsonClient:
         path : str
             URL path; it is quoted here.
         params : Mapping[str, str] | None
-            Query parameters, only `search` and `per_page`; the client adds the API key itself.
+            Query parameters, only `search`, `per_page`, `select`, `filter`, `cursor` and `sort`; the client adds the API
+            key itself.
 
         Raises
         ------
         ValueError
-            If the host is not one of the two, a parameter is neither `search` nor `per_page`, or a cache file does not
-            record this URL with a valid answer.
+            If the host is not one of the two, a parameter is not one of the six, or a cache file does not record this URL
+            with a valid answer.
         FileNotFoundError
             If the cache folder is missing.
         SourceError
@@ -173,18 +196,11 @@ class JsonClient:
             answer, fresh or cached, holds the API key.
 
         """
-        if host not in HOSTS:
-            msg = f"host {host!r} is not one of {sorted(HOSTS)}"
-            raise ValueError(msg)
-        if unknown := set(params or {}) - _PARAMS:
-            msg = f"query parameters {sorted(unknown)} are not among {sorted(_PARAMS)}; the client adds the API key itself"
-            raise ValueError(msg)
+        url = request_url(host, path, params)
         if not self.cache.is_dir():
             msg = f"cache folder {self.cache} does not exist"
             raise FileNotFoundError(msg)
-        query = urllib.parse.urlencode(sorted((params or {}).items()))
-        url = urllib.parse.urlunsplit(("https", host, urllib.parse.quote(path, safe="/:"), query, ""))
-        cache_file = self.cache / host / f"{hashlib.sha256(url.encode()).hexdigest()}.json"
+        cache_file = self._cache_file(host, url)
         if cache_file.exists():
             return self._screened(url, _cached(cache_file, url))
         status, body = self._request(host, url)
@@ -192,6 +208,14 @@ class JsonClient:
         cache_file.parent.mkdir(exist_ok=True)
         files.write_new_text(cache_file, json.dumps({"url": url, "status": status, "body": data}, ensure_ascii=False, sort_keys=True))
         return data
+
+    def forget(self, host: str, path: str, params: Mapping[str, str] | None = None) -> None:
+        """Remove the cached answer of a request (`get`'s arguments), if any, so the next `get` sends it again: for an answer its caller refused."""
+        self._cache_file(host, request_url(host, path, params)).unlink(missing_ok=True)
+
+    def _cache_file(self, host: str, url: str) -> Path:
+        """Return the cache file of a request URL: `<cache>/<host>/<sha256 of the URL>.json`."""
+        return self.cache / host / f"{hashlib.sha256(url.encode()).hexdigest()}.json"
 
     def _mask(self, text: str) -> str:
         """Return the text with the API key, plain and URL-encoded, masked."""

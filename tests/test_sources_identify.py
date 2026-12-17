@@ -810,6 +810,15 @@ def test_a_held_project_lock_refuses_the_run_before_any_request(project: Path) -
     assert (api.calls, (project / "reports").exists()) == ([], False)
 
 
+def test_a_pending_review_apply_refuses_the_run_before_any_request(project: Path) -> None:
+    (project / f"{common.locks.PENDING}r1").write_text("{}\n", encoding="utf-8")
+    api, works = FakeApi(answers()), {path.name: path.read_bytes() for path in (project / "works").iterdir()}
+    with pytest.raises(common.locks.LockError, match=r"\.review\.pending\.r1.*recover"):
+        identify.identify_works(project, project.parent / "cache", env={}, transport=api)
+    assert (api.calls, (project / "reports").exists()) == ([], False)
+    assert {path.name: path.read_bytes() for path in (project / "works").iterdir()} == works
+
+
 def test_the_script_passes_the_proposed_dois_of_a_review_run(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = project.parent / "identification_proposals.yaml"
     entry = f"- work: {BETA}\n  doi: 10.1000/beta\n  title: Beta Method\n  group: g1\n  ref: {'a' * 64}\n"

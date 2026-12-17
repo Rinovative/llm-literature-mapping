@@ -127,7 +127,7 @@ class Root:
 
     def marker(self) -> Path:
         """Return the crash marker of the run."""
-        return self.project / f".review.pending.{RUN}"
+        return self.project / f"{common_locks.PENDING}{RUN}"
 
     def stage(self, group: str, stage: str, answer: Callable[[Mapping[str, Any]], dict[str, Any]], works: Sequence[str] = (BETA,)) -> None:
         """Prepare a stage of the group (of the works, for the worker), write the answer built from its task and ingest it."""
@@ -237,7 +237,7 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _unchanged(root: Root, before: list[bytes]) -> None:
     assert root.records() == before
-    assert not list(root.project.glob(".review.pending.*"))
+    assert not list(root.project.glob(f"{common_locks.PENDING}*"))
 
 
 def _after_verification(monkeypatch: pytest.MonkeyPatch, change: Callable[[model.GroupOutcome], model.GroupOutcome]) -> list[bool]:
@@ -421,8 +421,8 @@ def test_a_file_changed_during_the_staging_refuses_before_the_marker(
     root = at("single")
     stage, changed = review_apply._stage, []
 
-    def staging(*args: object) -> object:
-        staged = stage(*args)  # type: ignore[arg-type]
+    def staging(*args: object, **options: bool) -> object:
+        staged = stage(*args, **options)  # type: ignore[arg-type]
         change(root)
         changed.append(root.records())
         return staged
@@ -509,7 +509,7 @@ def test_a_run_lock_held_by_another_process_refuses_before_the_staging_is_touche
 ) -> None:
     root = at("single")
     if call == "apply":
-        _die_at(root, monkeypatch, ".review.pending.")  # a staging this apply would otherwise move aside
+        _die_at(root, monkeypatch, common_locks.PENDING)  # a staging this apply would otherwise move aside
     else:
         _crash(root, monkeypatch, 0)  # a staging this recover would otherwise replace the records from
     with held(root.run / ".apply.lock"):
@@ -546,7 +546,7 @@ def test_a_file_system_type_outside_the_list_refuses(at: Callable[[str], Root], 
     assert not (root.run / ".apply.lock").exists()
 
 
-@pytest.mark.parametrize("name", [".review.pending.other-run", "works/.review.0123456789abcdef.tmp"], ids=["marker", "temporary-file"])
+@pytest.mark.parametrize("name", [f"{common_locks.PENDING}other-run", "works/.review.0123456789abcdef.tmp"], ids=["marker", "temporary-file"])
 def test_an_existing_marker_or_temporary_file_refuses_the_apply(at: Callable[[str], Root], name: str) -> None:
     root = at("single")
     before = root.records()
@@ -579,7 +579,7 @@ def _die_at(root: Root, monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
 
 @pytest.mark.parametrize(
     ("failing", "left"),
-    [("apply.journal.json", ["apply"]), (".review.pending.", ["apply", "apply.journal.json"])],
+    [("apply.journal.json", ["apply"]), (common_locks.PENDING, ["apply", "apply.journal.json"])],
     ids=["before-the-journal", "before-the-marker"],
 )
 def test_an_apply_moves_aside_the_staging_of_an_attempt_that_died_before_its_marker(
@@ -601,7 +601,7 @@ def test_an_apply_moves_aside_the_staging_of_an_attempt_that_died_before_its_mar
 def test_a_plan_naming_a_group_without_folder_refuses_the_apply_before_it_writes(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
     """A start that stopped before it prepared its second planned group: not even an earlier attempt's staging moves aside."""
     root = at("single")
-    _die_at(root, monkeypatch, ".review.pending.")
+    _die_at(root, monkeypatch, common_locks.PENDING)
     groups = [{"name": "g1", "works": [BETA]}, {"name": "g2", "works": [ALPHA]}]
     plan = model.RunPlan.model_validate({"project": root.project.name, "group_size": 1, "groups": groups, "models": MODELS})
     (root.run / model.PLAN).write_text(store.dump_record(plan), encoding="utf-8")
@@ -677,14 +677,14 @@ def test_the_marker_and_every_target_folder_are_synced_in_durable_order(
         link(source, target)
 
     def unlinked(self: Path, *, missing_ok: bool = False) -> None:
-        if self.name.startswith(".review.pending."):
+        if self.name.startswith(common_locks.PENDING):
             note("unlink", self)
         unlink(self, missing_ok=missing_ok)
 
     for owner, name, spy in ((common_files, "sync_folder", synced), (os, "replace", renamed), (os, "link", linked), (Path, "unlink", unlinked)):
         monkeypatch.setattr(owner, name, spy)
     root.recover() if crashed else root.apply()
-    marker, targets = f"demo/.review.pending.{RUN}", [f"demo/{path}" for path in TARGETS]
+    marker, targets = f"demo/{common_locks.PENDING}{RUN}", [f"demo/{path}" for path in TARGETS]
     first = min(index for index, (kind, path) in enumerate(events) if kind == "rename" and path in targets)
     cleared = events.index(("unlink", marker))
     assert events.index(("sync", "demo")) < first  # the marker durable before the first replacement, also in recover

@@ -20,7 +20,8 @@ Responsibilities:
     source of a year it dated, and the found work as the source of every other row
   - Add a `cites` relation for every work of the run in the OpenAlex reference list that has no relation from the work yet
   - Check that the first two pages of the filed PDF name the identified title and an author, and report a declared PDF
-    that is not filed; the check is `pdf_identity` on the record's metadata (public, the review's scope uses it), run here
+    that is not filed; the check is `pdf_identity` on the record's metadata (public, the review's scope uses it; its title
+    similarity `pdf_title_score` is public too, the fetch checks a downloaded PDF's title with it), run here
     on the record as the found work identifies it; a filed PDF whose text layer is unusable (blank or garbled,
     `evidence.text.usable_pages`) counts as one without text: an identified work gets the PDF check `no_text`, one not
     identified yet stays unresolved (below) with the PDF check `not_identified`
@@ -29,8 +30,9 @@ Responsibilities:
   - Publish `<project>/reports/identify.md` with the counts, the problems and the unused proposals of the run
 
 Design principles:
-  - One writer per project: the whole run holds the project lock (`common.locks.PROJECT_LOCK`) and needs a project
-    folder on a local file system, as the import of PDFs and the review's apply do
+  - One writer per project: the whole run holds the project lock (`common.locks.hold_project`, which refuses while a
+    review apply is pending recovery) and needs a project folder on a local file system, as the import of PDFs and the
+    review's apply do
   - Fail closed before any write: a held project lock, a cache folder inside the project folder, an unknown or repeated
     key, a proposal for a key that is no work of the run or a used proposal without DOI (both refused before any
     request), a PDF that PDFium cannot read or whose sha256 differs from its record, an invalid changed work, a refused
@@ -86,7 +88,7 @@ Notes:
     a title is matched (title search, PDF check) in lower case after Unicode NFKC and whitespace collapse; an author
     surname in the PDF check after `typography.fold_accents`, NFKC and whitespace collapse on both sides, in any case
     against a text that keeps its case, so that only lowercase letters the page prints as affiliation marks may follow
-    it (`pdf_identity`); a DOI by `normalize_doi`; a record field is compared exactly with the cleaned source value, so
+    it (`pdf_identity`); a DOI by `schema.normalize_doi`; a record field is compared exactly with the cleaned source value, so
     `2021-05` and `2021-05-03` differ, and the report shows both values as Python's `repr` writes them, with every
     space beside another space escaped too, in a Markdown code span, so a difference in whitespace, an HTML entity or
     markup stays visible.
@@ -275,7 +277,7 @@ def load_texts(pdf: Path, cache: Path) -> evidence.text.PageTexts:
 
 def _record_doi(work: schema.Work) -> str | None:
     """Return the work's normalised record DOI, None when it has none (empty or blank)."""
-    return openalex.normalize_doi(work.metadata.doi or "") or None
+    return schema.normalize_doi(work.metadata.doi or "") or None
 
 
 def _pdf_texts(project: Path, work: schema.Work, cache: Path) -> tuple[str, ...] | None:
@@ -299,7 +301,7 @@ def _pdf_texts(project: Path, work: schema.Work, cache: Path) -> tuple[str, ...]
 def _pdf_doi(texts: Sequence[str]) -> str | None:
     """Return the first DOI in the texts, trailing punctuation stripped and normalised."""
     found = _DOI_IN_TEXT.search("\n".join(texts))
-    return openalex.normalize_doi(found.group().rstrip(_DOI_TRAILING)) if found else None
+    return schema.normalize_doi(found.group().rstrip(_DOI_TRAILING)) if found else None
 
 
 def _title_ratio(found: openalex.SourceWork, title: str) -> float:
@@ -336,6 +338,11 @@ def _title_block(texts: Sequence[str]) -> str:
 def _title_score(title: str, text: str) -> float:
     """Return the `partial_ratio` of the cleaned and normalised title against the normalised text."""
     return fuzz.partial_ratio(_norm(typography.clean_title(title)), _norm(text))  # markup is no title text
+
+
+def pdf_title_score(title: str, texts: Sequence[str]) -> float:
+    """Return the similarity of the cleaned title in the first `TEXT_PAGES` page texts, which a PDF check compares with `PDF_TITLE_SIMILARITY`."""
+    return _title_score(title, " ".join(texts[:TEXT_PAGES]))  # the raw text: normalising twice may compose a lowered letter with its mark
 
 
 def _by_doi(client: http.JsonClient, doi: str) -> openalex.SourceWork | None:
@@ -395,7 +402,7 @@ def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] |
     unused = proposal if record_doi and proposal else None
     route: Route = "record_doi"
     if not record_doi and proposal:
-        record_doi, route = openalex.normalize_doi(proposal), "proposal_doi"
+        record_doi, route = schema.normalize_doi(proposal), "proposal_doi"
     if record_doi:
         found = _by_doi(client, record_doi)
         contradiction = (record_doi, pdf_doi) if pdf_doi and pdf_doi != record_doi else None
@@ -516,7 +523,7 @@ def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
     text = _norm(joined)
     if not text:
         return PdfCheck("no_text", "")
-    score = _title_score(metadata.title, joined)  # the raw text: normalising twice may compose a lowered letter with its mark
+    score = pdf_title_score(metadata.title, texts)
     bibliography = metadata.bibliography  # its families are the surnames, a multi-word one searched as one phrase
     fold = typography.fold_accents
     if bibliography is None:
@@ -652,8 +659,9 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
         is unknown or repeated, a proposal names no work of the run or no DOI for a work without one, PDFium cannot read
         a filed PDF, a PDF has another sha256 than its record or a changed work is invalid.
     RuntimeError
-        If another holder, in this or another process, holds the project lock or the project folder lies on no local
-        file system (`common.locks`); every record is unchanged then.
+        If another holder, in this or another process, holds the project lock, a review apply is pending recovery
+        (`common.locks.hold_project`) or the project folder lies on no local file system (`common.locks`); every record
+        is unchanged then.
     FileNotFoundError
         If the cache folder is missing.
     FileExistsError
@@ -670,7 +678,7 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
 
     """
     common.locks.require_local(project)
-    with common.locks.hold(project / common.locks.PROJECT_LOCK, _HELD):
+    with common.locks.hold_project(project, _HELD):
         client = cache_client(project, cache, env, transport)
         loaded = store.load_project(project)
         chosen = sorted(loaded.works) if keys is None else sorted(keys)
@@ -682,7 +690,7 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
         if stray := sorted(set(proposed) - set(chosen)):
             msg = f"proposals name keys that are no work of the run: {stray}"
             raise ValueError(msg)
-        if empty := sorted(key for key, doi in proposed.items() if not _record_doi(loaded.works[key]) and not openalex.normalize_doi(doi)):
+        if empty := sorted(key for key, doi in proposed.items() if not _record_doi(loaded.works[key]) and not schema.normalize_doi(doi)):
             msg = f"proposals name no DOI for works without record DOI: {empty}"
             raise ValueError(msg)
         texts = {key: _pdf_texts(project, loaded.works[key], cache) for key in chosen}

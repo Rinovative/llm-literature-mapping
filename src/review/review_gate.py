@@ -12,6 +12,8 @@ Responsibilities:
     entry per changed field
   - Give an item's value after a candidate (`result`): the value a gated candidate carries and the apply compares its
     applied value with
+  - Judge a screening candidate against its candidate's frozen abstract and criteria (module notes, screening), the
+    one validator of a screening decision for every stage and the apply's replay
 
 Design principles:
   - Pure: the project and the page texts and page layouts by work key come in, nothing is read or written; a gated
@@ -33,6 +35,12 @@ This module does NOT:
   - Check a proposed DOI: the identification's own gate and PDF check judge it on its next run
 
 Notes:
+  Screening: a candidate of a screening manifest is gated with the binding None, its value the canonical
+  `review_model.ScreeningValue`; it is refused for an action other than correct, any other field than item, action and
+  value set, a value of another shape (an outcome other than include, exclude or insufficient_evidence, a criterion
+  that is no non-negative integer (a bool none either), a blank reason text or quote), include or exclude without a
+  reason, a criterion index outside the manifest's criteria, a criterion cited twice, or a quote that does not stand
+  literally (`str.find`, exact characters) in the frozen abstract. insufficient_evidence may give no reason.
   Quote destinations: a statement or setup takes its primary quote and any supporting ones; a cell with a positive code
   likewise into `matrix.locators` and `matrix.supporting`, a `?` or en-dash cell and an empty statement or cell kept
   take none but a `search`; an implementation's quotes go to `how`, its transfer takes exactly one `premise`; a relation
@@ -264,16 +272,26 @@ Notes:
   edits did not join (no wrap is joined a second time); the title and year checks and the stored locators stay those
   of the page itself. The view counts only when it refuses no byline; else the page's reasons stand. A line of the
   joined text has a layout only when it is one line of the page with as many words. The name font is the font of the
-  word holding the occurrence's first letter after a leading `By` and markers, the first quoted person's; without a
-  layout of that word there is no view. The author region runs from the occurrence's first line through its lines and
-  the annotation lines right after them: lines whose font is at least 0.5 pt smaller than the name font, or of its
+  occurrence's first letter after a leading `By` and markers that (c) leaves as printed (an envelope, found first on
+  the occurrence's lines, is no person's letter), the first quoted person's: the dominant font of its word, or, where
+  that is an envelope font (an envelope glued to the letter won the word's tie), the font of that character itself,
+  placed in its word as (c) places characters, so scaled small capitals keep the font of most letters, not their larger
+  initial's; without a layout of that word there is no view. The
+  author region runs from the occurrence's first line through its lines and the annotation lines right after them: lines
+  whose font is at least 0.5 pt smaller than the name font, or of its
   size and lighter by a factor of 1.3 where the name font is so much heavier (bold names over regular affiliations),
   and none of whose words holding a letter is set in the name font (its size and font name); a line as large as the
   name font or larger is never one, nor is a reference heading or a `To cite this article:` or `To link to this
-  article:` line, which T never edits. T only (a) drops each annotation line of the region after its first line and
+  article:` line, which T never edits. T only (a) drops each annotation line of the region after its first line,
   (b) writes `, ` for the space between two words of the occurrence on a name-font line at a gutter, a gap of at least
   1 em and 3 times every other gap of those words (none with a negative gap or no ordinary one, none beside a
-  separator or bar already printed). There is no view when a line T would drop holds an ORCID-like span other than a
+  separator or bar already printed), and (c) writes `✉` for the corresponding author's envelope that IEEE and
+  Springer set as the letter `B` in a symbol font: on each line of the occurrence from the first person's that has a
+  layout and that (a) keeps, each upper-case `B` whose font name is in the closed set `_ENVELOPE_FONTS` (`MarVoSym`),
+  with `(` right before it and `)` right after it the three characters together (`Rui FanB`, `Cheng1,2(B)`), placed
+  by its word's characters and only where the word's token in the joined text is its printed text, so the rules
+  above judge it as the marker symbol `✉`; a `B` in any other font, a lower-case `b` and other characters stay as
+  printed, and the view is entered only as above. There is no view when a line T would drop holds an ORCID-like span other than a
   valid ORCID (Byline attestation), or when the occurrence's kept lines holding a letter cannot be read in text order,
   since one has no layout, baseline or box, or two stand on one baseline (within 0.5 pt) with the later starting left
   of the earlier's right edge (columns read out of order). T never edits a line where a title occurrence's title stands
@@ -283,7 +301,8 @@ Notes:
   CMR10 345, Helvetica-Bold 740 / Helvetica 520). Residuals: a person printed on a line of their own in a smaller or
   lighter font than the other authors is dropped like an affiliation, and every smaller line below the byline falls
   into its region, so the line that follows it there is the next one in the name font's size or larger, the checker
-  remaining the guard.
+  remaining the guard; an envelope on a line of its own above the first person's is no person's letter but stays as
+  printed, so that byline refuses.
   Cost: persons, separators and marker runs are matched whole (atomic groups, possessive quantifiers; an annotation is
   closed words or one e-mail token taken possessively from a token's start, so a scan of a line stays linear), so no
   match backtracks over the ways to read the text before it, and lines are classified once, never tried as slices (a
@@ -393,6 +412,8 @@ _LEAD = re.compile(rf"\s*(?:{_BY.pattern})?{_MARKERS}\s*")  # what may stand bef
 # Helvetica 520, NimbusRomNo9L-Medi 816 / -Regu 555); a gutter is a word gap of at least 1 em and 3 times every other gap
 # of the line (names 0.27-0.5 em apart, gutters 1.9-4.3 em); two rows within 0.5 pt of one baseline stand on one
 _SMALLER, _BOLDER, _GUTTER, _BIMODAL, _BASELINE = 0.5, 1.3, 1.0, 3.0, 0.5
+_ENVELOPE_FONTS = frozenset({"MarVoSym"})  # the symbol fonts whose `B` is the corresponding author's envelope (module notes, Layout view)
+_ENVELOPE = "✉"  # the marker symbol the layout view writes for that envelope
 _FIELDS = ("title", "authors", "year", "citation_label")  # the bibliographic fields a metadata item decides together
 _FILLED = frozenset({"keep", "correct", "add", "remove"})
 _EXISTING = frozenset({"keep", "correct", "remove"})
@@ -1113,27 +1134,63 @@ def _crossed(lines: Sequence[evidence.layout.Line | None]) -> bool:
     return len(placed) != len(lines) or any(abs(one - other) <= _BASELINE and later[0] < earlier[2] for (one, earlier), (other, later) in pairs)
 
 
-def _region(found: re.Match[str], lines: Sequence[evidence.layout.Line | None], offsets: Sequence[int], titled: set[int]) -> dict[range, str] | None:
+def _envelopes(row: str, at: int, line: evidence.layout.Line, printed: str) -> dict[range, str]:
+    """Return the edits (c) of the layout view on one line of the page's joined text starting at `at` (module notes).
+
+    Each `B` set in a font of `_ENVELOPE_FONTS` is written `✉`, with `(` right before it and `)` right after it the three
+    together. The line's tokens are those `_laid` counts against its words (`str.split`, none on a line of whitespace
+    alone); `_lines` normalizes each line, so a nonempty one holds them apart by single spaces and each token starts one
+    after the one before. `printed` is the page's text the layout maps: a word whose token in the line is not its printed
+    text (the joined text normalized it) is left as it is, so a position is never guessed.
+    """
+    edits: dict[range, str] = {}
+    start = at
+    for word, token in zip(line.words, row.split(), strict=True):
+        if token == printed[word.start : word.end]:  # so the token's characters are the word's, one font each
+            for index, font in enumerate(word.fonts):
+                if font.name in _ENVELOPE_FONTS and token[index] == "B":
+                    wrapped = int(index > 0 and token[index - 1 : index + 2] == "(B)")
+                    edits[range(start + index - wrapped, start + index + 1 + wrapped)] = _ENVELOPE
+        start += len(token) + 1
+    return edits
+
+
+def _region(
+    found: re.Match[str], lines: Sequence[evidence.layout.Line | None], offsets: Sequence[int], titled: set[int], printed: str
+) -> dict[range, str] | None:
     """Return the edits of the layout view at a byline occurrence, by the span of the page's text they replace (module notes).
 
-    None when the name font cannot be established (no letter after the leading markers or `By`, or no layout of its
-    word), when a line the view would drop holds an ORCID-like span other than a valid ORCID (`_malformed`), or when
-    the rows of the occurrence it keeps holding a letter cannot be read in text order (`_crossed`). `lines` are the
-    layout lines of the text's lines, `offsets` their starts in it, `titled` the lines a title occurrence touches, never
-    edited.
+    The name font is the dominant font of the word holding the occurrence's first letter after the leading markers, `By`
+    and the envelopes (c) writes; where that is an envelope font (an envelope glued to the letter won the word), the
+    letter's own font, placed in its word as `_envelopes` places characters. So scaled small capitals keep the font of
+    most letters, not their larger initial's. None when it cannot be established (no such letter, or no layout of its
+    word), when a line the view would drop holds an ORCID-like span other than a valid ORCID (`_malformed`), or when the
+    rows of the occurrence it keeps holding a letter cannot be read in text order (`_crossed`). `lines` are the layout
+    lines of the text's lines, `offsets` their starts in it, `titled` the lines a title occurrence touches, never edited,
+    and `printed` the page's text the layout maps (`_envelopes`).
     """
     text, (start, end) = found.string, found.span()
     rows = text.split("\n")
     first, last = text.count("\n", 0, start), text.count("\n", 0, end)
-    opened = _LEAD.match(found[0])
-    letter = _LETTER.search(text, start + (opened.end() if opened else 0), end)  # the first quoted person's first letter
+    envelopes = {  # (c) found first on the occurrence's lines, by their original offsets: a character it rewrites is no person's letter
+        row: _envelopes(rows[row], offsets[row], line, printed)
+        for row, line in enumerate(lines[first : last + 1], first)
+        if line is not None and row not in titled and not _boundary(rows[row])
+    }
+    opened, marks = _LEAD.match(found[0]), [span for made in envelopes.values() for span in made]
+    letters = _LETTER.finditer(text, start + (opened.end() if opened else 0), end)
+    letter = next((one for one in letters if not any(one.start() in span for span in marks)), None)  # the first quoted person's first letter
     if letter is None:
         return None
     head = text.count("\n", 0, letter.start())
-    lead, line = rows[head].count(" ", 0, letter.start() - offsets[head]), lines[head]  # its word on its line
+    at = letter.start() - offsets[head]  # its position on its line
+    lead, line = rows[head].count(" ", 0, at), lines[head]  # its word on its line
     if line is None or lead >= len(line.words):
         return None
-    name = line.words[lead].font  # the name font
+    word, token = line.words[lead], rows[head].split()[lead]
+    within = at - rows[head].rfind(" ", 0, at) - 1  # its position in its word, placed as `_envelopes` places characters
+    envelope = word.font.name in _ENVELOPE_FONTS and token == printed[word.start : word.end]  # a glued envelope won the word
+    name = word.fonts[within] if envelope else word.font  # the name font: the word's, the letter's own where an envelope won it
 
     def droppable(row: int) -> bool:  # an annotation line no title occurrence touches
         return row not in titled and _annotation(rows[row], lines[row], name)
@@ -1158,6 +1215,9 @@ def _region(found: re.Match[str], lines: Sequence[evidence.layout.Line | None], 
                 continue  # a separator already stands there
             spot = offsets[row] + sum(len(token) + 1 for token in tokens[: index + 1]) - 1
             edits[range(spot, spot + 1)] = ", "
+    for row in range(head, last + 1):  # (c) the envelope in a symbol font on a kept line of the occurrence from the first person's
+        if row not in dropped:
+            edits |= envelopes.get(row, {})
     return edits
 
 
@@ -1199,7 +1259,7 @@ def _view(layout: evidence.layout.PageLayout | None, page: str, seen: _Seen, spa
     titled = {row for found in seen.get("title", []) for row in _titled(found, span)}
     lines, edits = _laid(layout, rows), dict[range, str]()
     for found in bylines:
-        made = _region(found, lines, offsets, titled)
+        made = _region(found, lines, offsets, titled, layout.text)
         if made is None:
             return None
         edits |= made
@@ -1594,9 +1654,34 @@ def result(item: model.Item, candidate: model.Candidate, new: _Owner) -> object:
     return schema.resolve_field(new, item.path)
 
 
+def _screened(manifest: model.ScreeningManifest, item: model.Item, candidate: model.Candidate, ref: str) -> model.Gated | model.Refused:
+    """Judge a screening candidate against its frozen abstract and criteria (module notes, screening); no PDF is bound."""
+    reasons = [] if candidate.action == "correct" else [f"action {candidate.action}: a screening decision is only correct"]
+    given = {name: getattr(candidate, name) for name in ("quotes", "cited", "premise", "search", "readings", "proposal", "reason")}
+    reasons += [f"surplus {name}: a screening candidate carries only its value" for name, value in given.items() if value not in (None, [])]
+    try:
+        value = model.ScreeningValue.model_validate(candidate.value)
+    except ValidationError as error:
+        reasons += [f"value {_location(entry)}{entry['msg']}" for entry in error.errors(include_url=False)]
+        return model.Refused(item=item.id, ref=ref, reasons=reasons)
+    if value.outcome != "insufficient_evidence" and not value.reasons:
+        reasons.append(f"{value.outcome} needs at least one reason")
+    cited = [reason.criterion for reason in value.reasons]
+    for index, reason in enumerate(value.reasons):
+        if reason.criterion >= len(manifest.criteria):
+            reasons.append(f"reasons[{index}]: criterion {reason.criterion} is no index of the {len(manifest.criteria)} criteria")
+        if manifest.abstract.find(reason.quote) < 0:
+            reasons.append(f"reasons[{index}]: the quote does not stand literally in the abstract")
+    if repeated := sorted({criterion for criterion in cited if cited.count(criterion) > 1}):
+        reasons.append(f"criteria cited more than once: {repeated}")
+    if reasons:
+        return model.Refused(item=item.id, ref=ref, reasons=reasons)
+    return model.Gated(item=item.id, ref=ref, candidate=candidate, value=value.model_dump(mode="json"), binding=None)
+
+
 def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, candidate, page texts and its reference
     project: store.Project,
-    manifest: model.WorkManifest,
+    manifest: model.Manifest,
     candidate: model.Candidate,
     texts: Mapping[str, evidence.text.PageTexts],
     *,
@@ -1610,13 +1695,15 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     ----------
     project : store.Project
         The loaded project.
-    manifest : model.WorkManifest
-        The manifest of the work the candidate answers (`review_manifest.build_manifest`).
+    manifest : model.Manifest
+        The manifest of the work the candidate answers (`review_manifest.build_manifest`), or in the screening pass of
+        the candidate (`review_manifest.build_screening_manifest`), whose candidates only `_screened` judges.
     candidate : model.Candidate
         The candidate of a worker, checker or arbiter.
     texts : Mapping[str, evidence.text.PageTexts]
-        Page texts by work key: the cited work's, always needed, and the relation targets a `cited` quote or a kept
-        `cited` locator needs; each must be of the PDF its work's record names (same sha256).
+        Page texts by work key: the cited work's, needed but for a screening candidate, which cites no PDF (the
+        screening pass gives none), and the relation targets a `cited` quote or a kept `cited` locator needs; each must
+        be of the PDF its work's record names (same sha256).
     layouts : Mapping[str, Sequence[evidence.layout.PageLayout | None]]
         Page layouts by work key, as `materialize` reads them: only a metadata item's byline uses them.
     run, group : str
@@ -1625,9 +1712,9 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     Returns
     -------
     model.Gated | model.Refused
-        Gated with the item's new value and the binding of the cited work's page texts (`project_checks.binding`), or
-        refused: an unknown item, missing page texts of the cited work, a form, vocabulary, quote, schema, reference or
-        reading problem (module notes).
+        Gated with the item's new value and the binding of the cited work's page texts (`project_checks.binding`; None
+        for a screening candidate), or refused: an unknown item, missing page texts of the cited work, a form,
+        vocabulary, quote, schema, reference or reading problem (module notes).
 
     """
     item = next((entry for entry in manifest.items if entry.id == candidate.item), None)
@@ -1635,6 +1722,8 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     if item is None:
         scope = "item_out_of_scope: " if candidate.item == review_manifest.BIBLIOGRAPHY else ""  # a work the metadata pass excludes
         return model.Refused(item=candidate.item, ref=ref, reasons=[f"{scope}{candidate.item!r} is no item of the manifest of {manifest.key}"])
+    if isinstance(manifest, model.ScreeningManifest):
+        return _screened(manifest, item, candidate, ref)
     reasons = _form(project, item, candidate)
     named = "invalid_record: " if item.kind == "metadata" else ""
     cited = _filed(project, texts, item.cites)

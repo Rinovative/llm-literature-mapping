@@ -47,7 +47,7 @@ Design principles:
     candidate without identification gets no name; an attached work only gets its PDF, named by its unchanged key, and
     no PDF is overwritten
   - Agent calls and OCR never run under the project lock: one import per project at a time holds the intake lock for the
-    whole run, the project lock (`common.locks.PROJECT_LOCK`, as the identification and the review's apply take it)
+    whole run, the project lock (`common.locks.hold_project`, which refuses while a review apply is pending recovery)
     only while it decides and while it publishes; both folders lie on a local file system
   - A failure of one PDF is its outcome, never the import's, so no PDF blocks the others: an existing given PDF that
     cannot be read (by PDFium too), whose original path holds a tab or line break or whose identification fails other
@@ -172,7 +172,6 @@ from src.project import project_store as store
 
 from . import sources_http as http
 from . import sources_identify as identify
-from . import sources_openalex as openalex
 
 Outcome = Literal["filed", "pending", "attached", "conflict", "created"]
 _REPORT = Path("reports") / "import.md"
@@ -303,7 +302,7 @@ def _identify(client: http.JsonClient, path: Path) -> _Found | None:
 
 def _staged_found(work: schema.Work, dois: Iterable[str]) -> _Found | None:
     """Return the identity of a staged work as its identification stored it, with the DOIs that identified it; None without one."""
-    doi = openalex.normalize_doi(work.metadata.doi or "")
+    doi = schema.normalize_doi(work.metadata.doi or "")
     if work.metadata.identified_from is None or not (identity := work.metadata.openalex_id or doi):
         return None
     return _Found(identity, work.metadata.openalex_id, frozenset({doi, *dois} - {""}), {})
@@ -315,7 +314,7 @@ def _holders(found: _Found, works: Mapping[str, schema.Work]) -> list[str]:
         key
         for key, work in works.items()
         if (found.openalex_id is not None and work.metadata.openalex_id == found.openalex_id)
-        or openalex.normalize_doi(work.metadata.doi or "") in found.dois
+        or schema.normalize_doi(work.metadata.doi or "") in found.dois
     ]
 
 
@@ -371,7 +370,7 @@ def _regular(path: Path) -> bool:
 @contextlib.contextmanager
 def _locked(project: Path) -> Iterator[tuple[store.Project, list[str]]]:
     """Hold the project lock, remove what a killed record write left (module Notes), yield the loaded project and the names in `pdfs/`."""
-    with common.locks.hold(project / common.locks.PROJECT_LOCK, _HELD):
+    with common.locks.hold_project(project, _HELD):
         for leftover in (project / "works").glob(_TEMPORARY.format("*")):
             leftover.unlink()
         folder = project / "pdfs"
@@ -409,7 +408,7 @@ def _retained(folder: Path, state: _State, cache: Path) -> _Found | None:
     """
     work, run = _staged_work(folder, state.sha256), folder / _RUNS / f"r{state.run}"
     offered = review.run.read_proposals(run / review.run.PROPOSALS).get(work.key) if (run / review.apply.REPORT).exists() else None
-    if (found := _staged_found(work, [*state.dois, openalex.normalize_doi(offered.doi if offered else "")])) is None:
+    if (found := _staged_found(work, [*state.dois, schema.normalize_doi(offered.doi if offered else "")])) is None:
         return None
     usable = evidence.text.usable_pages(identify.load_texts(_snapshot(folder, state.sha256), cache))
     return found if identify.pdf_identity(work, usable).status == "match" else None
@@ -535,7 +534,7 @@ def _advance(folder: Path, client: http.JsonClient, env: Mapping[str, str], tran
         return state
     report: review.apply.ApplyReport | None = None
     run = folder / _RUNS / f"r{state.run}"
-    if (stage / f"{review.apply.MARKER}{run.name}").exists():  # a killed apply, completed before the stage is read
+    if (stage / f"{common.locks.PENDING}{run.name}").exists():  # a killed apply, completed before the stage is read
         report = review.apply.recover(stage, run)
     for entry in (stage / "works").iterdir():  # what a killed record write of the identification left
         if not (entry.is_file() and entry.suffix == ".yaml"):
@@ -558,7 +557,7 @@ def _advance(folder: Path, client: http.JsonClient, env: Mapping[str, str], tran
         if run.exists() and state.model_dump(include={"binding", "record"}) != _digests(folder, state.sha256, cache):  # new texts or record
             work = _staged_work(folder, state.sha256)
             proposed = [offered.doi, work.metadata.doi or ""] if offered is not None and _staged_found(work, ()) is not None else []
-            dois = tuple(sorted({*state.dois, *map(openalex.normalize_doi, proposed)} - {""}))
+            dois = tuple(sorted({*state.dois, *map(schema.normalize_doi, proposed)} - {""}))
             state = _write_state(folder, state, stage="pending", run=state.run + 1, binding=None, record=None, dois=dois)
             run = folder / _RUNS / f"r{state.run}"
         if (run / review.apply.REPORT).exists():  # applied, and unchanged since: its outcome stands
@@ -1081,9 +1080,9 @@ def import_pdfs(  # noqa: PLR0913 - the project, inputs and cache, the key, tran
         project then. Also after the writes, if a published work does not verify in the project; its intake then stays
         unfinished, and a rerun completes the other PDFs.
     RuntimeError
-        If another holder holds the intake lock or the project lock, a folder lies on no local file system
-        (`common.locks`), or a waiting PDF fails a check of the plan again (the guard of its bound); nothing is written in
-        the project then.
+        If another holder holds the intake lock or the project lock, a review apply is pending recovery in the project
+        (`common.locks.hold_project`), a folder lies on no local file system (`common.locks`), or a waiting PDF fails a
+        check of the plan again (the guard of its bound); nothing is written in the project then.
     FileNotFoundError
         If a given path does not exist (a usage error, not a failure of one PDF) or the cache folder is missing; nothing
         is written then.

@@ -4,7 +4,9 @@ Responsibilities:
   - Hold the exclusive `fcntl.flock` lock of a permanent lock file through a descriptor of its own for a block and yield
     the file's status (`hold`); a lock another holder has, in this process or another, refuses
   - Refuse a folder whose mount has no file system type of `LOCAL_TYPES` (`require_local`), where `flock` is known to work
-  - Name the project lock file `PROJECT_LOCK`, the mutex of every writer of a project's records
+  - Name the project lock file `PROJECT_LOCK`, the mutex of every writer of a project's records, and the review apply's
+    crash marker `PENDING`; `hold_project` is the lock of the writers other than that apply and its recovery and refuses
+    while a marker exists, so a killed apply is always recoverable
 
 Design principles:
   - A lock file is created once and never deleted or renamed, so every holder locks the same file
@@ -37,7 +39,8 @@ from pathlib import Path
 
 MOUNTS = Path("/proc/mounts")  # the mount table the local file system check reads
 LOCAL_TYPES = frozenset({"zfs", "ext4", "xfs", "btrfs", "tmpfs"})  # local file systems, where flock is reliable; any other type refuses
-PROJECT_LOCK = ".review.lock"  # `<project>/.review.lock`: the review's apply and recover, the identification and the import hold it
+PROJECT_LOCK = ".review.lock"  # `<project>/.review.lock`: the review's apply and recover hold it, every other writer through `hold_project`
+PENDING = ".review.pending."  # `<project>/.review.pending.<run>`: the crash marker of a review apply; `hold_project` refuses while one exists
 _OCTAL = re.compile(r"\\([0-7]{3})")  # the escapes of /proc/mounts (a space is \040)
 _FIELDS = 3  # device, mount point and type
 
@@ -100,3 +103,30 @@ def hold(path: Path, held: str) -> Iterator[os.stat_result]:
         yield os.fstat(descriptor)
     finally:
         os.close(descriptor)  # releases the lock
+
+
+@contextlib.contextmanager
+def hold_project(project: Path, held: str) -> Iterator[os.stat_result]:
+    """Hold the project lock for a writer of the records and refuse, under it, while a review apply is pending recovery.
+
+    Parameters
+    ----------
+    project : Path
+        The project folder.
+    held : str
+        What a held lock means, for the refusal.
+
+    Raises
+    ------
+    LockError
+        If the lock is held (as `hold`), or an entry of any kind named `PENDING` and a run, a symbolic link included,
+        exists directly in the project; the message names each and the `recover` command.
+
+    """
+    with hold(project / PROJECT_LOCK, held) as status:
+        if pending := sorted(entry.name for entry in project.iterdir() if entry.name.startswith(PENDING)):  # a link or a folder of the name counts
+            names = ", ".join(pending)
+            command = f"scripts/run_review.py recover --project {project} --run <run>"
+            msg = f"{project} holds {names}: complete the pending review apply first with `{command}`"
+            raise LockError(msg)
+        yield status

@@ -5,6 +5,8 @@ Responsibilities:
     a lock another process holds, and a second `hold` of the file in this process, refuse with `LockError` (a
     RuntimeError) naming the path and the holder's description; opening and closing the file through another
     descriptor, under its name and a hard link, keeps the lock; any other lock error propagates
+  - Check `hold_project`: it holds the project lock like `hold`; any entry named `PENDING` and a run (a file, a folder or
+    a symbolic link) refuses with `LockError` naming it and the `recover` command, and the lock is released then
   - Check `require_local` on mount tables of the test (a refusal raises `LockError`): a local type passes; the longest
     mount point that is a prefix of the folder decides, a later line winning a tie (a remote mount on a local one refuses, a local mount on a remote
     one passes), with octal escapes decoded and short lines skipped; a folder under no listed mount refuses
@@ -98,6 +100,27 @@ def test_hold_passes_any_other_lock_error_on(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(OSError, match="no locks available") as caught, locks.hold(tmp_path / "lock", "a test"):
         pass
     assert caught.value.errno == errno.ENOLCK
+
+
+def test_hold_project_holds_the_project_lock_without_a_crash_marker(tmp_path: Path) -> None:
+    with locks.hold_project(tmp_path, "a test") as status:
+        assert os.path.samestat(status, (tmp_path / locks.PROJECT_LOCK).stat())
+        assert not _lockable(tmp_path / locks.PROJECT_LOCK)
+    assert _lockable(tmp_path / locks.PROJECT_LOCK)
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_hold_project_refuses_a_crash_marker_of_any_kind_and_releases_the_lock(tmp_path: Path, kind: str) -> None:
+    marker = tmp_path / f"{locks.PENDING}run1"
+    {"file": marker.touch, "folder": marker.mkdir, "link": lambda: marker.symlink_to(tmp_path / "missing")}[kind]()
+    (tmp_path / f"{locks.PENDING}run0").touch()
+    with pytest.raises(locks.LockError, match=r"run0, \.review\.pending\.run1.*run_review\.py recover"), locks.hold_project(tmp_path, "a test"):
+        pytest.fail("the guard must refuse before the block")
+    assert _lockable(tmp_path / locks.PROJECT_LOCK)
+    (tmp_path / f"{locks.PENDING}run0").unlink()
+    marker.rmdir() if kind == "folder" else marker.unlink()
+    with locks.hold_project(tmp_path, "a test"):
+        pass
 
 
 @pytest.mark.parametrize(

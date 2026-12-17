@@ -4,7 +4,8 @@ Responsibilities:
   - Check that a candidate reference is the sha256 of the documented canonical JSON and differs for a keep and a correct
     with equal resulting content and for equal paths of two owners
   - Check that quotes refuse a page below 1 and a blank place or quote, that candidates refuse an unknown action or a
-    malformed proposal id, and that a run plan refuses a repeated group name
+    malformed proposal id, and that a run plan refuses a repeated group name; that only a screening plan pins a
+    selection, whose manifests are exactly its planned candidates, and another plan's file names none
 
 Design principles:
   - Candidates built inline; the expected reference is computed from the documented payload, not by the module
@@ -19,6 +20,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from src.project import project_store as store
 from src.review import review_model as model
 
 QUOTE = {"page": 1, "place": "Abstract", "quote": "The model conserves the total mass of all particles exactly."}
@@ -55,8 +57,26 @@ def test_a_candidate_refuses_an_unknown_action_a_malformed_proposal_and_coerced_
         model.Candidate.model_validate({"item": "relations", "action": "add"} | {field: value})
 
 
+MODELS = {role: {"model": "claude-test", "effort": "high"} for role in ("worker", "checker", "arbiter")}
+PINNED = {"policy": "default", "criteria_sha256": "c" * 64, "awaiting": {"W3": "Awaiting"}, "skipped": {}, "manifests": {"W1": "1" * 64}}
+
+
 def test_a_run_plan_refuses_a_repeated_group_name() -> None:
     groups = [{"name": "g001", "works": ["a"]}, {"name": "g001", "works": ["b"]}]  # indexed by name, one would be dropped
-    models = {role: {"model": "claude-test", "effort": "high"} for role in ("worker", "checker", "arbiter")}
     with pytest.raises(ValidationError, match=r"groups repeat names: \['g001'\]"):
-        model.RunPlan.model_validate({"project": "demo", "group_size": 1, "groups": groups, "models": models})
+        model.RunPlan.model_validate({"project": "demo", "group_size": 1, "groups": groups, "models": MODELS})
+
+
+def test_only_a_screening_plan_pins_a_selection_and_another_plan_writes_none() -> None:
+    plain = {"project": "demo", "group_size": 1, "groups": [{"name": "g001", "works": ["W1"]}], "models": MODELS}
+    assert "screening" not in store.dump_record(model.RunPlan.model_validate(plain))  # the stored format of the other passes
+    screening = model.RunPlan.model_validate(plain | {"items": "screening", "screening": PINNED})
+    assert model.RunPlan.model_validate(store.parse_yaml(store.dump_record(screening))) == screening
+    refused = [
+        (plain | {"items": "screening"}, "pins a selection"),
+        (plain | {"screening": PINNED}, "pins a selection"),
+        (plain | {"items": "screening", "screening": PINNED | {"manifests": {"W2": "1" * 64}}}, "pinned manifests"),
+    ]
+    for data, message in refused:
+        with pytest.raises(ValidationError, match=message):
+            model.RunPlan.model_validate(data)

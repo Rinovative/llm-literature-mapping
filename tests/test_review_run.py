@@ -36,10 +36,27 @@ Responsibilities:
     identity reject the checker confirms in either pass (no proposal, an accepted item named with its reason in the
     outcome and in both reports, in the metadata pass the work's version unresolved with its reasons, a restart that
     makes no call and an apply that replaces no record and writes no check), `read_proposals` refusing a repeated work
-    and each malformed field, and that the script's three subcommands parse and delegate, `--items` included
+    and each malformed field, and that the script's three subcommands parse and delegate, `--items`, `--rescreen` and
+    `--rescreen-all` included (the two refused together)
   - Check the metadata pass: a group without items finishes without a call, a work not identified gets its proposal
     while its metadata stays unresolved and a fresh run admits it once identified, an unchanged restart makes no call,
     another pass and a changed owner record are refused, and apply takes the pass from the plan
+  - Check the screening pass: the default, forced and named selections (owner exclusion, a work holding a candidate by
+    OpenAlex id and by DOI, awaiting abstracts, a current and a stale decision) pinned in the plan; the refusals of an
+    unknown, repeated or no name, works, a selection outside screening and empty criteria before anything is written; a
+    run without unit reporting, resuming and applying without a call; both roles shown the frozen abstract and the
+    criteria with no PDF read, the ledger written only by apply with quotes, digest, run and models (history kept), a
+    candidate file byte-equal to what `project_candidates.decide` writes; a checker proposal accepted by the
+    correction or by the arbiter, and a fresh correction answer the gate passes (the arbiter's choice) or refuses (no
+    option); unresolved (agreed, or chosen by the arbiter), declined and refused units and a stopped group writing
+    nothing, the stopped group reported with its candidates; a checker ok on a refused position and a worker key of no
+    candidate of the group refused; a resume keeping its selection beside a later discovery and a new candidate,
+    driving its frozen plan when an awaiting candidate is held by a work or removed, and refusing a changed abstract,
+    title, criteria or selection before a launch; a task edited before its call (on a resume) and an abstract changed
+    once the checker's task was prepared (within a start) refused before that call; each apply preflight refusal, a
+    plan whose criteria digest or policy was edited after its stages were recorded, and changed criteria in a run
+    without group; a crash after the marker, between replacements or between a temporary file and its rename
+    recovered from the journal alone; recover refusing a journal target or payload outside the candidate files
 
 Design principles:
   - The launcher runs a small Python fake that prints canned claude JSON or codex events and writes the final message;
@@ -57,6 +74,7 @@ This module does NOT:
 import concurrent.futures
 import dataclasses
 import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -78,6 +96,7 @@ from test_review_manifest import BETA, EPSILON, GAMMA
 from test_review_stages import IDENTITY, WORKER, _retitle, _write_project
 
 from src.common import common_files, common_locks
+from src.project import project_candidates as candidates
 from src.project import project_schema as schema
 from src.project import project_store as store
 from src.review import review_apply, review_run
@@ -192,8 +211,9 @@ class Fake:
         index = sum(1 for group, done, *_ in self.calls if (group, done) == (cwd.name, stage))
         self.calls.append((cwd.name, stage, list(argv), prompt))
         self.outs.append(Path(stdout.name).name if isinstance(stdout.name, str) else "")
-        message = yaml.safe_dump(ANSWERS[stage](cwd), sort_keys=False)
-        spec = {"message": message, "sleep": 0, "exit": 0, "claude": CLAUDE_REPORT, "folder": False} | dict(self.change(cwd.name, stage, index))
+        changed = dict(self.change(cwd.name, stage, index))
+        message = changed["message"] if "message" in changed else yaml.safe_dump(ANSWERS[stage](cwd), sort_keys=False)
+        spec = {"message": message, "sleep": 0, "exit": 0, "claude": CLAUDE_REPORT, "folder": False} | changed
         path = self.folder / f"call-{len(self.calls)}.json"
         path.write_text(json.dumps(spec), encoding="utf-8")
         script = self.folder / "fake.py"
@@ -1044,6 +1064,591 @@ def test_an_apply_of_a_metadata_run_takes_its_pass_from_the_plan(metadata_run: R
     assert units == [(GAMMA, "version unresolved"), (EPSILON, "version unresolved"), (EPSILON, "identity proposal; apply writes no record")]
 
 
+# ---------------------------------------------------------------- the screening pass
+CRITERIA = ["Uses a neural operator", "Conserves a physical quantity"]
+ABSTRACTS: dict[str, str | None] = {
+    "W1": "We learn a neural operator that conserves mass exactly.",
+    "W2": "A survey of turbulence closures without learning.",
+    "W3": None,
+    "W4": " \n",
+    "W5": "",
+    "W6": "A neural operator for heat transfer.",  # decided under the current criteria
+    "W7": "A neural operator for porous flow.",  # decided under earlier criteria only
+    "W8": "A neural operator the owner excluded.",
+    "W9": "A neural operator a work holds by its OpenAlex id.",
+    "W10": "A neural operator a work holds by its DOI.",
+}
+SCREEN = manifest.SCREENING
+INCLUDE = {"outcome": "include", "reasons": [{"criterion": 0, "text": "It learns an operator", "quote": "neural operator"}]}
+EXCLUDE = {"outcome": "exclude", "reasons": [{"criterion": 0, "text": "It learns nothing", "quote": "without learning"}]}
+UNSURE = {"outcome": "insufficient_evidence", "reasons": []}
+MASS_ONLY = {"outcome": "exclude", "reasons": [{"criterion": 1, "text": "Only mass is named", "quote": "conserves mass exactly"}]}
+UNQUOTED = {"outcome": "include", "reasons": [{"criterion": 0, "text": "It learns", "quote": "a learned surrogate"}]}  # in no abstract
+VALUES = {"W1": INCLUDE, "W2": EXCLUDE, "W6": INCLUDE, "W7": INCLUDE}
+
+
+def _discovery(run: str = "s1") -> dict[str, Any]:
+    return {"run": run, "route": "seed", "level": 0}
+
+
+def _decision(criteria: str, run: str = "old-run") -> dict[str, Any]:
+    return INCLUDE | {"criteria_sha256": criteria, "run": run, "worker": "w", "checker": "c"}
+
+
+def _rewrite_candidate(project: Path, key: str, **fields: Any) -> None:  # noqa: ANN401 - candidate fields
+    path = project / "candidates" / f"{key}.yaml"
+    store.write_record(path, schema.Candidate.model_validate(_yaml(path) | fields))
+
+
+def _settings(project: Path, criteria: Sequence[str]) -> str:
+    """Write the inclusion criteria into `project.yaml` and return their digest."""
+    settings = schema.ProjectSettings.model_validate(_yaml(project / "project.yaml") | {"inclusion_criteria": list(criteria)})
+    store.write_record(project / "project.yaml", settings)
+    return candidates.criteria_sha256(settings)
+
+
+def _ledger(project: Path, folder: str = "candidates") -> dict[str, bytes]:
+    """Return the bytes of every file of a project folder (the candidate ledger by default) by name."""
+    return {path.name: path.read_bytes() for path in sorted((project / folder).iterdir())}
+
+
+def _decisions(project: Path, key: str) -> list[schema.Decision]:
+    return schema.Candidate.model_validate(_yaml(project / "candidates" / f"{key}.yaml")).decisions
+
+
+def _screener(  # noqa: PLR0913 - the root and one answer per stage
+    root: Root,
+    values: Mapping[str, Any] = VALUES,
+    objections: Mapping[str, Any] | None = None,
+    reply: str = "keep",
+    choice: str = "decline",
+    answer: Mapping[str, Any] | None = None,
+) -> Callable[[str, str, int], dict[str, Any]]:
+    """Return the fake's change answering each screening stage.
+
+    The worker gives the values, the checker ok or an objection with its proposal (None: none), the correction the
+    reply (`answer` with a candidate of that value), the arbiter the first option of the side `choice` names, else
+    decline.
+    """
+    objected = objections or {}
+
+    def verdict(position: Mapping[str, Any]) -> dict[str, Any]:
+        found = {"work": position["work"], "item": position["item"], "ref": position["ref"], "verdict": "ok", "reason": "holds"}
+        if position["work"] not in objected:
+            return found
+        proposal = objected[position["work"]]
+        return (
+            found
+            | {"verdict": "objection", "reason": "the abstract says otherwise"}
+            | ({} if proposal is None else {"proposal": {"item": SCREEN, "action": "correct", "value": proposal}})
+        )
+
+    def change(group: str, stage: str, _index: int) -> dict[str, Any]:
+        folder = root.run / group
+        task = _yaml(folder / f"{stage}.task.yaml")
+        if stage == "worker":
+            data: dict[str, Any] = {
+                "candidates": {entry.key: [{"item": SCREEN, "action": "correct", "value": values[entry.key]}] for entry in _screened(folder)}
+            }
+        elif stage == "checker":
+            data = {"verdicts": [verdict(position) for position in task["positions"]], "completeness": []}
+        elif stage == "correction":
+            reason = {} if reply == "adopt" else {"reason": "my reading holds"}
+            own = {} if answer is None else {"candidate": {"item": SCREEN, "action": "correct", "value": answer}}
+            data = {
+                "replies": [
+                    {"work": entry["work"], "item": entry["item"], "ref": entry["replies"][reply], "reply": reply} | reason | own
+                    for entry in task["disputes"]
+                ]
+            }
+        else:
+            picked = {
+                case["work"]: next((option["ref"] for option in case["options"] if option["role"] == choice), "decline") for case in task["cases"]
+            }
+            data = {
+                "decisions": [
+                    {"work": case["work"], "item": case["item"], "choice": picked[case["work"]], "reason": "decided"} for case in task["cases"]
+                ]
+            }
+        return {"message": yaml.safe_dump(data, sort_keys=False)}
+
+    return change
+
+
+def _screened(folder: Path) -> list[model.ScreeningManifest]:
+    return [model.ScreeningManifest.model_validate(entry) for entry in _yaml(folder / "manifest.yaml")]
+
+
+@pytest.fixture(scope="module")
+def screening_base(base: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Write the demo project with inclusion criteria, its candidate ledger and a work holding W9 (by id) and W10 (by DOI) once."""
+    root = Path(shutil.copytree(base, tmp_path_factory.mktemp("screening") / "root"))
+    project = root / "demo"
+    digest = _settings(project, CRITERIA)
+    (project / "candidates").mkdir()
+    for key, abstract in ABSTRACTS.items():
+        decisions = [_decision(digest)] if key == "W6" else [_decision("0" * 64)] if key == "W7" else []
+        data = {"id": key, "title": f"Title {key}", "abstract": abstract, "discoveries": [_discovery()], "decisions": decisions}
+        store.write_record(
+            project / "candidates" / f"{key}.yaml", schema.Candidate.model_validate(data | ({"doi": "10.1/held"} if key == "W10" else {}))
+        )
+    store.write_record(project / "candidates" / "exclusions.yaml", [schema.CandidateExclusion(candidate="W8", reason="off topic")])
+    work = _yaml(project / "works" / f"{GAMMA}.yaml")
+    work["metadata"] |= {"openalex_id": "W9", "doi": "https://doi.org/10.1/HELD"}  # another spelling of W10's DOI
+    store.write_record(project / "works" / f"{GAMMA}.yaml", schema.Work.model_validate(work))
+    return root
+
+
+@pytest.fixture
+def screening(screening_base: Path, tmp_path: Path) -> Root:
+    """Copy the screening project without run."""
+    return Root(shutil.copytree(screening_base, tmp_path / "root"))
+
+
+@pytest.fixture(scope="module")
+def screened(screening_base: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Root, Fake, review_run.RunResult]:
+    """Run the default screening once (W1 include, W2 exclude, W7 include; W3 to W5 await their abstract), no PDF readable."""
+    root = Root(shutil.copytree(screening_base, tmp_path_factory.mktemp("screened") / "root"))
+    fake = root.fake(_screener(root))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(stages.inputs, "pdf_pages", lambda *_: pytest.fail("the screening pass read a PDF"))
+        result = root.start(fake, items="screening")
+    return root, fake, result
+
+
+@pytest.fixture
+def screened_at(screened: tuple[Root, Fake, review_run.RunResult], tmp_path: Path) -> Root:
+    """Copy the finished default screening run."""
+    return Root(shutil.copytree(screened[0].path, tmp_path / "root"))
+
+
+HELD = {"W8": "excluded by the owner", "W9": "held by a work", "W10": "held by a work"}
+SELECTIONS = {  # rescreen: policy, planned groups, awaiting, skipped
+    "default": (False, "default", [["W1", "W2", "W7"]], ["W3", "W4", "W5"], {}),
+    "all": (True, "all", [["W1", "W2", "W6", "W7"]], ["W3", "W4", "W5"], {}),
+    "named": (["W7", "W8", "W1", "W9", "W10", "W3"], "named", [["W7", "W1"]], ["W3"], HELD),
+}
+
+
+@pytest.mark.parametrize(("rescreen", "policy", "planned", "awaiting", "skipped"), list(SELECTIONS.values()), ids=list(SELECTIONS))
+def test_a_screening_run_plans_its_selection_once(  # noqa: PLR0913 - the fixture and one selection case
+    screening: Root,
+    rescreen: Sequence[str] | bool,  # noqa: FBT001 - parametrised
+    policy: str,
+    planned: list[list[str]],
+    awaiting: list[str],
+    skipped: dict[str, str],
+) -> None:
+    fake = screening.fake(lambda _group, _stage, _index: {"exit": 1})
+    screening.start(fake, items="screening", rescreen=rescreen, attempts=1)
+    plan = model.RunPlan.model_validate(_yaml(screening.run / model.PLAN))
+    assert plan.screening is not None
+    assert ([group.works for group in plan.groups], list(plan.screening.awaiting), plan.screening.skipped) == (planned, awaiting, skipped)
+    assert (plan.screening.policy, list(plan.screening.manifests), fake.stages()) == (policy, planned[0], [("g001", "worker")])
+
+
+@pytest.mark.parametrize(
+    ("given", "message"),
+    [
+        pytest.param({"rescreen": ["W1", "W99"]}, r"unknown \['W99'\]", id="unknown-name"),
+        pytest.param({"rescreen": ["W1", "W1"]}, "distinct candidates", id="repeated-name"),
+        pytest.param({"rescreen": []}, "distinct candidates", id="no-name"),
+        pytest.param({"works": [GAMMA]}, "never works", id="works"),
+        pytest.param({"items": "statements", "rescreen": True}, "only it selects candidates", id="rescreen-without-screening"),
+        pytest.param({"criteria": []}, "no inclusion criterion", id="no-criteria"),
+    ],
+)
+def test_a_screening_start_with_an_invalid_selection_is_refused_before_anything_is_written(
+    screening: Root, given: dict[str, Any], message: str
+) -> None:
+    if "criteria" in given:
+        _settings(screening.project, given.pop("criteria"))
+    fake = screening.fake()
+    with pytest.raises(ValueError, match=message):
+        screening.start(fake, **({"items": "screening"} | given))
+    assert (fake.calls, screening.run.exists()) == ([], False)
+
+
+def test_a_screening_run_without_unit_reports_resumes_and_applies_without_a_call(screening: Root) -> None:
+    before = _ledger(screening.project)
+    fake = screening.fake()
+    result = screening.start(fake, items="screening", rescreen=["W3", "W8"])
+    report = result.report.read_text(encoding="utf-8")
+    assert (fake.calls, result.stopped, review_apply.groups(screening.run)) == ([], {}, [])
+    assert "## Awaiting an abstract (no unit, no call)\n\n- W3: Title W3\n" in report
+    assert "## Named candidates skipped\n\n- W8: excluded by the owner\n" in report
+    assert (screening.start(fake, items="screening", rescreen=["W3", "W8"]).stopped, fake.calls) == ({}, [])
+    applied = review_apply.apply(screening.project, screening.run, screening.cache)
+    assert (applied.groups, applied.replaced, _ledger(screening.project)) == ([], [], before)
+
+
+def test_a_screening_run_shows_both_roles_the_frozen_abstract_and_writes_the_ledger_only_at_apply(
+    screened: tuple[Root, Fake, review_run.RunResult], tmp_path: Path
+) -> None:
+    root, fake, result = screened
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "worker"), ("g001", "checker")])
+    folder = root.run / "g001"
+    tasks = [_yaml(folder / f"{stage}.task.yaml") for stage in ("worker", "checker")]
+    for task in tasks:
+        assert task["instructions"][-2:] == [f"Inclusion criterion {index}: {text}" for index, text in enumerate(CRITERIA)]
+        assert [(entry["key"], entry["abstract"]) for entry in task["manifests"]] == [(key, ABSTRACTS[key]) for key in ("W1", "W2", "W7")]
+        assert (task["pages"], task["vocabulary"], task["targets"]) == ({}, None, [])
+    outcome = model.GroupOutcome.model_validate(_yaml(folder / "outcome.yaml"))
+    assert [(entry.work, entry.state, entry.owner_kind, entry.binding) for entry in outcome.items] == [
+        (key, "accepted", "candidate", None) for key in ("W1", "W2", "W7")
+    ]
+    report = result.report.read_text(encoding="utf-8")
+    assert "- W2: accepted exclude; criterion 0: It learns nothing\n" in report
+    assert "## Awaiting an abstract (no unit, no call)\n\n- W3: Title W3\n- W4: Title W4\n- W5: Title W5\n" in report
+    assert "| claude-test-worker | 1 |" in report  # usage figures per model
+    assert all(not _decisions(root.project, key) for key in ("W1", "W2"))  # nothing written before the apply
+    at = Root(shutil.copytree(root.path, tmp_path / "root"))
+    digest = candidates.criteria_sha256(store.load_project(at.project).settings)
+    applied = review_apply.apply(at.project, at.run, at.cache)
+    assert applied.replaced == ["candidates/W1.yaml", "candidates/W2.yaml", "candidates/W7.yaml"]
+    expected = {"criteria_sha256": digest, "run": "run-1", "worker": "claude-test-worker", "checker": "gpt-test-checker", "arbiter": None}
+    assert _decisions(at.project, "W2") == [schema.Decision.model_validate(EXCLUDE | expected)]
+    assert [entry.criteria_sha256 for entry in _decisions(at.project, "W7")] == ["0" * 64, digest]  # appended as history
+    first = applied.groups[0].units[0]
+    assert (first.work, first.reasons) == ("W1", ["outcome include"])
+    decided = Path(shutil.copytree(root.project, tmp_path / "decided"))  # the project before the apply, decided by the ledger's writer
+    candidates.decide(decided, candidates.load(decided), "W7", _decisions(at.project, "W7")[-1])
+    assert (decided / "candidates" / "W7.yaml").read_bytes() == (at.project / "candidates" / "W7.yaml").read_bytes()
+
+
+ARBITER = "claude-test-arbiter"
+EVERY_STAGE = ["worker", "checker", "correction", "arbiter"]
+ANSWERED = {"outcome": "exclude", "reasons": [{"criterion": 1, "text": "Mass alone is conserved", "quote": "conserves mass"}]}
+
+
+@pytest.mark.parametrize(
+    ("reply", "answer", "choice", "stages_run", "decided"),
+    [
+        pytest.param("adopt", None, "decline", EVERY_STAGE[:3], ("exclude", "conserves mass exactly", None), id="correction-adopts"),
+        pytest.param("keep", None, "checker", EVERY_STAGE, ("exclude", "conserves mass exactly", ARBITER), id="arbiter-chooses"),
+        pytest.param("answer", ANSWERED, "worker", EVERY_STAGE, ("exclude", "conserves mass", ARBITER), id="fresh-answer-gated-and-chosen"),
+        pytest.param("answer", UNQUOTED, "worker", EVERY_STAGE, ("include", "neural operator", ARBITER), id="fresh-answer-refused-by-the-gate"),
+    ],
+)
+def test_a_checker_proposal_is_accepted_by_the_correction_or_the_arbiter_with_its_provenance(  # noqa: PLR0913 - the fixture and one case
+    screening: Root, reply: str, answer: dict[str, Any] | None, choice: str, stages_run: list[str], decided: tuple[str, str, str | None]
+) -> None:
+    fake = screening.fake(_screener(screening, objections={"W1": MASS_ONLY}, reply=reply, choice=choice, answer=answer))
+    result = screening.start(fake, items="screening", rescreen=["W1"])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", stage) for stage in stages_run])
+    review_apply.apply(screening.project, screening.run, screening.cache)
+    [decision] = _decisions(screening.project, "W1")  # a refused answer is no option: the arbiter's worker side is the first position
+    assert (decision.outcome, decision.reasons[0].quote, decision.arbiter) == decided
+
+
+def test_unresolved_declined_and_refused_units_stay_visible_and_write_nothing(screening: Root) -> None:
+    values = {"W1": UNSURE, "W2": UNQUOTED, "W7": INCLUDE, "W6": INCLUDE}  # W2's quote stands in no abstract: the gate refuses it
+    objections = {"W2": None, "W7": None, "W6": UNSURE}  # the arbiter chooses the checker's insufficient_evidence for W6
+    fake = screening.fake(_screener(screening, values=values, objections=objections, choice="checker"))
+    result = screening.start(fake, items="screening", rescreen=["W1", "W2", "W7", "W6"])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", stage) for stage in EVERY_STAGE])
+    outcome = model.GroupOutcome.model_validate(_yaml(screening.run / "g001" / "outcome.yaml"))
+    assert [(entry.work, entry.state, "arbiter" in entry.decided) for entry in outcome.items] == [
+        ("W1", "unresolved", False),
+        ("W2", "refused", False),
+        ("W7", "declined", True),
+        ("W6", "unresolved", True),
+    ]
+    assert "- W1: unresolved insufficient_evidence\n" in result.report.read_text(encoding="utf-8")
+    before = _ledger(screening.project)
+    applied = review_apply.apply(screening.project, screening.run, screening.cache)
+    assert (applied.replaced, _ledger(screening.project)) == ([], before)
+    assert [applied.groups[0].units[index].reasons[0] for index in (0, 3)] == ["outcome insufficient_evidence"] * 2
+
+
+def _stray(root: Root) -> Callable[[str, str, int], dict[str, Any]]:
+    """Return the screener whose worker answer adds an empty list under a key of no candidate of the group."""
+    change = _screener(root)
+
+    def stray(group: str, stage: str, index: int) -> dict[str, Any]:
+        found = change(group, stage, index)
+        if stage == "worker":
+            data = yaml.safe_load(found["message"])
+            data["candidates"]["W999"] = []
+            found["message"] = yaml.safe_dump(data, sort_keys=False)
+        return found
+
+    return stray
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        pytest.param(lambda root: _screener(root, values={"W2": UNQUOTED}), "ok needs a gated position", id="checker-ok-for-a-refused-position"),
+        pytest.param(_stray, r"keys \['W999'\] name no candidate of the group", id="worker-key-of-no-candidate"),
+    ],
+)
+def test_a_screening_answer_outside_its_units_is_refused(
+    screening: Root, change: Callable[[Root], Callable[[str, str, int], dict[str, Any]]], message: str
+) -> None:
+    fake = screening.fake(change(screening))
+    result = screening.start(fake, items="screening", rescreen=["W2"], attempts=1)
+    assert re.search(message, result.stopped["g001"]), result.stopped
+
+
+def test_a_stopped_screening_group_refuses_the_apply_of_the_others(screening: Root) -> None:
+    change = _screener(screening)
+    fake = screening.fake(lambda group, stage, index: {"exit": 1} if group == "g002" else change(group, stage, index))
+    result = screening.start(fake, items="screening", rescreen=["W1", "W2"], group_size=1, attempts=1)
+    assert list(result.stopped) == ["g002"]
+    assert "- W2: undecided, group g002 stopped: worker: exited with status 1\n" in result.report.read_text(encoding="utf-8")
+    before = _ledger(screening.project)
+    with pytest.raises(ValueError, match="a file of the chain is missing"):
+        review_apply.apply(screening.project, screening.run, screening.cache)
+    assert _ledger(screening.project) == before
+
+
+_CHECKED = ("checker.answer.yaml", "checker.gated.yaml", "checker.record.json", "outcome.yaml", "outcome.record.json")
+
+
+def test_a_screening_resume_keeps_its_selection_and_an_unrelated_discovery_refuses_nothing(screened_at: Root) -> None:
+    plan = (screened_at.run / model.PLAN).read_bytes()
+    shutil.rmtree(screened_at.run / "g001")  # interrupted before the group was prepared
+    _rewrite_candidate(screened_at.project, "W1", discoveries=[_discovery(), _discovery("s2")])  # a later search hit
+    store.write_record(
+        screened_at.project / "candidates" / "W11.yaml",
+        schema.Candidate.model_validate(
+            {"id": "W11", "title": "New", "abstract": "A neural operator found later.", "discoveries": [_discovery("s2")]}
+        ),
+    )
+    fake = screened_at.fake(_screener(screened_at))
+    assert screened_at.start(fake, items="screening").stopped == {}
+    assert (fake.stages(), (screened_at.run / model.PLAN).read_bytes()) == ([("g001", "worker"), ("g001", "checker")], plan)
+    for name in _CHECKED:  # interrupted after the worker: only the checker runs again
+        (screened_at.run / "g001" / name).unlink()
+    again = screened_at.fake(_screener(screened_at))
+    assert (screened_at.start(again, items="screening").stopped, again.stages()) == ({}, [("g001", "checker")])
+
+
+@pytest.mark.parametrize(
+    ("change", "given", "message"),
+    [
+        pytest.param(lambda project: _rewrite_candidate(project, "W2", abstract="A survey."), {}, "changed their title, abstract", id="abstract"),
+        pytest.param(lambda project: _rewrite_candidate(project, "W2", title="Retitled"), {}, "changed their title, abstract", id="title"),
+        pytest.param(lambda project: _settings(project, CRITERIA[:1]), {}, "changed their title, abstract or criteria", id="criteria"),
+        pytest.param(lambda _project: None, {"rescreen": True}, "another project, group size or selection", id="selection"),
+    ],
+)
+def test_a_screening_resume_with_changed_input_or_selection_is_refused_before_a_launch(
+    screened_at: Root, change: Callable[[Path], object], given: dict[str, Any], message: str
+) -> None:
+    for name in _CHECKED:
+        (screened_at.run / "g001" / name).unlink()
+    change(screened_at.project)
+    fake = screened_at.fake(_screener(screened_at))
+    with pytest.raises(ValueError, match=message):
+        screened_at.start(fake, items="screening", **given)
+    assert fake.calls == []
+
+
+def test_a_screening_task_edited_before_its_call_is_refused_before_the_launch(screened_at: Root) -> None:
+    for name in _CHECKED:  # interrupted after the checker's task was prepared
+        (screened_at.run / "g001" / name).unlink()
+    task = screened_at.run / "g001" / "checker.task.yaml"
+    criterion = f"Inclusion criterion 1: {CRITERIA[1]}"
+    task.write_text(task.read_text(encoding="utf-8").replace(criterion, "Inclusion criterion 1: Names any physics"), encoding="utf-8")
+    fake = screened_at.fake(_screener(screened_at))
+    with pytest.raises(ValueError, match=r"checker\.task\.yaml differs from its replay"):
+        screened_at.start(fake, items="screening")
+    assert fake.calls == []
+
+
+def test_an_abstract_changed_after_the_worker_ingest_launches_no_checker(screening: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    prepare = review_run._PREPARE["checker"]
+
+    def prepared(project: Path, run: Path, group: str, cache: Path) -> Path | None:
+        task = prepare(project, run, group, cache)
+        _rewrite_candidate(screening.project, "W1", abstract="A neural operator, changed once its checker task was prepared.")
+        return task
+
+    monkeypatch.setattr(review_run, "_PREPARE", {**review_run._PREPARE, "checker": prepared})
+    fake = screening.fake(_screener(screening))
+    with pytest.raises(ValueError, match="changed their title, abstract or criteria"):
+        screening.start(fake, items="screening", rescreen=["W1"])
+    assert fake.stages() == [("g001", "worker")]
+
+
+def _hold(project: Path, key: str = "W2") -> None:
+    work = _yaml(project / "works" / f"{GAMMA}.yaml")
+    work["metadata"] |= {"openalex_id": key}
+    store.write_record(project / "works" / f"{GAMMA}.yaml", schema.Work.model_validate(work))
+
+
+@pytest.mark.parametrize(
+    "change", [lambda project: _hold(project, "W3"), lambda project: (project / "candidates" / "W3.yaml").unlink()], ids=["held", "removed"]
+)
+def test_a_screening_resume_drives_its_frozen_plan_without_a_live_selection(screening: Root, change: Callable[[Path], object]) -> None:
+    failing = screening.fake(lambda _group, _stage, _index: {"exit": 1})
+    screening.start(failing, items="screening", rescreen=["W1", "W3"], attempts=1)  # W3 awaits its abstract
+    change(screening.project)
+    fake = screening.fake(_screener(screening))
+    result = screening.start(fake, items="screening", rescreen=["W1", "W3"])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "worker"), ("g001", "checker")])
+    assert "## Awaiting an abstract (no unit, no call)\n\n- W3: Title W3\n" in result.report.read_text(encoding="utf-8")
+
+
+def _exclude(project: Path) -> None:
+    store.write_record(
+        project / "candidates" / "exclusions.yaml",
+        [schema.CandidateExclusion(candidate="W8", reason="off topic"), schema.CandidateExclusion(candidate="W2", reason="later")],
+    )
+
+
+def _decided(run: str, criteria: str | None = None) -> Callable[[Path], None]:
+    def change(project: Path) -> None:
+        digest = criteria or candidates.criteria_sha256(store.load_project(project).settings)
+        _rewrite_candidate(project, "W2", decisions=[_decision(digest, run)])
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        pytest.param(lambda project: (project / "candidates" / "W2.yaml").unlink(), "no candidates of the ledger", id="missing"),
+        pytest.param(lambda project: _rewrite_candidate(project, "W2", abstract="A survey."), "differs from the manifests", id="abstract"),
+        pytest.param(lambda project: _settings(project, CRITERIA[:1]), "differs from the manifests", id="criteria"),
+        pytest.param(_exclude, "W2: excluded by the owner since", id="owner-exclusion"),
+        pytest.param(_hold, "W2: held by a work since", id="held-by-a-work"),
+        pytest.param(_decided("run-1", "0" * 64), "W2: holds a decision of run run-1", id="same-run-decision"),
+        pytest.param(_decided("other-run"), "W2: decided under the current criteria since", id="later-current-decision"),
+    ],
+)
+def test_a_screening_apply_whose_planned_candidate_changed_is_refused_whole(
+    screened_at: Root, change: Callable[[Path], object], message: str
+) -> None:
+    change(screened_at.project)
+    before = (_ledger(screened_at.project), _ledger(screened_at.project, "works"))
+    with pytest.raises(ValueError, match=message):
+        review_apply.apply(screened_at.project, screened_at.run, screened_at.cache)
+    assert (_ledger(screened_at.project), _ledger(screened_at.project, "works")) == before  # W1 and W7 untouched too
+    assert (list(screened_at.project.glob(f"{common_locks.PENDING}*")), (screened_at.run / "apply.journal.json").exists()) == ([], False)
+
+
+@pytest.mark.parametrize("pinned", [{"criteria_sha256": "1" * 64}, {"policy": "all"}], ids=["criteria-digest", "policy-default-to-all"])
+def test_a_screening_plan_edited_after_its_stages_were_recorded_refuses_the_apply(screened_at: Root, pinned: dict[str, str]) -> None:
+    path = screened_at.run / model.PLAN
+    plan = model.RunPlan.model_validate(_yaml(path))
+    assert plan.screening is not None
+    store.write_record(path, plan.model_copy(update={"screening": plan.screening.model_copy(update=pinned)}))
+    before = _ledger(screened_at.project)
+    with pytest.raises(ValueError, match="plan differ from the current state"):
+        review_apply.apply(screened_at.project, screened_at.run, screened_at.cache)
+    assert (_ledger(screened_at.project), list(screened_at.project.glob(f"{common_locks.PENDING}*"))) == (before, [])
+
+
+def test_a_screening_apply_without_a_group_refuses_changed_criteria(screening: Root) -> None:
+    screening.start(screening.fake(), items="screening", rescreen=["W3", "W8"])
+    _settings(screening.project, CRITERIA[:1])
+    before = _ledger(screening.project)
+    with pytest.raises(ValueError, match="the plan pins criteria"):
+        review_apply.apply(screening.project, screening.run, screening.cache)
+    assert _ledger(screening.project) == before
+
+
+def _crash_screening(root: Root, replaced: int) -> None:
+    """Run the apply with a failure injected at the candidate replacement after `replaced` replacements."""
+    replace, done = common_files.replace_text, []
+
+    def failing(path: Path, text: str, **options: str | None) -> None:
+        if path.parent.parent == root.project.resolve():
+            if len(done) == replaced:
+                msg = "injected crash"
+                raise OSError(msg)
+            done.append(path)
+        replace(path, text, **options)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(common_files, "replace_text", failing)
+        with pytest.raises(OSError, match="injected crash"):
+            review_apply.apply(root.project, root.run, root.cache)
+
+
+def _strand(root: Root) -> None:
+    """Run the apply killed between the first candidate's temporary file and its rename; the ledger then does not load."""
+    replace = os.replace
+
+    def killed(source: str, target: str | Path) -> None:
+        if Path(target).parent.parent == root.project.resolve():
+            msg = "injected crash"
+            raise OSError(msg)
+        replace(source, target)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "replace", killed)
+        patch.setattr(Path, "unlink", lambda *_, **__: None)  # a killed process removes nothing
+        with pytest.raises(OSError, match="injected crash"):
+            review_apply.apply(root.project, root.run, root.cache)
+    assert [path.name for path in (root.project / "candidates").glob(review_apply.TEMPORARY.format("*"))]  # the temporary file stays
+    with pytest.raises(ValueError, match="not a ledger entry"):
+        candidates.load(root.project)
+
+
+@pytest.mark.parametrize(
+    ("crash", "first"),
+    [
+        pytest.param(lambda root: _crash_screening(root, 0), [0, 0, 1], id="after-the-marker"),
+        pytest.param(lambda root: _crash_screening(root, 1), [1, 0, 1], id="between-replacements"),
+        pytest.param(_strand, [0, 0, 1], id="between-a-temporary-file-and-its-rename"),
+    ],
+)
+def test_a_crashed_screening_apply_is_recovered_from_its_journal_to_one_decision_per_candidate(
+    screened_at: Root, monkeypatch: pytest.MonkeyPatch, crash: Callable[[Root], None], first: list[int]
+) -> None:
+    crash(screened_at)
+    assert [len(_decisions(screened_at.project, key)) for key in ("W1", "W2", "W7")] == first
+    monkeypatch.setattr(candidates, "appended", lambda *_: pytest.fail("recover composed again"))
+    review_apply.recover(screened_at.project, screened_at.run)
+    ledger = candidates.load(screened_at.project)  # no temporary file left in the ledger folder
+    assert [len(ledger.candidates[key].decisions) for key in ("W1", "W2", "W7")] == [1, 1, 2]
+    assert not list(screened_at.project.glob(f"{common_locks.PENDING}*"))
+
+
+def _forge_screening(root: Root, change: Callable[[dict[str, Any]], object]) -> None:
+    path = root.run / review_apply.JOURNAL
+    journal = json.loads(path.read_text(encoding="utf-8"))
+    change(journal)
+    path.write_text(json.dumps(journal), encoding="utf-8")
+    marker = {"journal": str(path.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    (root.project / f"{common_locks.PENDING}run-1").write_text(json.dumps(marker), encoding="utf-8")
+
+
+def _other_id(root: Root) -> None:
+    data = (root.run / "apply" / "candidates" / "W1.yaml.new").read_bytes()  # a valid candidate of another id, staged for W2
+    (root.run / "apply" / "candidates" / "W2.yaml.new").write_bytes(data)
+    _forge_screening(root, lambda journal: journal["files"][1].update(new=hashlib.sha256(data).hexdigest()))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        pytest.param(
+            lambda root: _forge_screening(root, lambda journal: journal["files"][0].update(path="candidates/exclusions.yaml")),
+            "no record file",
+            id="exclusions",
+        ),
+        pytest.param(
+            lambda root: _forge_screening(root, lambda journal: journal["files"][0].update(path=f"works/{GAMMA}.yaml")), "no record file", id="a-work"
+        ),
+        pytest.param(_other_id, "does not load as the record of candidates/W2.yaml: another key", id="payload-of-another-id"),
+    ],
+)
+def test_recover_refuses_a_screening_journal_target_or_payload_outside_the_candidate_files(
+    screened_at: Root, change: Callable[[Root], object], message: str
+) -> None:
+    _crash_screening(screened_at, 0)
+    before = _ledger(screened_at.project)
+    change(screened_at)
+    with pytest.raises(ValueError, match=message):
+        review_apply.recover(screened_at.project, screened_at.run)
+    assert _ledger(screened_at.project) == before
+
+
 # ---------------------------------------------------------------- the script
 def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location("run_review", Path(__file__).parents[1] / "scripts" / "run_review.py")
@@ -1069,8 +1674,15 @@ def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pyte
     assert script.main(["apply", *places, "--cache", "C"]) == 0
     assert script.main(["recover", *places]) == 0
     assert script.main(["run", *places, "--cache", "C", "--items", "metadata"]) == 0
+    assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen", "W2", "W1"]) == 0
+    assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all"]) == 0
+    with pytest.raises(SystemExit):  # the two selections exclude each other
+        script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--rescreen", "W1"])
     paths = (Path("P"), Path("R"), Path("C"))
     models = {**review_run.DEFAULT_MODELS, "checker": model.ModelConfig(model="gpt-x", effort="low")}
     options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models, "items": "statements"}
+    options |= {"rescreen": False}
     metadata = options | {"works": None, "group_size": 4, "models": review_run.DEFAULT_MODELS, "items": "metadata"}
-    assert seen == [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {}), ("run", paths, metadata)]
+    named, every = metadata | {"items": "screening", "rescreen": ["W2", "W1"]}, metadata | {"items": "screening", "rescreen": True}
+    calls = [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {}), ("run", paths, metadata)]
+    assert seen == [*calls, ("run", paths, named), ("run", paths, every)]

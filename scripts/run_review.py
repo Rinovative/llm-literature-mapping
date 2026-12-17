@@ -15,6 +15,9 @@ Notes:
   Usage (from the checkout):
     python scripts/run_review.py run --project P --run R --cache C [--works K ...] [--group-size N] [--parallel N]
     [--attempts N] [--timeout-min N] [--worker M:E] [--checker M:E] [--arbiter M:E] [--items statements|metadata]
+    python scripts/run_review.py run --project P --run R --cache C --items screening [--rescreen-all | --rescreen ID ...]
+    [--group-size N] [--parallel N] [--attempts N] [--timeout-min N] [--worker M:E] [--checker M:E] [--arbiter M:E]
+    (no --works; the cache is required but not read)
     python scripts/run_review.py apply --project P --run R --cache C  (the pass comes from the run's plan)
     python scripts/run_review.py recover --project P --run R
 
@@ -52,7 +55,12 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     run.add_argument("--parallel", type=int, default=2, help="agent calls at once (default 2)")
     run.add_argument("--attempts", type=int, default=2, help="attempts per stage before a group stops (default 2)")
     run.add_argument("--timeout-min", type=float, default=60, help="time limit per agent call in minutes (default 60)")
-    run.add_argument("--items", choices=["statements", "metadata"], default="statements", help="what the run reviews (default statements)")
+    run.add_argument(
+        "--items", choices=["statements", "metadata", "screening"], default="statements", help="what the run reviews (default statements)"
+    )
+    rescreen = run.add_mutually_exclusive_group()
+    rescreen.add_argument("--rescreen-all", action="store_true", help="screening: also candidates decided under the current criteria")
+    rescreen.add_argument("--rescreen", nargs="+", metavar="ID", help="screening: exactly these candidates, in this order")
     for role in review.run.ROLES:
         default = review.run.DEFAULT_MODELS[role]
         run.add_argument(
@@ -84,6 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_min=args.timeout_min,
             models=models,
             items=args.items,
+            rescreen=args.rescreen if args.rescreen is not None else args.rescreen_all,
         )
         print(result.report)
         for group, reason in result.stopped.items():

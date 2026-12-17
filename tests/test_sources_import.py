@@ -748,7 +748,7 @@ def test_an_interrupted_apply_is_completed_by_the_next_import_and_only_new_page_
             patch.setattr(common.files, "replace_text", killed)
         with pytest.raises(SystemExit, match="injected kill"):
             _run(project, "elsewhere/new.pdf")
-    assert (_candidate(project, "elsewhere/new.pdf") / "project" / f"{review_apply.MARKER}r1").exists() is not returned
+    assert (_candidate(project, "elsewhere/new.pdf") / "project" / f"{common.locks.PENDING}r1").exists() is not returned
     if repaged:  # while the killed apply waits for its recovery
         _repaged(project)
     agents = Agents(project.parent / "fake")
@@ -1311,6 +1311,14 @@ def test_a_given_path_that_does_not_exist_refuses_the_import_before_anything_is_
 def test_a_held_project_lock_refuses_the_import_before_anything_is_written(project: Path) -> None:
     before = _state(project)
     with held(project / ".review.lock"), pytest.raises(RuntimeError, match=r"\.review\.lock is held"):
+        _run(project, *BOTH)
+    assert _state(project) == before
+
+
+def test_a_pending_review_apply_refuses_the_import_before_anything_is_written(project: Path) -> None:
+    (project / f"{common.locks.PENDING}r1").write_text("{}\n", encoding="utf-8")
+    before = _state(project)
+    with pytest.raises(common.locks.LockError, match=r"\.review\.pending\.r1.*recover"):
         _run(project, *BOTH)
     assert _state(project) == before
 

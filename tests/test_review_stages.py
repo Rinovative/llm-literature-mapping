@@ -4,8 +4,8 @@ Responsibilities:
   - Check one case per row of the transition table (no verdict yet, W gated and ok, W gated with a gated or without a
     gated proposal, W refused with or without a gated proposal, a checker-only addition, the arbiter's choice and decline)
   - Check a whole chain through worker, checker, correction and arbiter with every terminal state, the identity proposal
-    apart and the unresolved works, a record binding the upstream files its stage read, an arbiter case carrying the
-    worker's reply, and a chain whose correction and arbiter stages are skipped
+    apart and the unresolved works, a record binding the upstream files its stage read (and no screening plan), an
+    arbiter case carrying the worker's reply, and a chain whose correction and arbiter stages are skipped
   - Check per refusal branch that a stage refuses its answer with `AnswerRefusedError` and publishes neither its gated file
     nor its record (a schema violation, an invented, missing or repeated unit, a slot answered otherwise than keep, a
     repeated verdict, a ref not the worker's, a missing or repeated completeness verdict, a reused proposal id, an
@@ -440,8 +440,10 @@ def test_a_chain_through_every_stage_gives_every_terminal_state(at: Callable[[st
 
 
 def test_a_stage_record_binds_the_upstream_files_its_stage_read(at: Callable[[str], Chain]) -> None:
-    record = model.StageRecord.model_validate_json((at("correcting").folder / "checker.record.json").read_bytes())
+    data = (at("correcting").folder / "checker.record.json").read_bytes()
+    record = model.StageRecord.model_validate_json(data)
     assert {"models.yaml", "worker.answer.yaml", "worker.gated.yaml", "worker.record.json", "checker.answer.yaml"} <= record.files.keys()
+    assert "plan" not in json.loads(data)  # only a screening record binds a plan: the record of another pass keeps its format
 
 
 def test_an_arbiter_case_carries_the_worker_reply_with_its_reason(at: Callable[[str], Chain]) -> None:

@@ -12,7 +12,9 @@ Responsibilities:
     matching it (`unplanned`), verify every group's chain,
     require the owner records the stages saw and the page texts the chains used, apply the accepted units per owner
     with `review_gate.materialize` onto one copy, each to the value of its verified outcome, allocate final ids, write
-    checks and audit entries, withdraw the checks of declined and refused units, and validate the composed project
+    checks and audit entries, withdraw the checks of declined and refused units, and validate the composed project; in
+    the screening pass check every planned candidate against the ledger and compose one decision per accepted include
+    or exclude (module notes, screening)
   - Move the staging and journal of an earlier attempt that died before its marker aside, stage every new record and
     the report in `<run>/apply/`, write the journal, check the staged transaction (the preflight), write the crash
     marker, replace the records, publish the report and remove the marker; `recover` completes a run a crash
@@ -94,6 +96,19 @@ Notes:
   version: the accepted bundle's, else `unresolved`.
   Not reviewed: the run's manifests' `not_reviewed` lines, a resource proposal naming no work of the project, and
   every other alternative of a resource that names no work and lies under no item path of a project work.
+  Screening pass (its plan required, `review_model.ScreeningPlan`; a plan that selected no candidate applies as a
+  no-op): the snapshot adds every YAML file of `candidates/`, so a ledger file changed or added since the load refuses
+  like a record. Preflight, under both mutexes and before anything is staged: refuse a plan whose criteria digest is
+  not that of the current criteria, also when it planned no candidate, and over every planned candidate a missing one,
+  a manifest other than the pinned digest (title, abstract or criteria changed), an owner exclusion, a work holding it
+  (`project_candidates.held`), a decision whose run is this run's folder name, and with the default selection a
+  decision under the current criteria digest taken since; the stage records bind the plan itself (`review_stages`), so
+  a plan edited after a stage was recorded refuses with its chain. Then each accepted include or exclude becomes one
+  `schema.Decision` (outcome and reasons of the verified value, the verified digest, the run, the worker and checker
+  models, the arbiter's only when it decided), the candidate's new text that of `project_candidates.appended`; the
+  journal (`screening` set) names only `candidates/<OpenAlex id>.yaml` targets, whose staged payload must load as a
+  `schema.Candidate` of that id, and `recover` completes from the journal's bytes alone. The report names each unit's
+  outcome; no check is written or withdrawn.
 
 """
 
@@ -110,11 +125,12 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 import yaml
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from src import common, evidence
 from src.extraction import extraction_inputs as inputs
+from src.project import project_candidates as candidates
 from src.project import project_checks as checks
 from src.project import project_ids
 from src.project import project_schema as schema
@@ -127,7 +143,6 @@ from . import review_model as model
 RUN_LOCK = ".apply.lock"  # the run's mutex, taken after the project's; a start of the runner holds it too (`hold_run`)
 _RUN_HELD = "another start, apply or recover of the run runs"
 _PROJECT_HELD = "another review apply or recover, identification or import runs on the project"
-MARKER = ".review.pending."
 STAGING = "apply"
 ABANDONED = re.compile(r"apply\.abandoned\.([0-9]+)")  # `<run>/apply.abandoned.<n>/`: an earlier attempt's staging and journal
 JOURNAL = "apply.journal.json"
@@ -137,14 +152,15 @@ _RECORDS: Mapping[str, type[schema.Work] | type[schema.Resource]] = MappingProxy
 _OUTCOMES: Mapping[str, str] = MappingProxyType({"keep": "confirmed", "correct": "corrected", "add": "added"})
 _BIBLIOGRAPHIC = tuple(sorted(checks.BIBLIOGRAPHIC_PATHS))  # the checks a metadata unit writes or withdraws
 _IN_PROCESS = threading.Lock()
-_MANIFESTS = TypeAdapter(list[model.WorkManifest])
+_MANIFESTS = TypeAdapter(list[model.Manifest])
+_CANDIDATE_FILE = re.compile(r"W[0-9]+\.yaml")  # a screening journal's one target name: `candidates/<OpenAlex id>.yaml`
 
 type _Owner = schema.Work | schema.Resource
 type _Texts = dict[str, evidence.text.PageTexts]
 type _Layouts = dict[str, tuple[evidence.layout.PageLayout | None, ...]]
 type _Payload = tuple[str, str, bool]  # a target's project path, its verified new text and whether it is still at old
 type _Locks = tuple[os.stat_result, os.stat_result]  # the status of the project's and of the run's lock file, as locked
-type _Planned = tuple[Sequence[str], model.ItemMode | None, Mapping[str, str | None]]  # groups, plan's pass, sha256 the plan check read
+type _Planned = tuple[Sequence[str], model.RunPlan | None, Mapping[str, str | None]]  # groups, the plan, sha256 the plan check read
 
 
 class _Strict(BaseModel):
@@ -222,6 +238,7 @@ class _Journal(_Strict):
     files: list[_Entry]
     report: _Staged
     summary: ApplyReport
+    screening: bool = Field(default=False, exclude_if=lambda value: not value)  # its targets are candidate files; written only when set
 
 
 class _Marker(_Strict):
@@ -242,6 +259,7 @@ class _Run:
     records: Sequence[model.StageRecord]  # the stage records among those files
     items: model.ItemMode  # the one pass every stage record and the plan name
     plan: str | None  # sha256 of `run.yaml` as the plan check read it, None without plan
+    screening: model.ScreeningPlan | None  # the selection a screening plan pinned
 
 
 @dataclasses.dataclass(slots=True)
@@ -328,9 +346,14 @@ def _temporary(run: str, path: str) -> str:
 
 
 # ---------------------------------------------------------------- composition
-def _snapshot(project: Path, locks: _Locks) -> dict[str, str]:
-    """Return the sha256 of `project.yaml` and of every YAML file of `taxonomy/`, `works/` and `resources/` by path, each checked by `_file` first."""
-    paths = ["project.yaml", *(f"{name}/{path.name}" for name in ("taxonomy", *_RECORDS) for path in sorted((project / name).glob("*.yaml")))]
+def _snapshot(project: Path, locks: _Locks, items: model.ItemMode) -> dict[str, str]:
+    """Return the sha256 of `project.yaml` and of every YAML file of `taxonomy/`, `works/` and `resources/` by path, each checked by `_file` first.
+
+    The screening pass adds every YAML file of `candidates/`, the owner's `exclusions.yaml` included, so one appearing
+    there counts as a change.
+    """
+    folders = ("taxonomy", *_RECORDS, *([candidates.FOLDER] if items == "screening" else []))
+    paths = ["project.yaml", *(f"{name}/{path.name}" for name in folders for path in sorted((project / name).glob("*.yaml")))]
     return {path: _digest(_file(project, path, locks).read_bytes()) for path in paths}
 
 
@@ -345,7 +368,7 @@ def _unchanged(project: Path, run: Path, locks: _Locks, state: _Run) -> None:
 
     `run.yaml` must still have the sha256 the plan check read (`_planned`), or still be missing.
     """
-    now = _snapshot(project, locks)
+    now = _snapshot(project, locks, state.items)
     moved = {path for path in state.snapshot.keys() | now.keys() if state.snapshot.get(path) != now.get(path)}
     moved |= {path for record in state.records for path, sha256 in record.owners.items() if now.get(path) != sha256}
     if moved:
@@ -386,7 +409,7 @@ def _planned(run: Path, locks: _Locks) -> _Planned:
     if mismatched := unplanned(run, plan, names, read):  # the groups `_verified` verifies, each planned one's files noted
         msg = f"group folders {mismatched} of {run} are no group of {model.PLAN} or hold other works, another work order or another pass than it"
         raise ValueError(msg)
-    return names, plan.items, seen
+    return names, plan, seen
 
 
 def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Planned) -> _Run:
@@ -399,11 +422,12 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pl
     project files, the files of every group and `run.yaml` are compared again last, so a group added or removed since
     `_planned` refuses.
     """
-    names, items, seen = planned
-    if not names:
+    names, plan, seen = planned
+    items = None if plan is None else plan.items
+    if not names and items != "screening":  # a screening plan may select no candidate: its apply writes nothing
         msg = f"run folder {run} holds no group"
         raise ValueError(msg)
-    snapshot = _snapshot(project, locks)
+    snapshot = _snapshot(project, locks, items or "statements")
     loaded = store.load_project(project)
     outcomes: dict[str, model.GroupOutcome] = {}
     files: dict[str, dict[str, str]] = {}
@@ -424,10 +448,11 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pl
         msg = f"works {repeated} are in more than one group of run {run}; a run reviews each work, so each path, once"
         raise ValueError(msg)
     passes: list[model.ItemMode] = sorted({record.items for record in records})
-    if len(passes) > 1 or (items is not None and passes != [items]):
-        msg = f"the stage records of run {run} review {passes}, its plan {items}; a run reviews one pass"
+    if len(passes) > 1 or (items is not None and passes not in ([items], [])) or (items is None and passes == ["screening"]):
+        msg = f"the stage records of run {run} review {passes}, its plan {items}; a run reviews one pass, a screening run with its plan"
         raise ValueError(msg)
-    state = _Run(snapshot, loaded, outcomes, files, records, passes[0], seen[model.PLAN])
+    pinned = None if plan is None else plan.screening
+    state = _Run(snapshot, loaded, outcomes, files, records, items or passes[0], seen[model.PLAN], pinned)
     _unchanged(project, run, locks, state)
     return state
 
@@ -630,6 +655,8 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
     their states (module notes).
     """
     state = _verified(project, run, cache, locks, planned)
+    if state.screening is not None:
+        return state, *_screen(project, run.name, state, state.screening)
     loaded = state.loaded
     texts = _texts(project, loaded, state.records, cache)
     manifests = {
@@ -669,11 +696,65 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
     return state, files, ApplyReport(run=run.name, groups=reports, replaced=sorted(files), not_reviewed=not_reviewed)
 
 
+def _screen(project: Path, run: str, state: _Run, pinned: model.ScreeningPlan) -> tuple[dict[str, tuple[str, str]], ApplyReport]:
+    """Return the new text of every candidate an accepted include or exclude decides, with its old sha256 by path, and the report.
+
+    The plan's criteria digest must be that of the current criteria, also with no planned candidate, and every planned
+    candidate still what the run screened (module notes, screening preflight); declined, refused and unresolved units
+    write nothing. Each text is the candidate as the ledger holds it with one decision appended
+    (`project_candidates.appended`), rendered as `project_candidates.decide` writes it.
+    """
+    ledger, settings = candidates.load(project), state.loaded.settings
+    excluded, digest = {exclusion.candidate for exclusion in ledger.exclusions}, candidates.criteria_sha256(settings)
+    problems = [] if pinned.criteria_sha256 == digest else [f"the plan pins criteria {pinned.criteria_sha256}, the current ones are {digest}"]
+    for key, sha256 in pinned.manifests.items():  # a manifest of its pinned digest carries the current criteria digest
+        found = ledger.candidates.get(key)
+        if found is None:
+            problems.append(f"{key}: no candidate of the ledger")
+            continue
+        if review_manifest.manifest_sha256(review_manifest.build_screening_manifest(found, settings)) != sha256:
+            problems.append(f"{key}: its title, abstract or criteria changed since the run pinned them")
+        if key in excluded or candidates.held(found, state.loaded.works):
+            problems.append(f"{key}: {'excluded by the owner' if key in excluded else 'held by a work'} since the run planned it")
+        if any(decision.run == run for decision in found.decisions):
+            problems.append(f"{key}: holds a decision of run {run} already")
+        if pinned.policy == "default" and candidates.current(found, digest) is not None:
+            problems.append(f"{key}: decided under the current criteria since the run planned it")
+    if problems:
+        msg = f"the screening run {run} cannot be applied; nothing was written: " + "; ".join(problems)
+        raise ValueError(msg)
+    files: dict[str, tuple[str, str]] = {}
+    for entry in (entry for outcome in state.outcomes.values() for entry in outcome.items if entry.state == "accepted"):
+        value = model.ScreeningValue.model_validate(entry.value).model_dump(mode="json")
+        decided = {"worker": entry.decided["worker"], "checker": entry.decided["checker"], "arbiter": entry.decided.get("arbiter")}
+        decision = schema.Decision.model_validate(value | {"criteria_sha256": digest, "run": run} | decided)
+        path = f"{candidates.FOLDER}/{entry.work}.yaml"
+        files[path] = (state.snapshot[path], store.dump_record(candidates.appended(ledger, entry.work, decision)))
+    reports = [
+        GroupReport(group=group, units=[_unit(unit) for unit in outcome.items], checks_written=[], checks_withdrawn=[])
+        for group, outcome in state.outcomes.items()
+    ]
+    return files, ApplyReport(run=run, groups=reports, replaced=sorted(files), not_reviewed=[])
+
+
+def _unit(entry: model.ItemOutcome) -> UnitReport:
+    """Return a screening unit's report line: first the outcome its value names (also an unresolved insufficient_evidence), then its reasons."""
+    named = [] if entry.value is None else [f"outcome {model.ScreeningValue.model_validate(entry.value).outcome}"]
+    return UnitReport(work=entry.work, item=entry.item, state=entry.state, reasons=[*named, *entry.reasons])
+
+
 # ---------------------------------------------------------------- staging, journal and replacement
-def _target(project: Path, path: str, locks: _Locks) -> None:
-    """Refuse a journal target that is not a `works/` or `resources/` YAML file of the project, spelled canonically (`_file`)."""
+def _target(project: Path, path: str, locks: _Locks, *, screening: bool) -> None:
+    """Refuse a journal target that is not a `works/` or `resources/` YAML file of the project, spelled canonically (`_file`).
+
+    A screening journal's target is only a candidate file `candidates/<OpenAlex id>.yaml`, never `exclusions.yaml` or a
+    file of `candidates/runs/`.
+    """
     parts = PurePosixPath(path).parts
-    named = len(parts) == 2 and parts[0] in _RECORDS and parts[1].endswith(".yaml") and not parts[1].startswith(".")  # noqa: PLR2004 - folder and file
+    if screening:
+        named = len(parts) == 2 and parts[0] == candidates.FOLDER and _CANDIDATE_FILE.fullmatch(parts[1]) is not None  # noqa: PLR2004 - folder and file
+    else:
+        named = len(parts) == 2 and parts[0] in _RECORDS and parts[1].endswith(".yaml") and not parts[1].startswith(".")  # noqa: PLR2004 - folder and file
     if not named or PurePosixPath(path).as_posix() != path:
         msg = f"journal target {path!r} is no record file inside the project folder {project}"
         raise ValueError(msg)
@@ -699,7 +780,7 @@ def _check_journal(project: Path, run: Path, journal: _Journal, locks: _Locks) -
         msg = "the journal names a target twice"
         raise ValueError(msg)
     for entry in journal.files:
-        _target(project, entry.path, locks)
+        _target(project, entry.path, locks, screening=journal.screening)
         _staged(run, entry.staged, locks)
     _staged(run, journal.report.staged, locks)
 
@@ -725,7 +806,7 @@ def _abandon(project: Path, run: Path, locks: _Locks) -> None:
     common.files.sync_folder(run)
 
 
-def _stage(project: Path, run: Path, files: Mapping[str, tuple[str, str]], report: ApplyReport) -> tuple[_Journal, str]:
+def _stage(project: Path, run: Path, files: Mapping[str, tuple[str, str]], report: ApplyReport, *, screening: bool) -> tuple[_Journal, str]:
     """Write the staged payloads, the staged report and the journal as new files, each durable with its folders (module notes).
 
     Returns the journal and the sha256 of its bytes.
@@ -744,7 +825,7 @@ def _stage(project: Path, run: Path, files: Mapping[str, tuple[str, str]], repor
     for folder in [*reversed(folders), run, run.parent]:  # each created folder's entry, up to the run folder's own
         common.files.sync_folder(folder)
     staged_report = _Staged(staged=f"{STAGING}/{REPORT}", sha256=_digest(rendered.encode("utf-8")))
-    journal = _Journal(project=str(project), run=run.name, files=entries, report=staged_report, summary=report)
+    journal = _Journal(project=str(project), run=run.name, files=entries, report=staged_report, summary=report, screening=screening)
     text = journal.model_dump_json(indent=2) + "\n"
     common.files.write_new_text(run / JOURNAL, text)
     return journal, _digest(text.encode("utf-8"))
@@ -769,11 +850,11 @@ def _preflight(project: Path, run: Path, journal: _Journal, locks: _Locks, *, st
         folder, name = PurePosixPath(entry.path).parts
         try:
             text = data.decode("utf-8")
-            record = _RECORDS[folder].model_validate(store.parse_yaml(text))  # the bytes verified above, read once
+            record = (schema.Candidate if journal.screening else _RECORDS[folder]).model_validate(store.parse_yaml(text))  # the bytes verified above
         except (ValueError, yaml.YAMLError) as error:  # invalid UTF-8 and a schema violation are ValueErrors
             msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: {error}; nothing was replaced"
             raise ValueError(msg) from error
-        if record.key != name.removesuffix(".yaml"):
+        if (record.id if isinstance(record, schema.Candidate) else record.key) != name.removesuffix(".yaml"):
             msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: another key"
             raise ValueError(msg)
         current = _digest((project / entry.path).read_bytes())
@@ -803,7 +884,7 @@ def _complete(project: Path, run: Path, journal: _Journal, payloads: Sequence[_P
     common.files.replace_text(run / REPORT, report)
     for folder in sorted({(project / path).parent for path, _, _ in payloads}):  # every target's entry durable, one already new too
         common.files.sync_folder(folder)
-    (project / f"{MARKER}{run.name}").unlink()
+    (project / f"{common.locks.PENDING}{run.name}").unlink()
     common.files.sync_folder(project)
     return journal.summary
 
@@ -938,18 +1019,19 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
     inputs.refuse_inside(project, run=run, cache=cache)
     project, run = project.resolve(), run.resolve()
     with _mutex(project, run) as locks:
-        leftovers = [path for name in _RECORDS for path in (project / name).glob(TEMPORARY.format("*"))]
-        if blocking := sorted(path.relative_to(project).as_posix() for path in [*project.glob(f"{MARKER}*"), *leftovers]):
+        leftovers = [path for name in (*_RECORDS, candidates.FOLDER) for path in (project / name).glob(TEMPORARY.format("*"))]
+        if blocking := sorted(path.relative_to(project).as_posix() for path in [*project.glob(f"{common.locks.PENDING}*"), *leftovers]):
             msg = f"{', '.join(blocking)} exists in {project}: recover that run first"
             raise RuntimeError(msg)
         planned = _planned(run, locks)  # before anything is written
         if os.path.lexists(run / STAGING) or os.path.lexists(run / JOURNAL):
             _abandon(project, run, locks)
         state, files, report = _compose(project, run, cache, locks, planned)
-        journal, sha256 = _stage(project, run, files, report)
+        journal, sha256 = _stage(project, run, files, report, screening=state.items == "screening")
         _unchanged(project, run, locks, state)
         payloads, rendered = _preflight(project, run, journal, locks, started=False)
-        common.files.write_new_text(project / f"{MARKER}{run.name}", _Marker(journal=str(run / JOURNAL), sha256=sha256).model_dump_json() + "\n")
+        marker = _Marker(journal=str(run / JOURNAL), sha256=sha256)
+        common.files.write_new_text(project / f"{common.locks.PENDING}{run.name}", marker.model_dump_json() + "\n")
         return _complete(project, run, journal, payloads, rendered)
 
 
@@ -981,7 +1063,7 @@ def recover(project: Path, run: Path) -> ApplyReport:
     """
     project, run = project.resolve(), run.resolve()
     with _mutex(project, run) as locks:
-        name = f"{MARKER}{run.name}"
+        name = f"{common.locks.PENDING}{run.name}"
         if not os.path.lexists(project / name):
             msg = f"no crash marker {name} in {project}: nothing to recover"
             raise RuntimeError(msg)

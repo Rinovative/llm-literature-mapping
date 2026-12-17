@@ -4,7 +4,8 @@ Review of every item of a literature project by worker, checker and arbiter agai
 Provides:
 - model: file models and result types (items, manifests, candidates, `Gated`, `Refused`, `candidate_ref`) and the one
   vocabulary of the agent steps
-- manifest: `build_manifest`, the scope, items and readings of one work
+- manifest: `build_manifest`, the scope, items and readings of one work, and `build_screening_manifest`, the frozen
+  input of one candidate in the screening pass
 - gate: `gate` and `materialize`, the one judgement and application of a candidate
 - stages: the file protocol of a review group (prepare and ingest of worker, checker, correction and arbiter), the
   transition table, stage records and `verify_chain`

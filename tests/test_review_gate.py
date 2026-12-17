@@ -87,7 +87,11 @@ Responsibilities:
     (nor one in a person printed `family, given`), a row moved left on an earlier row's baseline, a title line, a
     reference heading or a citation box's line dropped (nor a reference heading's refusal lost), a repeated byline
     below dropped, a wrap joined that the text does not join, or a line with
-    a malformed ORCID dropped (a wrong check character, a doubled bracket below the quote)
+    a malformed ORCID dropped (a wrong check character, a doubled bracket below the quote); and a `B` in the envelope
+    font MarVoSym read as the envelope marker glued to a name, after a marker run and as `(B)`, the names stored
+    without it, never in the name font, in another symbol font, as a lower-case `b` or without layout, an envelope
+    opening the byline setting no name font, also glued to the first person's initial (a left-out person below it still
+    refuses), and a line of whitespace alone inside the quote taking no edit
   - Check the anchor of the title block: a reference after `References` below the real title block, a published title
     other than the work's identified one right above a byline at the page's top (while a subtitle added or other
     typography passes), a self-citation after a `References` or numbered `BIBLIOGRAPHY` heading and a published title
@@ -98,6 +102,11 @@ Responsibilities:
     audits the evidence a keep replaces and a corrected cell's locator and supporting quotes, writes nothing for an
     unchanged keep, writes a reviewed empty cell as null, drops the checks of a removed path with a `removed` entry and
     clears a `cited` locator on a retarget or without a page (`corrected`)
+  - Check the screening gate's closed list: include, exclude and an insufficient_evidence without reason gated with no
+    binding; each refusal (another action, each envelope field: search, PDF quotes, cited, premise, readings, proposal
+    and reason, another outcome, a decisive outcome without reason, a criterion out of range, negative, a bool or a
+    string, cited twice, a blank text or quote, a quote in another case or spacing than the abstract, an unknown reason
+    field)
 
 Design principles:
   - The in-memory project and page texts of test_review_manifest; quotes are copied from those page texts; a variant of
@@ -108,6 +117,7 @@ This module does NOT:
 """
 
 import dataclasses
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
@@ -1486,7 +1496,10 @@ MARKER = layout.Font(14.0, "Times-Roman", 400)  # a marker set larger than the n
 
 @dataclasses.dataclass(frozen=True)
 class Row:
-    """A row of a built page: its text and font, left edge, wide gaps in em after a word, words in another font and baseline."""
+    """A row of a built page: its text and font, left edge, wide gaps in em after a word, words in another font and baseline.
+
+    `glyphs` sets single characters, by word index and character index, in another font than their word's.
+    """
 
     text: str
     font: layout.Font
@@ -1494,6 +1507,7 @@ class Row:
     wide: Mapping[int, float] = MappingProxyType({})
     fonts: Mapping[int, layout.Font] = MappingProxyType({})
     baseline: float | None = None  # None: 14 pt below the row before
+    glyphs: Mapping[tuple[int, int], layout.Font] = MappingProxyType({})
 
 
 LAID_HEAD = [Row("Lattice Studies 12 (2004) 1-9", SMALL), Row("LATTICE MODELS OF GRANULAR FLOW: A REVIEW", layout.Font(14.0, "Times-Bold", 700))]
@@ -1501,17 +1515,24 @@ LAID_TAIL = [Row("Published online 12 March 2004, received 3 May 2003.", SMALL),
 
 
 def _laid_out(rows: Sequence[Row]) -> tuple[str, layout.PageLayout]:
-    """Return a page text of the rows and its layout: letters half an em wide, words 0.3 em apart but the wide gaps."""
+    """Return a page text of the rows and its layout: letters half an em wide, words 0.3 em apart but the wide gaps.
+
+    A row of whitespace alone (a nonbreaking space) is a line without words, box, baseline or font, as the layout gives one.
+    """
     lines, start = [], 0
     for number, row in enumerate(rows):
         baseline = 700.0 - 14 * number if row.baseline is None else row.baseline
         words, x = [], row.left
-        for index, word in enumerate(row.text.split(" ")):
+        for index, word in enumerate([] if row.text.isspace() else row.text.split(" ")):
             offset, font = start + sum(len(part) + 1 for part in row.text.split(" ")[:index]), row.fonts.get(index, row.font)
-            words.append(layout.Word(offset, offset + len(word), (x, baseline, x + 0.5 * font.size * len(word), baseline + font.size), font))
+            box = (x, baseline, x + 0.5 * font.size * len(word), baseline + font.size)
+            words.append(layout.Word(offset, offset + len(word), box, font, tuple(row.glyphs.get((index, at), font) for at in range(len(word)))))
             x = words[-1].box[2] + row.wide.get(index, 0.3) * font.size
-        box = (words[0].box[0], baseline, words[-1].box[2], max(word.box[3] for word in words))
-        lines.append(layout.Line(start, start + len(row.text), box, baseline, row.font, tuple(words)))
+        if words:
+            box = (words[0].box[0], baseline, words[-1].box[2], max(word.box[3] for word in words))
+            lines.append(layout.Line(start, start + len(row.text), box, baseline, row.font, tuple(words)))
+        else:
+            lines.append(layout.Line(start, start + len(row.text), None, None, None, ()))
         start += len(row.text) + 1
     page = "\n".join(row.text for row in rows)
     return page, layout.PageLayout(page, tuple(lines))
@@ -1686,6 +1707,74 @@ def test_the_layout_view_separates_at_gutters_but_never_absorbs_a_person(
         _decided(_viewed(rows, quote, *displays, laid=False), "byline_not_attested")
 
 
+ENVELOPE = layout.Font(10.0, "MarVoSym", 400)  # the symbol font IEEE and Springer set the corresponding author's envelope in
+LARGE_ENVELOPE = layout.Font(14.0, "MarVoSym", 400)  # an envelope larger than the names
+LEADING = [Row("B Karl Kappa", NAME, fonts={0: LARGE_ENVELOPE}), Row("Lena Lambda", NAME)]  # an envelope opening the byline as a word
+# glued to the initial `A`: its word's dominant font is the envelope's, as the layout gives a tie of letters to the larger
+GLUED = [Row("BA Kappa", NAME, fonts={0: LARGE_ENVELOPE}, glyphs={(0, 1): NAME}), Row("Lena Lambda", NAME)]
+SMALL_CAPS = layout.Font(8.0, "Times-Bold", 700)  # small capitals made by scaling, each word's initial in the 10 pt name size
+CAPITALS = [Row(name, SMALL_CAPS, glyphs={(0, 0): NAME, (1, 0): NAME}) for name in ("KARL KAPPA", "LENA LAMBDA")]
+
+
+def _stored(result: model.Gated | model.Refused, quote: str, displays: Sequence[str]) -> None:
+    """Assert the result gated, storing the names of the displays (without the envelope: family `Lambda`) and the quote as printed."""
+    assert isinstance(result, model.Gated), result
+    assert isinstance(result.value, dict)
+    assert (result.value["authors"], result.value["bibliography"]["names"]) == (list(displays), _names(*displays))
+    assert result.value["bibliography"]["byline"]["quote"] == quote
+
+
+@pytest.mark.parametrize(
+    ("printed", "glyphs", "laid", "reason"),
+    [
+        pytest.param("Karl Kappa, Lena LambdaB, Mia Mu", {(3, 6): ENVELOPE}, True, None, id="glued-to-a-name"),
+        pytest.param("Karl Kappa, Lena Lambda, Mia Mu1,2B", {(5, 5): ENVELOPE}, True, None, id="after-a-marker-run"),
+        pytest.param("Karl Kappa, Lena Lambda1,2(B), Mia Mu", {(3, 10): ENVELOPE}, True, None, id="in-parentheses"),
+        pytest.param("Karl Kappa, Lena LambdaB, Mia Mu", {}, True, "byline_not_attested", id="in-the-name-font"),
+        pytest.param(
+            "Karl Kappa, Lena LambdaB, Mia Mu", {(3, 6): layout.Font(10.0, "Wingdings", 400)}, True, "byline_not_attested", id="another-symbol-font"
+        ),
+        pytest.param("Karl Kappa, Lena Lambdab, Mia Mu", {(3, 6): ENVELOPE}, True, "byline_not_attested", id="lower-case"),
+        pytest.param("Karl Kappa, Lena LambdaB, Mia Mu", {(3, 6): ENVELOPE}, False, "byline_not_attested", id="without-layout"),
+    ],
+)
+def test_the_layout_view_reads_a_b_in_the_envelope_font_as_the_envelope_marker(
+    printed: str, glyphs: Mapping[tuple[int, int], layout.Font], *, laid: bool, reason: str | None
+) -> None:
+    result = _viewed([Row(printed, NAME, glyphs=glyphs)], printed, *THREE, laid=laid)
+    _decided(result, reason)
+    if reason is None:
+        _stored(result, printed, THREE)
+
+
+@pytest.mark.parametrize(
+    ("rows", "quote", "displays", "reason"),
+    [
+        pytest.param(LEADING, LEADING[0].text, ["Karl Kappa"], "byline_not_attested", id="leading-envelope-above-a-left-out-person"),
+        pytest.param(LEADING, _quoted(*LEADING), ["Karl Kappa", "Lena Lambda"], None, id="leading-envelope"),
+        pytest.param(GLUED, GLUED[0].text, ["A Kappa"], "byline_not_attested", id="envelope-glued-to-the-initial-above-a-left-out-person"),
+        pytest.param(GLUED, _quoted(*GLUED), ["A Kappa", "Lena Lambda"], None, id="envelope-glued-to-the-initial"),
+        pytest.param(  # no envelope: the word's dominant font, not its larger initial's, so the left-out line is no annotation
+            CAPITALS, CAPITALS[0].text, ["Karl Kappa"], "byline_not_attested", id="scaled-small-capitals-above-a-left-out-person"
+        ),
+        pytest.param(  # a line of a nonbreaking space alone inside the quote, a layout line without words
+            [Row("Karl Kappa, Lena LambdaB,", NAME, glyphs={(3, 6): ENVELOPE}), Row("\N{NO-BREAK SPACE}", NAME), Row("Mia Mu", NAME)],
+            "Karl Kappa, Lena LambdaB,\nMia Mu",
+            THREE,
+            None,
+            id="line-without-words",
+        ),
+    ],
+)
+def test_the_envelope_is_no_letter_of_the_first_person_and_a_line_without_words_takes_no_edit(
+    rows: list[Row], quote: str, displays: Sequence[str], reason: str | None
+) -> None:
+    result = _viewed(rows, quote, *displays)
+    _decided(result, reason)
+    if reason is None:
+        _stored(result, quote, displays)
+
+
 BOX = "To cite this article: LATTICE MODELS OF GRANULAR FLOW: A REVIEW"  # a citation box printing the title, a blank line closing it
 
 
@@ -1804,3 +1893,66 @@ def test_materialize_drops_the_checks_of_a_removed_path_and_a_retarget_clears_ci
     assert record.relations[0].cited is None
     assert [(entry.field, entry.action) for entry in audit] == [("relations[r1]", "corrected"), ("relations[r1].cited", "corrected")]
     assert "target changed" in audit[1].reason
+
+
+# ---------------------------------------------------------------- the screening pass
+CANDIDATE_ABSTRACT = "We learn a Neural Operator for granular flow. Mass is conserved exactly."
+SCREENED = manifest.build_screening_manifest(
+    schema.Candidate.model_validate(
+        {"id": "W1", "title": "T", "abstract": CANDIDATE_ABSTRACT, "discoveries": [{"run": "s", "route": "seed", "level": 0}]}
+    ),
+    PROJECT.settings.model_copy(update={"inclusion_criteria": ["Uses a neural operator", "Conserves a quantity"]}),
+)
+OPERATOR = {"criterion": 0, "text": "It learns an operator", "quote": "Neural Operator"}
+MASS_KEPT = {"criterion": 1, "text": "Mass stays", "quote": "Mass is conserved exactly."}
+
+
+def _screen(value: object, **fields: object) -> model.Gated | model.Refused:
+    candidate = model.Candidate.model_validate({"item": manifest.SCREENING, "action": "correct", "value": value} | fields)
+    return gate.gate(PROJECT, SCREENED, candidate, {}, layouts={}, run="r1", group="g1")
+
+
+@pytest.mark.parametrize(
+    ("value", "fields"),
+    [
+        pytest.param({"outcome": "include", "reasons": [OPERATOR, MASS_KEPT]}, {}, id="include"),
+        pytest.param({"outcome": "exclude", "reasons": [OPERATOR]}, {}, id="exclude"),
+        pytest.param({"outcome": "insufficient_evidence", "reasons": []}, {}, id="insufficient-evidence-without-reason"),
+    ],
+)
+def test_a_screening_decision_is_gated_without_binding(value: dict[str, Any], fields: dict[str, Any]) -> None:
+    result = _screen(value, **fields)
+    assert isinstance(result, model.Gated)
+    assert (result.value, result.binding) == (value, None)
+
+
+@pytest.mark.parametrize(
+    ("value", "fields", "reason"),
+    [
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"action": "keep"}, "only correct", id="another-action"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"search": "abstract"}, "surplus search", id="a-search"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"quotes": [MASS]}, "surplus quotes", id="a-pdf-quote"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"cited": MASS}, "surplus cited", id="a-cited-quote"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"premise": MASS}, "surplus premise", id="a-premise"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"readings": [0]}, "surplus readings", id="readings"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"proposal": "n1"}, "surplus proposal", id="a-proposal-id"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR]}, {"reason": "Off topic"}, "surplus reason", id="a-reason"),
+        pytest.param({"outcome": "maybe", "reasons": [OPERATOR]}, {}, "value outcome", id="another-outcome"),
+        pytest.param({"outcome": "include", "reasons": []}, {}, "include needs at least one reason", id="include-without-reason"),
+        pytest.param({"outcome": "exclude", "reasons": []}, {}, "exclude needs at least one reason", id="exclude-without-reason"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"criterion": 2}]}, {}, "criterion 2 is no index", id="out-of-range"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"criterion": -1}]}, {}, "greater than or equal to 0", id="negative"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"criterion": True}]}, {}, "valid integer", id="a-bool"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"criterion": "0"}]}, {}, "valid integer", id="a-string"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR, OPERATOR | {"text": "again"}]}, {}, r"more than once: \[0\]", id="repeated"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"text": " "}]}, {}, "value reasons.0.text", id="blank-text"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"quote": "\n"}]}, {}, "value reasons.0.quote", id="blank-quote"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"quote": "neural operator"}]}, {}, "not stand literally", id="other-case"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"quote": "Mass is  conserved"}]}, {}, "not stand literally", id="other-spacing"),
+        pytest.param({"outcome": "include", "reasons": [OPERATOR | {"extra": 1}]}, {}, "value reasons.0.extra", id="an-unknown-field"),
+    ],
+)
+def test_a_screening_decision_outside_the_closed_list_is_refused(value: dict[str, Any], fields: dict[str, Any], reason: str) -> None:
+    result = _screen(value, **fields)
+    assert isinstance(result, model.Refused)
+    assert any(re.search(reason, entry) for entry in result.reasons), result.reasons

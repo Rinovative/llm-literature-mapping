@@ -33,10 +33,12 @@ Notes:
   text index, and a position of the page text takes the character of its first unit. PDFium's character for a hyphen
   splitting a word (U+0002) stands as U+FFFE in its text output, so it rebuilds that. The dominant font of a word or
   line is the font of most of its letters (of most of its characters without a letter), a tie going to the larger size,
-  then to the name and weight in order. Lines are those of `str.splitlines`, each without its break, so they are the
-  lines the review gate splits the page text into; each break must be a carriage return and line feed whose two
-  characters PDFium generated, so a page whose text a glyph breaks otherwise (one mapped to U+2028, say) has no layout.
-  A line's baseline is the y of the origin of its first letter (of its first character without a letter).
+  then to the name and weight in order; a word also gives the font of each of its characters in order, so a glyph set
+  in another font than the word (an envelope in a symbol font glued to a name) is seen. Lines are those of
+  `str.splitlines`, each without its break, so they are the lines the review gate splits the page text into; each break
+  must be a carriage return and line feed whose two characters PDFium generated, so a page whose text a glyph breaks
+  otherwise (one mapped to U+2028, say) has no layout. A line's baseline is the y of the origin of its first letter (of
+  its first character without a letter).
 
 """
 
@@ -78,12 +80,13 @@ class Font:
 
 @dataclass(frozen=True, slots=True)
 class Word:
-    """A run between whitespace: its offsets in the page text, its box and its dominant font."""
+    """A run between whitespace: its offsets in the page text, its box, its dominant font and the font of each character in order."""
 
     start: int
     end: int
     box: Box
     font: Font
+    fonts: tuple[Font, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +201,7 @@ def _layout(document: object, number: int, page_text: str) -> "PageLayout | None
                     if not boxes:
                         return None
                     fonts = [(page_text[position], _font(textpage.raw, characters[position])) for position in span]
-                    words.append(Word(span.start, span.stop, _union(boxes), _dominant(fonts)))
+                    words.append(Word(span.start, span.stop, _union(boxes), _dominant(fonts), tuple(font for _, font in fonts)))
                     printed += fonts
                 box = _union([word.box for word in words]) if words else None
                 baseline = _baseline(textpage.raw, [position for word in words for position in range(word.start, word.end)], characters, page_text)

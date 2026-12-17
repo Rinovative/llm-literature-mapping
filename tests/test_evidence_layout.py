@@ -3,7 +3,8 @@
 Responsibilities:
   - Check that a hand-written PDF's layout gives one line per page-text line with the line's text, its baseline, its
     dominant font (size, also of a font set at 1 pt and scaled by its text matrix, name and a bold weight above the
-    regular one) and its words with boxes whose gaps show a gutter; that a character beyond the Basic Multilingual
+    regular one) and its words with boxes whose gaps show a gutter; that a word glued from runs in two fonts gives
+    each character's font beside its dominant one; that a character beyond the Basic Multilingual
     Plane, two of PDFium's text indices, maps onto its one position; and that only the pages a consumer shows are laid out
   - Check the refusals: PDF bytes of another sha256 raise, an OCR entry, unreadable bytes, a page whose page text
     differs from what its characters rebuild and a page whose text a glyph breaks into lines have no layout, the other
@@ -130,6 +131,19 @@ def test_a_character_beyond_the_basic_plane_maps_onto_its_one_position(tmp_path:
     assert words == ["A\U0001f600Z", "Flow", "Lab"]
     boxes = [word.box for word in _line(page, 1).words]
     assert all(left[2] < right[0] for left, right in itertools.pairwise(boxes))  # each word's own characters, in order
+
+
+def test_a_word_gives_the_font_of_each_of_its_characters(tmp_path: Path) -> None:
+    pdf = tmp_path / "glued.pdf"
+    pdf.write_bytes(_pdf([[("F2", 10, 20, 230, "Karl Kappa"), ("F1", 10, 72.79, 230, "B")]]))  # the B glued to Kappa's right edge
+    texts = text.read_page_texts(pdf)
+    (page,) = layout.read_layouts(pdf, texts, pages=1)
+    assert page is not None
+    word = _line(page, 0).words[-1]
+    assert page.text[word.start : word.end] == "KappaB"
+    assert len(word.fonts) == word.end - word.start
+    assert {font.name for font in word.fonts[:-1]} == {word.font.name} == {"Helvetica-Bold"}  # the dominant font unchanged
+    assert word.fonts[-1].name == "Helvetica"
 
 
 def test_bytes_of_another_pdf_raise(title_pdf: Path, tmp_path: Path) -> None:

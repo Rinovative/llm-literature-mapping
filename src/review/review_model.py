@@ -6,7 +6,10 @@ Responsibilities:
   - Declare the stage files of a review group (tasks, answers, gated entries, stage records) and the terminal outcome
     of its units (`ItemOutcome`, `GroupOutcome`)
   - Declare the plan of a review run (`RunPlan` in the run folder's `run.yaml`), which the runner writes and keeps and
-    apply requires complete; a plan that names a group twice is refused when it loads, so the runner and apply refuse it
+    apply requires complete; a plan that names a group twice is refused when it loads, so the runner and apply refuse it;
+    a screening plan pins its selection (`ScreeningPlan`), the only plan that holds one, and every stage record of a
+    screening run binds it by digest (`StageRecord.plan`)
+  - Declare the screening pass's frozen input of a candidate (`ScreeningManifest`) and its decision (`ScreeningValue`)
   - Compute the reference of a candidate (`candidate_ref`), the one name verdicts, corrections and decisions use, from
     the canonical JSON text (`canonical_json`) the gate also compares values by
   - Hold the one vocabulary of the agent steps (`Vocabulary`, built by `vocabulary`): tiers, clusters, guiding questions,
@@ -28,7 +31,9 @@ Notes:
   `setup` (keep, correct); `cell` (keep, correct, add to an empty one); `implementation`, `relation`, `evidence`,
   `resource_link`, `described_by` (keep, correct, remove); `proposal` (add, reject); `completeness` (keep, add with a
   proposal id `n<k>`); `identity` (propose_identity, reject); `metadata` (correct with the whole `BibliographyValue`, also
-  when it agrees with the record, or reject with a reason), the one item of a work in the metadata pass (`ItemMode`).
+  when it agrees with the record, or reject with a reason), the one item of a work in the metadata pass (`ItemMode`);
+  `screening` (correct with a `ScreeningValue`), the one item `screening.decision` of a candidate in the screening pass,
+  owned by the candidate and bound to no PDF.
 
 """
 
@@ -36,9 +41,9 @@ import hashlib
 import json
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
 from pydantic_core import to_jsonable_python
 
 from src.project import project_schema as schema
@@ -57,8 +62,10 @@ ItemKind = Literal[
     "completeness",
     "identity",
     "metadata",
+    "screening",
 ]
-ItemMode = Literal["statements", "metadata"]  # what a run reviews: the statement items of its works, or their title-page bibliography
+# what a run reviews: the statement items of its works, their title-page bibliography, or its candidates' abstracts
+ItemMode = Literal["statements", "metadata", "screening"]
 Action = Literal["keep", "correct", "add", "remove", "reject", "propose_identity"]
 Component = Literal["value", "code", "label"]
 
@@ -154,7 +161,7 @@ class Item(_Strict):
     """One review item: its id, owner, field path and kind, the current value, its readings and the work whose pages it cites."""
 
     id: str
-    owner_kind: Literal["work", "resource"]
+    owner_kind: Literal["work", "resource", "candidate"]
     owner: str
     path: str
     kind: ItemKind
@@ -172,6 +179,34 @@ class WorkManifest(_Strict):
     reason: str | None = None
     items: list[Item] = []
     not_reviewed: list[str] = []
+
+
+class ScreeningManifest(_Strict):
+    """The frozen input of one candidate in the screening pass: title and abstract as the ledger holds them, the criteria and its one item.
+
+    Title and abstract are source data; `abstract_sha256` is the sha256 of the abstract's UTF-8 bytes, `criteria` the
+    project's ordered inclusion criteria (0-based) and `criteria_sha256` their digest (`project_candidates.criteria_sha256`).
+    """
+
+    key: schema.OpenAlexId
+    title: str
+    abstract: _Text
+    abstract_sha256: schema.Sha256
+    criteria: Annotated[list[str], Field(min_length=1)]
+    criteria_sha256: schema.Sha256
+    items: Annotated[list[Item], Field(min_length=1, max_length=1)]
+
+    @property
+    def in_scope(self) -> bool:
+        """A planned candidate is always in scope: one awaiting its abstract gets no unit."""
+        return True
+
+    @property
+    def reason(self) -> None:
+        """No out-of-scope reason."""
+
+
+type Manifest = WorkManifest | ScreeningManifest  # the manifest of a unit owner: a work, or a candidate in the screening pass
 
 
 # ---------------------------------------------------------------- candidates
@@ -260,6 +295,13 @@ class BibliographyValue(_Strict):
     year_quote: Quote | None = None
 
 
+class ScreeningValue(_Strict):
+    """The screening decision on a candidate's abstract: its outcome and the reasons, each citing a criterion and quoting the abstract."""
+
+    outcome: Literal["include", "exclude", "insufficient_evidence"]
+    reasons: list[schema.Reason]
+
+
 # The value model of each kind; a proposal or completeness addition takes the model of its list.
 VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
     {
@@ -273,6 +315,7 @@ VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
         "described_by": DescribedByValue,
         "identity": IdentityValue,
         "metadata": BibliographyValue,
+        "screening": ScreeningValue,
         "implementations": ImplementationValue,
         "relations": RelationValue,
         "application_evidence": EvidenceValue,
@@ -303,13 +346,13 @@ class Candidate(_Strict):
 
 
 class Gated(_Strict):
-    """A candidate the gate accepted: its item, reference, the item's value after it and the binding of the cited PDF."""
+    """A candidate the gate accepted: its item, reference, the item's value after it and the binding of the cited PDF (None in the screening pass)."""
 
     item: str
     ref: schema.Sha256
     candidate: Candidate
     value: JsonValue
-    binding: schema.EvidenceBinding
+    binding: schema.EvidenceBinding | None
 
 
 class Refused(_Strict):
@@ -350,9 +393,9 @@ class _Task(_Strict):
     instructions: list[str]
     project: str
     language: str
-    vocabulary: Vocabulary | None  # None in the metadata pass, which needs no taxonomy
-    manifests: list[WorkManifest]
-    targets: list[Target]  # none in the metadata pass, which has no relation
+    vocabulary: Vocabulary | None  # None in the metadata and screening passes, which need no taxonomy
+    manifests: list[Manifest]
+    targets: list[Target]  # none in the metadata and screening passes, which have no relation
     pages: dict[str, str]  # page file by work key
 
 
@@ -501,7 +544,11 @@ class ProjectIdentity(_Strict):
 
 
 class StageRecord(_Strict):
-    """Content of `<stage>.record.json`: what the stage read and wrote, bound by sha256, and its upstream record."""
+    """Content of `<stage>.record.json`: what the stage read and wrote, bound by sha256, and its upstream record.
+
+    `plan` is the sha256 of the canonical JSON of a screening run's pinned selection (`ScreeningPlan`), left out of the
+    record of any other pass.
+    """
 
     stage: Stage
     run: str
@@ -518,6 +565,7 @@ class StageRecord(_Strict):
     upstream: Stage | None
     upstream_sha256: schema.Sha256 | None
     items: ItemMode = "statements"
+    plan: schema.Sha256 | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ItemOutcome(_Strict):
@@ -525,7 +573,7 @@ class ItemOutcome(_Strict):
 
     work: str
     item: str
-    owner_kind: Literal["work", "resource"]
+    owner_kind: Literal["work", "resource", "candidate"]
     owner: str
     path: str
     state: Literal["accepted", "declined", "refused", "unresolved"]
@@ -552,20 +600,40 @@ PLAN = "run.yaml"  # the plan of a review run in its run folder (`RunPlan`)
 
 
 class PlannedGroup(_Strict):
-    """A group of the plan: its folder name and its work keys in group order."""
+    """A group of the plan: its folder name and its work keys (candidate ids in the screening pass) in group order."""
 
     name: str
     works: list[str]
 
 
+class ScreeningPlan(_Strict):
+    """The selection a screening run pins at its first start, which every resume and the apply keep.
+
+    `policy` is `default` (no decision under the current criteria), `all` (`--rescreen-all`) or `named` (`--rescreen`,
+    the ids in `named` order); `awaiting` the otherwise selected candidates without abstract (id: title), `skipped` the
+    named ones excluded by the owner or held by a work (id: why), `manifests` the sha256 of every planned unit's manifest.
+    """
+
+    policy: Literal["default", "all", "named"]
+    named: list[str] = []
+    criteria_sha256: schema.Sha256
+    awaiting: dict[str, str]
+    skipped: dict[str, str]
+    manifests: dict[str, schema.Sha256]
+
+
 class RunPlan(_Strict):
-    """Content of `run.yaml`: the project folder name, the group size asked for, the groups (each name once), the models and what the run reviews."""
+    """Content of `run.yaml`: the project folder name, the group size asked for, the groups (each name once), the models and what the run reviews.
+
+    `screening` is the pinned selection of a screening run, left out of the file of any other pass.
+    """
 
     project: str
     group_size: int
     groups: list[PlannedGroup]
     models: Models
     items: ItemMode = "statements"
+    screening: ScreeningPlan | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("groups")
     @classmethod
@@ -575,6 +643,17 @@ class RunPlan(_Strict):
             msg = f"groups repeat names: {repeated}"
             raise ValueError(msg)
         return value
+
+    @model_validator(mode="after")
+    def _refuse_unpinned_screening(self) -> Self:
+        """Refuse a screening plan without its pinned selection, or whose pinned manifests are not exactly its planned units."""
+        if (self.items == "screening") != (self.screening is not None):
+            msg = "a plan pins a selection (screening) exactly when it screens"
+            raise ValueError(msg)
+        if self.screening is not None and sorted(self.screening.manifests) != sorted(key for group in self.groups for key in group.works):
+            msg = "the pinned manifests are not exactly the planned candidates"
+            raise ValueError(msg)
+        return self
 
 
 def canonical_json(value: object) -> str:
