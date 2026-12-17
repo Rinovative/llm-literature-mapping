@@ -4,7 +4,9 @@ Responsibilities:
   - Extract the text of every page of a PDF with pypdfium2 and bind it to the sha256 of the bytes it came from, the
     extractor and the sha256 of the page list (the evidence binding of a review check)
   - Publish the page texts as `<sha256>.json` in a cache folder and validate every cache file before it is served
-  - Replace a cache entry whose text layer is blank on every page with the page texts evidence_ocr recognises
+  - Decide whether the page texts of an entry are usable (`usable_pages`), the one rule its consumers (the recovery, the
+    identification's PDF check, the review's scope) apply: no page with text, or a text layer that is garbled, is not
+  - Replace a cache entry whose text layer is unusable (blank or garbled) with the page texts evidence_ocr recognises
     (`recover_page_texts`), under the per-PDF lock `<sha256>.lock`
 
 Design principles:
@@ -14,8 +16,13 @@ Design principles:
     extractor or a page list edited after publication; an OCR entry is served only with text on some page, as the
     recovery never publishes one without
   - A cache file that does not match, including one of the first format without these records, is refused, never
-    silently rebuilt or overwritten; the only replacement is that of a blank text layer by recognised text, decided
-    again under the lock and published atomically (`common.files.replace_text`), so a reader sees the old or the new entry
+    silently rebuilt or overwritten; the only replacement is that of an unusable (blank or garbled) text layer by
+    recognised text, decided again under the lock and published atomically (`common.files.replace_text`), so a reader
+    sees the old or the new entry
+  - A text layer is garbled when more than `GARBLED_SHARE` of the whitespace-separated tokens over all its pages are
+    longer than `GARBLED_TOKEN` characters (spaces extracted as a letter, control characters); calibrated on the 408
+    cached text layers of the first two projects, whose six garbled ones have shares of 0.33 to 0.63 and every other at
+    most 0.015; an OCR entry is never judged garbled, so a recovered entry is never recovered again
   - The per-PDF lock is a file created exclusively (`O_CREAT | O_EXCL`, honoured over NFSv4, unlike `flock`) by the
     process that recovers, holding its host, pid and start time, and removed by that process on every exit path; an
     existing one refuses and is never removed by the refused caller
@@ -50,6 +57,8 @@ from . import evidence_ocr as ocr
 TEXT_LAYER = f"text-range/1 pypdfium2/{metadata.version('pypdfium2')}"
 _EXTRACTORS = (TEXT_LAYER, ocr.EXTRACTOR)  # a tuple: `in` compares by equality, also for an unhashable value of a tampered file
 _CACHE_KEYS = frozenset({"sha256", "extractor", "pages_sha256", "pages"})
+GARBLED_TOKEN = 25  # characters a token of a garbled text layer exceeds
+GARBLED_SHARE = 0.2  # share of such tokens above which a text layer is garbled
 
 type Recovery = Literal["recovered", "has_text", "nothing_recognised"]
 
@@ -111,6 +120,12 @@ def _record(texts: PageTexts) -> str:
 def _has_text(pages: Sequence[str]) -> bool:
     """Return whether any page holds more than whitespace."""
     return any(page.strip() for page in pages)
+
+
+def _garbled(pages: Sequence[str]) -> bool:
+    """Return whether more than `GARBLED_SHARE` of the whitespace-separated tokens of the pages exceed `GARBLED_TOKEN` characters."""
+    tokens = [token for page in pages for token in page.split()]
+    return bool(tokens) and sum(len(token) > GARBLED_TOKEN for token in tokens) / len(tokens) > GARBLED_SHARE
 
 
 def _validated(cache_file: Path, sha256: str) -> PageTexts:
@@ -192,6 +207,26 @@ def read_page_texts(pdf: Path) -> PageTexts:
     return _extract(data, hashlib.sha256(data).hexdigest())
 
 
+def usable_pages(texts: PageTexts) -> tuple[str, ...]:
+    """Return the page texts a consumer may read as text, none when the entry is unusable.
+
+    Parameters
+    ----------
+    texts : PageTexts
+        Page texts of one PDF, as `load_page_texts` serves them.
+
+    Returns
+    -------
+    tuple[str, ...]
+        All pages of an entry with text on some page that is no garbled text layer (module Design principles), else an
+        empty tuple, so a consumer treats a blank or garbled text layer as a PDF without text; an OCR entry is never
+        judged garbled.
+
+    """
+    garbled = texts.extractor != ocr.EXTRACTOR and _garbled(texts.pages)
+    return texts.pages if _has_text(texts.pages) and not garbled else ()
+
+
 def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
     """Return the page texts of a PDF, served from `<cache_dir>/<sha256>.json` when it exists.
 
@@ -233,7 +268,7 @@ def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
 
 
 def recover_page_texts(pdf: Path, cache_dir: Path, *, threads: int) -> Recovery:
-    """Replace the cache entry of a PDF whose text layer is blank on every page with the page texts OCR recognises.
+    """Replace the cache entry of a PDF whose text layer is unusable (blank or garbled, `usable_pages`) with the page texts OCR recognises.
 
     Parameters
     ----------
@@ -247,8 +282,8 @@ def recover_page_texts(pdf: Path, cache_dir: Path, *, threads: int) -> Recovery:
     Returns
     -------
     Recovery
-        "has_text" when the entry already holds text (an OCR entry included) and nothing ran, "recovered" when the OCR
-        entry replaced the blank one, "nothing_recognised" when OCR found no text on any page (entry unchanged).
+        "has_text" when the entry is usable (an OCR entry always is) and nothing ran, "recovered" when the OCR entry
+        replaced the blank or garbled one, "nothing_recognised" when OCR found no text on any page (entry unchanged).
 
     Raises
     ------
@@ -269,7 +304,7 @@ def recover_page_texts(pdf: Path, cache_dir: Path, *, threads: int) -> Recovery:
 
     """
     served = load_page_texts(pdf, cache_dir)
-    if served.extractor != TEXT_LAYER or _has_text(served.pages):
+    if served.extractor != TEXT_LAYER or usable_pages(served):
         return "has_text"
     with _locked(cache_dir, served.sha256):
         data = pdf.read_bytes()  # read once: the bytes OCR sees are the bytes the sha256 check binds
@@ -278,7 +313,7 @@ def recover_page_texts(pdf: Path, cache_dir: Path, *, threads: int) -> Recovery:
             raise ValueError(msg)
         cache_file = cache_dir / f"{served.sha256}.json"
         current = _validated(cache_file, served.sha256)
-        if current.extractor != TEXT_LAYER or _has_text(current.pages):  # another recovery finished before the lock
+        if current.extractor != TEXT_LAYER or usable_pages(current):  # another recovery finished before the lock
             return "has_text"
         pages = ocr.recognize_pages(data, threads)
         if len(pages) != len(current.pages):

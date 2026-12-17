@@ -5,7 +5,10 @@ Responsibilities:
   - Check the cache round trip, the refusal of a cache file not bound to the PDF, the extractor and its own pages
     (substituted pages, another extractor, an older OCR extractor, another PDF, the first cache format, another shape)
     and the missing cache folder
-  - Check the recovery per branch: recovered (and served afterwards), has_text, nothing_recognised, another page count,
+  - Check the usable-text rule at its boundaries: a text layer with just over `GARBLED_SHARE` long tokens is garbled,
+    one at the share is not, a blank one is unusable and an OCR entry is never garbled
+  - Check the recovery per branch: recovered (and served afterwards), a garbled text layer recovered and its OCR entry of
+    long tokens then left alone, has_text, nothing_recognised, another page count,
     a held lock (one with undecodable content included), a failing engine, two processes on one PDF, a recovery that
     finished before the lock was taken, a PDF changed before the lock was taken, and a blank OCR entry (refused)
   - Check that a SIGTERM or SIGINT while the lock is created or removed still removes it and then ends with exit status
@@ -235,6 +238,36 @@ def test_a_text_layer_with_text_is_left_alone(two_page_pdf: Path, tmp_path: Path
     assert text.recover_page_texts(two_page_pdf, tmp_path, threads=1) == "has_text"
     assert (entry.read_bytes(), built) == (before, [])
     assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def _layer(pages: tuple[str, ...], extractor: str = text.TEXT_LAYER) -> text.PageTexts:
+    return text.PageTexts("0" * 64, pages, extractor, text._pages_sha256(pages))
+
+
+def test_a_text_layer_is_usable_unless_blank_or_garbled_and_an_ocr_entry_never_garbled() -> None:
+    long, limit = "x" * (text.GARBLED_TOKEN + 1), "y" * text.GARBLED_TOKEN  # a token of exactly the limit is not long
+    above = (" ".join([long] * 21), " ".join([limit] * 79))  # 21 % of the tokens over both pages
+    at = (" ".join([long] * 20), " ".join([limit] * 80))  # 20 %
+    assert text.usable_pages(_layer(above)) == ()
+    assert text.usable_pages(_layer(at)) == at
+    assert text.usable_pages(_layer((" ", "\n"))) == ()
+    assert text.usable_pages(_layer(above, ocr.EXTRACTOR)) == above
+
+
+def test_a_garbled_text_layer_is_recovered_and_its_ocr_entry_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "garbled.pdf"
+    pdf.write_bytes(_pdf(["SantiagogGarridogNunezgandgOthers", "SecondgPagegOfgTheggarbledgLayer"]))  # spaces read as "g"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    entry, _ = _entry(pdf, cache)
+    long = "z" * (text.GARBLED_TOKEN + 5)
+    built = _substitute(monkeypatch, lambda _image: [((0.0, 0.0, 10.0, 10.0), long)])
+    assert text.recover_page_texts(pdf, cache, threads=1) == "recovered"
+    record = json.loads(entry.read_text(encoding="utf-8"))
+    assert (record["extractor"], record["pages"]) == (ocr.EXTRACTOR, [long, long])
+    assert [path.name for path in cache.iterdir()] == [entry.name]
+    assert text.recover_page_texts(pdf, cache, threads=1) == "has_text"  # an OCR entry of long tokens is never garbled
+    assert built == [1]
 
 
 def test_nothing_recognised_leaves_the_entry(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

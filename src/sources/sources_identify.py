@@ -16,7 +16,8 @@ Responsibilities:
   - Add a `cites` relation for every work of the run in the OpenAlex reference list that has no relation from the work yet
   - Check that the first two pages of the filed PDF name the identified title and an author, and report a declared PDF
     that is not filed; the check is `pdf_identity` on the record's metadata (public, the review's scope uses it), run here
-    on the record as the found work identifies it
+    on the record as the found work identifies it; a filed PDF whose text layer is unusable (blank or garbled,
+    `evidence.text.usable_pages`) counts as one without text: no PDF DOI and the PDF check `no_text`
   - Publish `<project>/reports/identify.md` with the counts, the problems and the unused proposals of the run
 
 Design principles:
@@ -63,10 +64,13 @@ Notes:
     `<cache>/api.openalex.org/` and `<cache>/api.crossref.org/` hold the answers (sources_http), `<cache>/pages/` the page
     texts of the PDFs (evidence.text).
   Comparison:
-    a title is matched (title search, PDF check) in lower case after Unicode NFKC and whitespace collapse, a DOI by
-    `normalize_doi`; a record field is compared exactly with the cleaned source value, so `2021-05` and `2021-05-03`
-    differ, and the report shows both values as Python's `repr` writes them, with every space beside another space
-    escaped too, in a Markdown code span, so a difference in whitespace, an HTML entity or markup stays visible.
+    a title is matched (title search, PDF check) in lower case after Unicode NFKC and whitespace collapse; an author
+    surname in the PDF check after `typography.fold_accents`, NFKC and whitespace collapse on both sides, in any case
+    against a text that keeps its case, so that only lowercase letters the page prints as affiliation marks may follow
+    it (`pdf_identity`); a DOI by `normalize_doi`; a record field is compared exactly with the cleaned source value, so
+    `2021-05` and `2021-05-03` differ, and the report shows both values as Python's `repr` writes them, with every
+    space beside another space escaped too, in a Markdown code span, so a difference in whitespace, an HTML entity or
+    markup stays visible.
 
 """
 
@@ -111,6 +115,10 @@ _PAGES = "pages"  # the folder of the page texts in the cache folder (module Not
 _HELD = "another identification, import or review apply runs on the project"
 _TEXT_HEAD = 120  # characters of the PDF text a mismatch shows
 _SPACE_RUN = re.compile(r" (?= )|(?<= ) ")  # a space beside another space, which a rendered table would collapse
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")  # the line breaks of typography.affiliation_letters
+_NO_LETTER = r"(?![^\W\d_])"
+_MARKED_SURNAME = 4  # letters a surname needs before affiliation marks may stick to it
+_MARKS = r"(?P<marks>[^\W\d_]{1,2})\s*(?:[,*\N{ASTERISK OPERATOR}\N{DAGGER}\N{DOUBLE DAGGER}\d]|\Z)"  # "Fadaia ,", "Bar-Sinaia,1,2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,9 +212,14 @@ class IdentifyReport:
         return dict(sorted(counts.items()))
 
 
+def _spaced(text: str) -> str:
+    """Return the text after Unicode NFKC and whitespace collapse, its case kept."""
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
 def _norm(text: str) -> str:
     """Return the text in lower case after Unicode NFKC and whitespace collapse."""
-    return " ".join(unicodedata.normalize("NFKC", text).lower().split())
+    return _spaced(text).lower()
 
 
 def cache_client(project: Path, cache: Path, env: Mapping[str, str], transport: http.Transport) -> http.JsonClient:
@@ -245,7 +258,8 @@ def _record_doi(work: schema.Work) -> str | None:
 def _pdf_texts(project: Path, work: schema.Work, cache: Path) -> tuple[str, ...] | None:
     """Return the texts of the first pages of the filed PDF, None without one; refuse a PDF whose sha256 differs from its record.
 
-    None stands for both a record without a PDF and a declared PDF that is not filed; `_check_pdf` tells them apart.
+    None stands for both a record without a PDF and a declared PDF that is not filed; `_check_pdf` tells them apart. An
+    unusable text layer (blank or garbled, `evidence.text.usable_pages`) gives no pages: no PDF DOI, PDF check `no_text`.
     """
     pdf = work.metadata.pdf
     path = project / "pdfs" / pdf.name if pdf is not None else None
@@ -255,7 +269,7 @@ def _pdf_texts(project: Path, work: schema.Work, cache: Path) -> tuple[str, ...]
     if texts.sha256 != pdf.sha256:
         msg = f"work {work.key}: PDF {path} has sha256 {texts.sha256}, the record names {pdf.sha256}"
         raise ValueError(msg)
-    return texts.pages[:TEXT_PAGES]
+    return evidence.text.usable_pages(texts)[:TEXT_PAGES]
 
 
 def _pdf_doi(texts: Sequence[str]) -> str | None:
@@ -413,6 +427,13 @@ def _surnames(names: Sequence[str]) -> list[str]:
     return [_norm(name).split()[-1] for name in names if _norm(name)]
 
 
+def _names(surname: str, text: str, marks: frozenset[str]) -> bool:
+    """Return whether the folded surname stands in the folded text, bounded or followed by the page's `marks` (`pdf_identity`)."""
+    marked = sum(char.isalpha() for char in surname) >= _MARKED_SURNAME
+    found = re.finditer(rf"(?<![^\W\d_])(?i:{re.escape(surname)})(?:{_NO_LETTER}|{_MARKS})", text)  # the surname in any case
+    return any(match["marks"] is None or (marked and set(match["marks"]) <= marks) for match in found)
+
+
 def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
     """Return the PDF identity check of a work's filed PDF against the record's title and authors.
 
@@ -422,7 +443,18 @@ def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
     else `mismatch` with both sides in `detail`. The surnames are the families of the title-page bibliography when the
     record holds one, searched with the text and each family cleaned by `typography.clean_name` as the families are
     stored (a byline printed with a curly apostrophe or a U+2010 hyphen names a family stored with `'` or `-`), else the
-    last word of each author name.
+    last word of each author name. Surnames and text are compared with their accents folded on both sides
+    (`typography.fold_accents`, before NFKC, which would split a spacing accent into a space and a mark), so a name
+    extracted with LaTeX spacing accents ("Espa(U+02DC)nol", "bili (U+0301)c") is found. The searched text keeps its
+    case, and a surname matches it in any case. A surname stands in the text when it is bounded by non-letters, or, with
+    at least `_MARKED_SURNAME` letters, when one or two letters follow it directly that the page prints as affiliation
+    marks (each one of `typography.affiliation_letters` of the text folded line by line and after NFKC, its line breaks
+    kept, since a spaced mark counts only at a line start: lowercase, run from "a" without a gap) and then, after optional whitespace, a
+    comma, an asterisk, a dagger, a digit or the end of the text ("Fadaia ,", "Bar-Sinaia,1,2"). So "Cheng," names no
+    "Chen" on a page without the mark "g", nor "FadaiA," a "Fadai", nor "Sanda," a "Sand" on a page whose only "a"
+    before a capital stands inside a line ("John Sanda, a University researcher"); a shorter surname needs the boundary,
+    since "Li" with an "n" is another name. An unusable text layer reaches the check as no pages
+    (`evidence.text.usable_pages`, applied by its callers).
     """
     metadata = work.metadata
     if metadata.identified_from is None:
@@ -433,12 +465,18 @@ def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
         return PdfCheck("no_text", "")
     score = _title_score(metadata.title, joined)  # the raw text: normalising twice may compose a lowered letter with its mark
     bibliography = metadata.bibliography  # its families are the surnames, a multi-word one searched as one phrase
+    fold = typography.fold_accents
     if bibliography is None:
-        surnames, searched = _surnames(metadata.authors), text
+        surnames, searched = _surnames([fold(name) for name in metadata.authors]), _spaced(fold(joined))
     else:  # a family is stored after typography.clean_name, so the text is cleaned alike: printed curly apostrophes, U+2010 hyphens
-        surnames, searched = [_norm(typography.clean_name(name.family)) for name in bibliography.names], _norm(typography.clean_name(joined))
-    # bounded by non-letters only: an affiliation mark sticks to the name in the PDF text ("hernández1")
-    named = [surname for surname in surnames if re.search(rf"(?<![^\W\d_]){re.escape(surname)}(?![^\W\d_])", searched)]
+        families = [_norm(fold(typography.clean_name(name.family))) for name in bibliography.names]
+        surnames, searched = [family for family in families if family], _spaced(fold(typography.clean_name(joined)))
+    # folded and NFKC as searched, its case and line breaks kept: a spaced mark counts only at a line start, which a collapse
+    # loses; folded line by line, since a spacing accent ending a line ("Jose(U+00B4)") would join the next line's mark
+    lines = (fold(line) for line in _LINE_BREAK.split(joined))
+    marks = typography.affiliation_letters(unicodedata.normalize("NFKC", "\n".join(lines)))
+    # a non-letter boundary: a digit mark sticks to the name ("Hernandez1"); a letter only when the page prints it as a mark
+    named = [surname for surname in surnames if _names(surname, searched, marks)]
     if score >= PDF_TITLE_SIMILARITY and named:
         return PdfCheck("match", "")
     detail = (

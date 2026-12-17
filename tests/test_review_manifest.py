@@ -2,7 +2,8 @@
 
 Responsibilities:
   - Check every scope reason (in scope, `no PDF`, `PDF not filed`, `not identified` with and without the identity item,
-    `no_text`, `mismatch` for a title only in the bibliography beyond the identification's page window) and the refusal
+    `no_text` for a blank and a garbled text layer, which offers no identity item either, `mismatch` for a title only in
+    the bibliography beyond the identification's page window) and the refusal
     of page texts of another PDF and of an unknown key
   - Check the items of an in-scope work in review order with one representative per kind: an empty claim slot, an empty
     matrix cell, cell readings split into code and label, resource-owned items (described_by, a work link, a setup that
@@ -39,6 +40,7 @@ from src.review import review_manifest as manifest
 ALPHA, BETA, GAMMA = "2020_Alpha_Network", "2021_Beta_Contact", "2019_Gamma_Flow"
 DELTA, EPSILON, ZETA, ETA = "2018_Delta_Rig", "2017_Epsilon_Text", "2016_Zeta_Scan", "2015_Eta_Survey"
 KAPPA, MU = "2003_Kappa_Lattice", "2022_Mu_Surrogates"  # the works of the metadata pass
+GARBLED = "garbled"  # page texts of a garbled text layer, no work (only in GIVEN, so the gate tests never see it)
 PAGES: dict[str, tuple[str, ...]] = {
     ALPHA: (
         "Graph network for granular flow. Ada Alpha. The model conserves the total mass of all particles exactly.",
@@ -62,6 +64,8 @@ PAGES: dict[str, tuple[str, ...]] = {
         "Second page of the preprint.",
     ),
 }
+# the pages a scope case gives; a garbled text layer (spaces extracted as "g") holds one long token of three
+GIVEN = PAGES | {GARBLED: ("DeltagriggbygDangDeltagJournalgheader", "Second page.")}
 SHA = {key: f"{index:x}" * 64 for index, key in enumerate((ALPHA, BETA, DELTA, EPSILON, ZETA, ETA, KAPPA, MU), start=1)}
 BINDING = schema.EvidenceBinding(pdf_sha256=SHA[ALPHA], pages_sha256="f" * 64, extractor="text-range/1 pypdfium2/1")
 GRAPH = {"artifact": "graph", "ref": "legacy"}
@@ -201,20 +205,22 @@ SCOPES = [
     (EPSILON, EPSILON, "not identified", ["identity"]),
     (EPSILON, ZETA, "not identified", []),  # a filed PDF without text gets no identity item
     (ZETA, ZETA, "no_text", []),
+    (DELTA, GARBLED, "no_text", []),  # a garbled text layer counts as none
+    (EPSILON, GARBLED, "not identified", []),  # and gets no identity item
     (ETA, ETA, "mismatch", []),  # the title stands only on page 3, beyond the identification's page window
 ]
 
 
 @pytest.mark.parametrize(("key", "given", "reason", "items"), SCOPES)
 def test_a_work_out_of_scope_names_its_reason(key: str, given: str | None, reason: str, items: list[str]) -> None:
-    pages = None if given is None else text.PageTexts(SHA[key], PAGES[given], BINDING.extractor, "f" * 64)
+    pages = None if given is None else text.PageTexts(SHA[key], GIVEN[given], BINDING.extractor, "f" * 64)
     found = manifest.build_manifest(PROJECT, key, pages)
     assert (found.in_scope, found.reason, [item.id for item in found.items], found.not_reviewed) == (False, reason, items, [])
 
 
 @pytest.mark.parametrize(("key", "given", "reason", "items"), [*SCOPES, (KAPPA, KAPPA, None, ["metadata.bibliography"])])
 def test_the_metadata_pass_admits_one_bibliographic_item_per_work_in_scope(key: str, given: str | None, reason: str | None, items: list[str]) -> None:
-    pages = None if given is None else text.PageTexts(SHA[key], PAGES[given], BINDING.extractor, "f" * 64)
+    pages = None if given is None else text.PageTexts(SHA[key], GIVEN[given], BINDING.extractor, "f" * 64)
     found = manifest.build_manifest(PROJECT, key, pages, "metadata")
     assert (found.in_scope, found.reason, [item.id for item in found.items], found.not_reviewed) == (reason is None, reason, items, [])
     if reason is None:

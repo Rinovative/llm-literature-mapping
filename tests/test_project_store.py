@@ -10,6 +10,7 @@ Responsibilities:
     beside file errors, deep method-group cycles and the atomic replacement of a file
   - Check that `validate_records` passes the loaded records and refuses a broken reference without reading a file
   - Check the path, header and line of the PDF source list and the refusal of a field with a tab or line break
+  - Check that a PDF copy refuses an existing target and leaves the bytes of the first copy
 
 Design principles:
   - The folder is written by `write_record` from validated dictionaries, so the load of that folder is itself a round trip
@@ -17,10 +18,13 @@ Design principles:
 
 This module does NOT:
   - Validate single records (test_project_schema owns that), assign keys or test the text publication (test_common_files)
+  - Test the digest refusal of a PDF copy (the re-key and migration tests refuse a changed PDF through it)
 """
 
 import copy
+import hashlib
 import os
+import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -306,6 +310,16 @@ def test_a_pdf_source_row_is_one_tab_separated_line_and_refuses_a_tab_or_line_br
     for field in ("a\tb.pdf", "a\nb.pdf", "a\rb.pdf"):
         with pytest.raises(ValueError, match="a PDF source field holds a tab or line break"):
             store.pdf_sources_row((ALPHA, f"{ALPHA}.pdf", field, "0" * 64))
+
+
+def test_a_pdf_copy_refuses_an_existing_target_and_keeps_its_bytes(tmp_path: Path) -> None:
+    first, second, target = tmp_path / "first.pdf", tmp_path / "second.pdf", tmp_path / "copy.pdf"
+    first.write_bytes(b"%PDF first")
+    second.write_bytes(b"%PDF second")
+    store.copy_pdf(first, target, hashlib.sha256(b"%PDF first").hexdigest())
+    with pytest.raises(FileExistsError, match=re.escape(str(target))):  # two works that declare one PDF name, each with its own bytes
+        store.copy_pdf(second, target, hashlib.sha256(b"%PDF second").hexdigest())
+    assert target.read_bytes() == b"%PDF first"
 
 
 def test_every_repeated_yaml_key_is_refused_with_its_line(project_dir: Path) -> None:

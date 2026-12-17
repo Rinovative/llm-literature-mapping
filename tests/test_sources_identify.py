@@ -13,12 +13,18 @@ Responsibilities:
   - Check the citation edges: a new `cites` relation, none beside a typed relation to the same target, and a typed relation
     without citation evidence reported; and the PDF identity `match`, whose surnames are the families of a title-page
     bibliography (a multi-word family as one phrase, a straight apostrophe found printed curly) when the record holds
-    one, else the last word of each author name
+    one, else the last word of each author name; a surname printed with LaTeX spacing accents is found on both paths,
+    and one of at least four letters with one or two affiliation marks too, before each terminator once, when the page
+    prints them as lowercase marks (spaced only at a line start: Fadai's marks at the line starts of a CR LF page count,
+    also after a line that ends with a spacing accent, at a CR LF and at an LF break),
+    but not with an uppercase letter, a letter the page prints as no mark (a lone "g" without the marks "a" to "f", and
+    an "a" only as the article inside a line, "John Sanda, a University researcher", too), a word going on or a shorter
+    surname with a letter after it; and a found surname still needs the title
   - Check the identity gate once per treatment: a filed PDF whose text was read decides (`match` applies the found work,
     `mismatch` applies nothing, whatever the route); without one, the record DOI applies, a title search only when an
     author surname agrees and the answer of the hit's DOI still passes the search rule (a shorter title or a distant
     year does not); an unevidenced work keeps its record, gets no edge, is no citation target, and its reason and PDF
-    check are reported
+    check are reported; a blank and a garbled text layer are both PDF check `no_text`
   - Check that a blank open-access URL is offered as None
   - Check the refusals: an ambiguous, a dissimilar and a distant-year title search and a hit whose DOI names another work;
     a PDF DOI of a cited paper; a Crossref answer for another DOI; an identity conflict, its source differences reported
@@ -64,6 +70,7 @@ ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Network", "2021_Beta_Method", "2019_Gamm
 OPENALEX = "https://api.openalex.org/works"
 GAMMA_TITLE = "Gamma Model for Granular Flows"
 GRAPH_TITLE = "Graph Networks for Granular Flow"  # the work of the PDF identity tests
+AFFILIATIONS = "a Mathematical Institute, Leiden\nbGoogle Research"  # the marks "a" and "b"
 SEARCH = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': GAMMA_TITLE})}"
 BETA_SEARCH = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': 'Beta Method'})}"
 NO_AGREEMENT = "identity not evidenced: record title and authors do not match"
@@ -394,8 +401,18 @@ def test_a_later_run_changes_no_bibliographic_field_and_reports_the_source_diffe
         (None, ["C. Brown"], None, ("title_search", None, "")),
         (None, ["D. White"], None, ("title_search", None, NO_AGREEMENT)),
         (None, [], [""], ("title_search", "no_text", NO_AGREEMENT)),
+        (None, [], ["BetagMethodgbygC.gBrown.gJournalgheader"], ("title_search", "no_text", NO_AGREEMENT)),  # spaces read as "g"
     ],
-    ids=["pdf-match", "pdf-mismatch-title-search", "pdf-mismatch-record-doi", "record-doi", "record-agrees", "no-shared-surname", "no-text"],
+    ids=[
+        "pdf-match",
+        "pdf-mismatch-title-search",
+        "pdf-mismatch-record-doi",
+        "record-doi",
+        "record-agrees",
+        "no-shared-surname",
+        "no-text",
+        "garbled-text-layer",
+    ],
 )
 def test_a_found_work_is_applied_only_with_identity_evidence(
     project: Path, doi: str | None, authors: list[str], pages: list[str] | None, expected: tuple[str, str | None, str]
@@ -673,3 +690,86 @@ def test_the_pdf_identity_finds_a_family_printed_with_a_curly_apostrophe_or_a_un
     assert identify.pdf_identity(checked, [f"{GRAPH_TITLE}\nRyan O\N{RIGHT SINGLE QUOTATION MARK}Neill1\nAbstract"]).status == "match"
     checked = _identified("Alvaro", "Sanchez-Gonzalez", checked=True)  # stored with `-`, printed with U+2010
     assert identify.pdf_identity(checked, [f"{GRAPH_TITLE}\nAlvaro Sanchez\N{HYPHEN}Gonzalez1\nAbstract"]).status == "match"
+
+
+@pytest.mark.parametrize("checked", [True, False], ids=["bibliography", "authors"])
+@pytest.mark.parametrize(
+    ("given", "family", "printed"),
+    [
+        ("Pep", "Espa\N{LATIN SMALL LETTER N WITH TILDE}ol", "Pep Espa\N{SMALL TILDE}nol"),
+        ("Hans Christian", "\N{LATIN CAPITAL LETTER O WITH DIAERESIS}ttinger", "Hans Christian Ottinger \N{DIAERESIS}"),
+        ("Ivan", "Bili\N{LATIN SMALL LETTER C WITH ACUTE}", "ivan bili \N{COMBINING ACUTE ACCENT}c"),
+    ],
+    ids=["tilde", "diaeresis-after-word", "space-before-acute"],
+)
+def test_the_pdf_identity_finds_a_surname_printed_with_spacing_accents(given: str, family: str, printed: str, *, checked: bool) -> None:
+    work = _identified(given, family, checked=checked)
+    assert identify.pdf_identity(work, [f"{GRAPH_TITLE}\n{printed}\nAbstract"]).status == "match"
+
+
+@pytest.mark.parametrize("checked", [True, False], ids=["bibliography", "authors"])
+@pytest.mark.parametrize(
+    ("family", "byline", "status"),
+    [
+        ("Smith", "John Smithab , Jane Doe", "match"),  # two marks, then whitespace and a comma
+        ("Fadai", "Nabil T. Fadaia1", "match"),  # a digit directly after the mark
+        ("Fadai", "Nabil T. Fadaia*", "match"),
+        ("Fadai", "Nabil T. Fadaia\N{ASTERISK OPERATOR}", "match"),
+        ("Fadai", "Nabil T. Fadaia\N{DAGGER}", "match"),
+        ("Fadai", "Nabil T. Fadaia\N{DOUBLE DAGGER}", "match"),
+        ("Fadai", "Nabil T. Fadaia", "match"),  # the end of the text
+        ("Fadai", "Nabil T. FadaiA,", "mismatch"),  # an uppercase letter is no mark, though the page prints "a" as one
+        ("Chen", "Wei Cheng,", "mismatch"),  # the page prints no mark "g"
+        ("Sand", "John Sands,", "mismatch"),  # the page prints no mark "s"
+        ("Li", "Wei Lia ,", "mismatch"),  # under four letters, though the page prints "a" as a mark: "Li" with a letter is "Lia"
+        ("Fadai", "Nabil T. Fadaiam and others", "mismatch"),  # the word goes on
+    ],
+    ids=[
+        "two-marks",
+        "digit",
+        "asterisk",
+        "asterisk-operator",
+        "dagger",
+        "double-dagger",
+        "end-of-text",
+        "uppercase",
+        "unprinted-mark",
+        "unprinted-lowercase-mark",
+        "short-surname",
+        "word-goes-on",
+    ],
+)
+def test_the_pdf_identity_takes_letters_after_a_surname_only_as_the_affiliation_marks_the_page_prints(
+    family: str, byline: str, status: str, *, checked: bool
+) -> None:
+    page = f"{GRAPH_TITLE}\n{AFFILIATIONS}\n{byline}"  # the byline last, so a mark may end the text
+    assert identify.pdf_identity(_identified("Ann", family, checked=checked), [page]).status == status
+
+
+@pytest.mark.parametrize("checked", [True, False], ids=["bibliography", "authors"])
+@pytest.mark.parametrize(
+    ("given", "family", "lines", "status"),
+    [
+        ("John", "Sand", ["John Sanda, a University researcher"], "mismatch"),  # the article is the page's only "a" before a capital
+        ("Nabil", "Fadai", ["Nabil T. Fadaia, John Melroseb,c", "a Mathematical Institute", "b", "Jacobs R&D", "c Koninklijke"], "match"),
+        # a spacing accent ends the line before the mark, at a CR LF and at an LF break: folding joins no lines
+        ("Nabil", "Fadai", ["Nabil T. Fadaia, Jose\N{ACUTE ACCENT}", "a Mathematical Institute"], "match"),
+        ("Nabil", "Fadai", ["Nabil T. Fadaia, Jose\N{ACUTE ACCENT}\na Mathematical Institute"], "match"),
+    ],
+    ids=["article-inside-a-line", "marks-at-line-starts", "mark-after-an-accent-crlf", "mark-after-an-accent-lf"],
+)
+def test_the_pdf_identity_takes_a_spaced_letter_as_a_mark_only_at_a_line_start(
+    given: str, family: str, lines: list[str], status: str, *, checked: bool
+) -> None:
+    page = "\r\n".join([GRAPH_TITLE, *lines])  # the CR LF line ends of a PDFium text layer
+    assert identify.pdf_identity(_identified(given, family, checked=checked), [page]).status == status
+
+
+def test_the_pdf_identity_takes_no_lone_letter_after_a_gap_in_the_marks_as_one() -> None:
+    page = f"{GRAPH_TITLE}\ng Graduate Institute\nWei Cheng,"  # a lone "g" before a capital, but no marks "a" to "f"
+    assert identify.pdf_identity(_identified("Wei", "Chen", checked=False), [page]).status == "mismatch"
+
+
+def test_the_pdf_identity_still_needs_the_title_beside_a_found_surname() -> None:
+    work = _identified("Pep", "Espa\N{LATIN SMALL LETTER N WITH TILDE}ol", checked=False)
+    assert identify.pdf_identity(work, ["Another Paper Entirely\nPep Espa\N{SMALL TILDE}nol\nAbstract"]).status == "mismatch"

@@ -5,7 +5,8 @@ Responsibilities:
     tier and further physics labels), deck and catalogue sections with their column roles
   - Read the legacy sources, build the records from the page, merge the workbook, deck and catalogue readings and
     resolve last the alternatives the migration rules decide (`migration_rules.resolve`)
-  - Write the project folder with its contradiction report and PDF source list, prove it with `load_project` and
+  - Write the project folder with its contradiction report and PDF source list, copy each listed legacy PDF into `pdfs/`
+    under its PDF name (`project_store.copy_pdf`, verified against the record's sha256), prove it with `load_project` and
     publish it under a new path
 
 Design principles:
@@ -16,13 +17,18 @@ Design principles:
   - A folder is published only after `load_project` accepted it: it is written in a new sibling `<out>.partial-<random>`;
     `out` must not exist (a dangling symlink counts), is claimed with `mkdir` and replaced by the rename, which fails once
     anything was written into it; on every failure the partial folder stays for inspection
+  - `out` is resolved first (its parent, so a symlinked parent counts) and every write uses the resolved path, which must
+    lie outside the resolved PDF root; a PDF copy never replaces a file (`project_store.copy_pdf`), so two works that
+    declare one PDF name refuse the write
   - Records are written through `project_store.write_record`, so the folder holds the deterministic dumps
 
 This module does NOT:
-  - Map or merge any field itself, copy PDFs, write anything under an existing path or decide the final storage place
+  - Map or merge any field itself, change the legacy PDF root (it is only read), write anything under an existing path or
+    decide the final storage place
 
 Notes:
   Folder layout: `project.yaml`, `taxonomy/<seven files>.yaml`, `works/<key>.yaml`, `resources/<key>.yaml`,
+  `pdfs/<PDF name>` (one copy per row of the PDF source list, so two works that share a legacy PDF each get their own),
   `reports/migration.md` (`migration_report.render_report`), `reports/pdf_sources.tsv` (`project_store.PDF_SOURCES`
   with work key, PDF name, legacy path relative to the PDF root and sha256; one row per work whose legacy PDF exists,
   each line by `project_store.pdf_sources_row`) and `reports/legacy_unmapped.json`
@@ -258,30 +264,42 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
     project : MigratedProject
         The migrated records and issues.
     out : Path
-        New project folder; its parent is created when missing.
+        New project folder outside the PDF root; its parent is resolved first, only the resolved path is written, and the
+        parent is created when missing.
     pdf_root : Path
-        Folder the project's legacy PDF paths are written relative to (the config's `pdf_root`).
+        Folder the project's legacy PDF paths are written relative to (the config's `pdf_root`); it is only read.
 
     Raises
     ------
     FileExistsError
-        If `out` exists (a dangling symlink included), before anything is written, or appears before the publication.
+        If `out` exists (a dangling symlink included), before anything is written, or appears before the publication, or
+        two listed works declare one PDF name (a PDF copy never replaces another).
     ValueError
-        If `load_project` refuses the written folder.
+        If a work in `project.pdf_sources` has no PDF record with a sha256 to verify its copy against or `out` lies inside
+        the resolved PDF root (both before anything is written), a copied PDF's sha256 differs from its record's (the
+        legacy PDF changed since `migrate`) or `load_project` refuses the written folder.
     OSError
         If anything was written into the claimed `out` before the rename.
 
     Notes
     -----
-    On every failure after the first check the partial folder `<out>.partial-<random>` stays for inspection.
+    On every failure after the checks of `out` the partial folder `<out>.partial-<random>` stays for inspection.
 
     """
+    copies = {key: (pdf.name, pdf.sha256) for key in project.pdf_sources if (pdf := project.works[key].metadata.pdf) and pdf.sha256 is not None}
+    if unverifiable := [key for key in project.pdf_sources if key not in copies]:
+        msg = f"the PDF source list names works without a PDF record with a sha256 to verify the copy against: {unverifiable}"
+        raise ValueError(msg)
+    out = out.parent.resolve() / out.name  # every write below uses it, so a symlinked parent cannot lead into the PDF root
+    if out.is_relative_to(root := pdf_root.resolve()):
+        msg = f"{out} lies inside the legacy PDF root {root}, which the migration only reads"
+        raise ValueError(msg)
     if out.exists(follow_symlinks=False):
         msg = f"{out} exists; the migration writes only a new folder"
         raise FileExistsError(msg)
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = Path(tempfile.mkdtemp(prefix=f"{out.name}.partial-", dir=out.parent))
-    for name in ("taxonomy", "works", "resources", "reports"):
+    for name in ("taxonomy", "works", "resources", "reports", "pdfs"):
         (partial / name).mkdir()
     store.write_record(partial / "project.yaml", project.settings)
     for item in fields(store.Taxonomy):
@@ -294,6 +312,8 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
     common.files.write_new_text(partial / store.PDF_SOURCES, _pdf_sources(project, pdf_root))
     unmapped = json.dumps(dict(project.unmapped), ensure_ascii=False, indent=2) + "\n"
     common.files.write_new_text(partial / "reports" / "legacy_unmapped.json", unmapped)
+    for key, (name, sha256) in copies.items():
+        store.copy_pdf(project.pdf_sources[key], partial / "pdfs" / name, sha256)
     store.load_project(partial)
     try:
         out.mkdir()  # claims the name atomically; refuses any entry that appeared meanwhile, a dangling symlink included

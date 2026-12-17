@@ -1,4 +1,4 @@
-"""Recover the page texts of PDFs without a text layer by OCR (RapidOCR) inside a Slurm job step and print each outcome.
+"""Recover the page texts of PDFs without a usable text layer by OCR (RapidOCR) inside a Slurm job step and print each outcome.
 
 Responsibilities:
   - Refuse to run outside a Slurm job step on a compute node (exit 2), as `provision_native.sh` does
@@ -13,7 +13,9 @@ Design principles:
   - Exit status 0 when no PDF was refused, 1 when one was or the cache folder is missing, 2 outside a Slurm job step
 
 This module does NOT:
-  - Create the cache folder, choose the PDFs, break a held lock or recognise a PDF whose cache entry holds text
+  - Create the cache folder, choose the PDFs, break a held lock or recognise a PDF whose cache entry is usable (an OCR
+    entry or a text layer with text that is not garbled, `evidence.text.usable_pages`): a usable text layer is refused
+    with the outcome `has_text` and nothing runs, while a blank or garbled one is recovered
 
 Notes:
   Usage (from the checkout, inside a Slurm job step; `--cache` is the page-text folder itself, as for run_review.py):
@@ -33,7 +35,7 @@ from src import common, evidence
 
 
 def _arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Recover the page texts of PDFs without a text layer by OCR in a Slurm job step.")
+    parser = argparse.ArgumentParser(description="Recover the page texts of PDFs without a usable text layer by OCR in a Slurm job step.")
     parser.add_argument("--cache", type=Path, required=True, help="existing page-text cache folder")
     parser.add_argument("pdfs", nargs="+", type=Path, help="PDF files")
     return parser.parse_args()

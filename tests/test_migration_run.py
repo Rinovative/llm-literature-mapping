@@ -3,9 +3,13 @@
 Responsibilities:
   - Check on a tiny synthetic page (two works, one resource) that `migrate` and `write_project` publish a folder that
     `load_project` accepts, with the report, the PDF source list and the audit entry of a reading the rules resolved
-  - Check the publication refusals: an existing output (a dangling symlink included) before anything is written, a
-    destination that appears during the run and a folder `load_project` refuses (output absent or untouched, partial
-    folder kept)
+  - Check the publication refusals: an existing output (a dangling symlink included) and an output inside the PDF root
+    (also through a symlinked parent) before anything is written, a destination that appears during the run and a
+    folder `load_project` refuses (output absent or untouched, partial folder kept)
+  - Check that each listed legacy PDF is filed into `pdfs/` under its work's PDF name (a shared one once per work, a
+    missing one not at all), that a legacy PDF that changed since the migration refuses the write with its full path
+    and both digests and one removed since then fails it (output absent, partial folder kept), and that a listed work
+    without a PDF record with a sha256 is refused before anything is written
   - Check the config refusals (unknown key, a graph column outside the matrix, a missing source, blank or shared deck
     labels, blank or repeated header names, a missing tier mapping, a wrong role set, a role outside the header, a
     repeated YAML key) and that relative config paths resolve against its folder
@@ -18,7 +22,9 @@ This module does NOT:
   - Read a valid workbook, deck or catalogue (the merge tests and the real run own those readings)
 """
 
+import hashlib
 import json
+import re
 import runpy
 import sys
 from dataclasses import fields, replace
@@ -60,14 +66,15 @@ def _workbook(**changes: object) -> dict[str, object]:
     return {"path": "../legacy/book.xlsx", "sheet": "S", "header": _HEADER, "columns": _COLUMNS, "tiers": {}} | changes
 
 
-def _write(tmp_path: Path, *, cell: str = "V", **changes: Any) -> Path:  # noqa: ANN401 - config entries of any shape
+def _write(tmp_path: Path, *, cell: str = "V", second_pdf: str = "", **changes: Any) -> Path:  # noqa: ANN401 - config entries of any shape
+    """Write the legacy sources and the config; P1 names `sub/p1.pdf`, P2 names `second_pdf` (none when empty)."""
     legacy = tmp_path / "legacy"
     (legacy / "pdfs" / "sub").mkdir(parents=True)
     (legacy / "pdfs" / "sub" / "p1.pdf").write_bytes(b"%PDF one")
     for name in ("book.xlsx", "book.csv", "deck.pptx"):  # empty: existing files for the config, no documents for the readers
         (legacy / name).touch()
     dataset = {
-        "papers": [_paper("P1", "Alpha (2020)", 2020, "sub/p1.pdf", cell), _paper("P2", "Beta (2021)", 2021, "", "V")],
+        "papers": [_paper("P1", "Alpha (2020)", 2020, "sub/p1.pdf", cell), _paper("P2", "Beta (2021)", 2021, second_pdf, "V")],
         "paperLabels": {"P1": {"title": "One", "slides": [3, 4]}, "P2": {"title": "Two"}},  # P1's slide list: a reading a rule resolves
         "ideas": [],
         "resources": [{"id": "R1", "resource": "Data Set", "kind": "dataset", "description": "D", "work": "P1", "workReason": "r"}],
@@ -117,6 +124,80 @@ def test_migration_writes_a_folder_that_loads(tmp_path: Path) -> None:
     work = next(iter(project.works.values()))
     assert rows[1:] == [[work.key, work.metadata.pdf.name, "sub/p1.pdf", work.metadata.pdf.sha256]]  # type: ignore[union-attr]
     assert sorted(path.name for path in out.parent.iterdir()) == ["project"]
+    legacy = tmp_path / "legacy" / "pdfs" / "sub" / "p1.pdf"
+    assert [(path.name, path.read_bytes()) for path in (out / "pdfs").iterdir()] == [(work.metadata.pdf.name, b"%PDF one")]  # type: ignore[union-attr]
+    assert legacy.read_bytes() == b"%PDF one"
+
+
+@pytest.mark.parametrize(
+    ("second_pdf", "issue", "filed"),
+    [("sub/p1.pdf", "pdf-shared", ["P1", "P2"]), ("sub/none.pdf", "pdf-missing", ["P1"])],
+    ids=["shared", "missing"],
+)
+def test_each_work_whose_legacy_pdf_exists_gets_its_own_copy(tmp_path: Path, second_pdf: str, issue: str, filed: list[str]) -> None:
+    config = run.load_config(_write(tmp_path, second_pdf=second_pdf))
+    project = run.migrate(config)
+    assert issue in {item.kind for item in project.issues}
+    names = {work.legacy_id: work.metadata.pdf.name for work in project.works.values() if work.metadata.pdf is not None}
+    assert len(set(names.values())) == 2  # P2 declares a PDF name of its own, whether its legacy PDF is shared or missing
+    run.write_project(project, tmp_path / "out", pdf_root=config.pdf_root)
+    assert {path.name: path.read_bytes() for path in (tmp_path / "out" / "pdfs").iterdir()} == {names[legacy]: b"%PDF one" for legacy in filed}
+
+
+def test_a_legacy_pdf_that_changed_since_the_migration_is_refused(tmp_path: Path) -> None:
+    config = run.load_config(_write(tmp_path))
+    project = run.migrate(config)
+    legacy = config.pdf_root / "sub" / "p1.pdf"
+    legacy.write_bytes(b"%PDF changed")
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="differs from the record's") as caught:
+        run.write_project(project, out, pdf_root=config.pdf_root)
+    path, _, digests = str(caught.value).partition(": sha256 ")
+    found, _, recorded = digests.partition(" differs from the record's ")
+    assert (path, found, recorded) == (str(legacy), hashlib.sha256(b"%PDF changed").hexdigest(), hashlib.sha256(b"%PDF one").hexdigest())
+    assert not out.exists()
+    assert len(_partials(tmp_path)) == 1
+
+
+def test_a_listed_legacy_pdf_removed_since_the_migration_fails_the_write(tmp_path: Path) -> None:
+    config = run.load_config(_write(tmp_path))
+    project = run.migrate(config)
+    legacy = config.pdf_root / "sub" / "p1.pdf"
+    legacy.unlink()
+    out = tmp_path / "out"
+    with pytest.raises(FileNotFoundError, match=re.escape(str(legacy))):
+        run.write_project(project, out, pdf_root=config.pdf_root)
+    assert not out.exists()
+    assert len(_partials(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("record", ["without sha256", "absent"])
+def test_a_listed_pdf_without_a_digest_is_refused_before_anything_is_written(tmp_path: Path, record: str) -> None:
+    config = run.load_config(_write(tmp_path))
+    project = run.migrate(config)
+    (key,) = project.pdf_sources  # P1, the only work whose legacy PDF exists
+    work = project.works[key]
+    pdf = work.metadata.pdf.model_copy(update={"sha256": None}) if record == "without sha256" else None  # type: ignore[union-attr]
+    works = dict(project.works) | {key: work.model_copy(update={"metadata": work.metadata.model_copy(update={"pdf": pdf})})}
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=re.escape(key)):
+        run.write_project(replace(project, works=works), out, pdf_root=config.pdf_root)
+    assert not out.exists()
+    assert _partials(tmp_path) == []
+
+
+@pytest.mark.parametrize("via", ["path", "symlinked parent"])
+def test_an_output_inside_the_pdf_root_is_refused_before_anything_is_written(tmp_path: Path, via: str) -> None:
+    config = run.load_config(_write(tmp_path))
+    root, before = config.pdf_root, sorted(config.pdf_root.rglob("*"))
+    parent = root / "sub"
+    if via == "symlinked parent":
+        parent = tmp_path / "link"
+        parent.symlink_to(root / "sub", target_is_directory=True)
+    inside = f"{root / 'sub' / 'project'} lies inside the legacy PDF root {root},"  # the resolved output and the resolved root
+    with pytest.raises(ValueError, match=re.escape(inside)):
+        run.write_project(run.migrate(config), parent / "project", pdf_root=root)
+    assert sorted(root.rglob("*")) == before
 
 
 @pytest.mark.parametrize("kind", ["folder", "dangling symlink"])

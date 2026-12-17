@@ -18,12 +18,14 @@ Responsibilities:
     record write or after the records (its intake then filed; one whose PDF is gone or cannot be read, or whose intake
     cannot be read, waits, its intake publishing, while the rerun completes the other; one whose copy cannot be read
     waits while another PDF is created)
-  - Check the intake: a scanned PDF waits `OCR pending`, its text recovery listed also by an import that gives only
+  - Check the intake: a scanned or garbled PDF waits `OCR pending` (the garbled one without a request for its DOI), its
+    text recovery listed also by an import that gives only
     another PDF, and, once its text is recovered, a rerun without a PDF argument takes it from its stage, its original
     gone, and a fake title-page check sees only its staged project and names it (checks current, audit carried, source
     row); a PDF whose identification request fails is staged and waits with the reason in its state while another PDF
     is created, an import that gives only another PDF makes no identification request for it, and a rerun without a
-    PDF argument, its original gone, takes it through the intake; text only on later pages stays pending; a stopped
+    PDF argument, its original gone, takes it through the intake; text only on later pages stays pending (a text layer
+    and a recovered entry each with its own reason); a stopped
     check stays pending with its stage, resumes on the next import that gives no PATH or gives it (as a file or inside
     a folder) while an import that gives only another PDF leaves its state unchanged without an agent call, takes the
     identity proposal through the identification into a fresh run and publishes once; a found PDF whose attachment
@@ -132,6 +134,7 @@ ELSEWHERE = {  # file in the folder beside the inbox: page texts
     "printed.pdf": [f"Neural Operators for Fluid Flow. Annabelle Lin, Bonifacio Su and Cyprian Wu. {PRINTED}. doi 10.1000/new."],  # its twin
     "scan.pdf": ["", ""],  # no text layer: its text comes from the recovery (`_recover`)
     "later.pdf": ["", "", "Text only on page three."],
+    "garbled.pdf": ["BetagMethodgbygCarolgBrowngandgOthers doi 10.1000/beta."],  # spaces extracted as a letter: one long token in three
     "quiet.pdf": ["Quiet Paper on Sand Piles. Philippina Augustina Poe. Abstract: sand."],  # no DOI: the review proposes one
     "wang.pdf": ["Placeholder of the page texts the cache serves."],  # the cache serves a byline in Han script (`_serve`)
     "alias.pdf": ["Granular Jets. Adalberta Josephina Alias. doi 10.1000/alias."],  # an alias DOI: its work's own DOI is another
@@ -605,11 +608,30 @@ def test_a_failed_identification_request_stages_the_pdf_and_a_rerun_without_path
     assert requested in spy.calls  # once it is advanced
 
 
-def test_text_only_on_later_pages_stays_pending_without_a_check(project: Path) -> None:
+@pytest.mark.parametrize(
+    ("extractor", "reason"),
+    [
+        (text.TEXT_LAYER, "no text on the first pages; the text recovery serves only PDFs without a usable text layer"),
+        (ocr.EXTRACTOR, "no text on the first pages after the text recovery"),  # a recovered entry: no recovery listed again
+    ],
+    ids=["text-layer", "recovered"],
+)
+def test_text_only_on_later_pages_stays_pending_without_a_check(project: Path, extractor: str, reason: str) -> None:
+    _serve(project, "elsewhere/later.pdf", ELSEWHERE["later.pdf"], extractor)
     (result,) = _run(project, "elsewhere/later.pdf", launcher=failing).pdfs
-    assert (result.outcome, result.reason) == ("pending", "no text on the first pages; the text recovery serves only PDFs without any text layer")
+    assert (result.outcome, result.reason) == ("pending", reason)
     assert "## Text recovery" not in (project / "reports" / "import.md").read_text(encoding="utf-8")
     assert not (_candidate(project, "elsewhere/later.pdf") / "runs").exists()
+
+
+def test_a_garbled_text_layer_waits_for_its_text_recovery_and_its_doi_is_never_requested(project: Path) -> None:
+    spy = FakeApi(ANSWERS)
+    (result,) = _run(project, "elsewhere/garbled.pdf", launcher=failing, transport=spy).pdfs
+    assert (result.outcome, result.reason) == ("pending", "OCR pending")
+    staged = _candidate(project, "elsewhere/garbled.pdf") / "project" / "pdfs" / f"nd_intake_{result.sha256}.pdf"
+    cache = project.parent / "cache"
+    assert f"python scripts/recover_texts.py --cache {cache / 'pages'} {staged}\n" in (project / "reports" / "import.md").read_text(encoding="utf-8")
+    assert f"{OPENALEX}/doi:10.1000/beta" not in spy.calls
 
 
 def test_a_stopped_check_stays_pending_and_a_later_import_takes_the_identity_proposal_into_a_fresh_run(project: Path) -> None:

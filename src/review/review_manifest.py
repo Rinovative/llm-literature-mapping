@@ -26,8 +26,9 @@ This module does NOT:
   - Load page texts, check quotes, judge candidates or change records
 
 Notes:
-  Scope reasons in order: `no PDF`, `PDF not filed` (no sha256 or no page texts), `not identified`, `no_text`,
-  `mismatch`. Page texts of another PDF than the record's sha256 are refused.
+  Scope reasons in order: `no PDF`, `PDF not filed` (no sha256 or no page texts), `not identified`, `no_text` (also a
+  garbled text layer: the identity check reads only `evidence.text.usable_pages`), `mismatch`. Page texts of another PDF
+  than the record's sha256 are refused.
   Item order: `claims.<name>` for each slot of `ProjectSettings.claims`; `matrix.scope` and `matrix.cells.<column>` for
   every configured column when the project has a matrix; `implementations[<id>]`, `relations[<id>]`,
   `application_evidence[<id>]`; per resource in key order `@<key>:described_by` and `@<key>:work_links[<id>]` naming the
@@ -45,6 +46,8 @@ Notes:
   (kind `metadata`, quote-required for its byline) whose value is the record's title, display authors, year and citation
   label; an out-of-scope work has only the identity item as above, and only when text stands on the first
   `sources_identify.TEXT_PAGES` pages, the pages its task shows; no manifest lists alternatives as not reviewed.
+  Identity item: offered only for text on usable pages (`evidence.text.usable_pages`), never for a blank or garbled
+  text layer.
 
 """
 
@@ -183,11 +186,12 @@ def _scope(work: schema.Work, texts: evidence.text.PageTexts | None) -> str | No
         raise ValueError(msg)
     if work.metadata.identified_from is None:
         return "not identified"
-    status = identify.pdf_identity(work, texts.pages).status
+    status = identify.pdf_identity(work, evidence.text.usable_pages(texts)).status
     return None if status == "match" else status
 
 
 def _has_text(pages: Sequence[str]) -> bool:
+    """Return whether any of the pages (usable ones, `evidence.text.usable_pages`) holds more than whitespace."""
     return any(page.strip() for page in pages)
 
 
@@ -235,7 +239,8 @@ def build_manifest(
         raise ValueError(msg)
     work = project.works[key]
     reason = _scope(work, texts)
-    shown = () if texts is None else texts.pages[: identify.TEXT_PAGES] if items == "metadata" else texts.pages  # the pages its task shows
+    usable = () if texts is None else evidence.text.usable_pages(texts)  # a blank or garbled text layer shows no text
+    shown = usable[: identify.TEXT_PAGES] if items == "metadata" else usable  # the pages its task shows
     identity = [_item(work, IDENTITY, "identity", key)] if reason == "not identified" and _has_text(shown) else []
     if items == "metadata":
         return model.WorkManifest(key=key, in_scope=reason is None, reason=reason, items=[_bibliography(work)] if reason is None else identity)

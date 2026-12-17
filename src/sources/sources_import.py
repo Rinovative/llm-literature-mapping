@@ -11,8 +11,9 @@ Responsibilities:
     hold the found work, another PDF of the run that is no twin goes to that work too, or a twin goes first, module
     Notes: twins), `created` or `pending` (with the reason)
   - Take every other PDF through the intake (module Notes), found twins that would attach included (module Notes:
-    twins): a staged one-work project outside the project under a temporary key, text on its first pages (else
-    pending, `OCR pending` with the commands of the text recovery and of the rerun in the report), the identification
+    twins): a staged one-work project outside the project under a temporary key, usable text on its first pages (else
+    pending with the reason of module Notes, Text on the first pages: a blank or garbled text layer `OCR pending` with
+    the commands of the text recovery and of the rerun in the report), the identification
     (`sources_identify.identify_works`, by the PDF's own DOI or by the DOI of an accepted identity proposal), the
     title-page check (`review.run.run` with `items="metadata"`, then `review.apply.apply`, or `recover` after a
     crash), until it is identified, its four bibliographic checks are current and its key surnames transliterate
@@ -138,9 +139,11 @@ Notes:
     publication that meets a holder or a twin now waits with its names kept, its twins planned again without it, and a
     copy under its persisted name stays a reserved file of `pdfs/`.
   Text on the first pages (`sources_identify.TEXT_PAGES`):
-    none on any page of the text layer is `OCR pending`, to be recovered by `scripts/recover_texts.py --cache
-    <cache>/pages <staged PDF>` in a Slurm job step and picked up by an import rerun on the login node, which needs no
-    PDF; text only on later pages, or none on the first pages of a recovered entry, stays pending with that reason.
+    a text layer without usable text (blank, or garbled: `evidence.text.usable_pages`) is `OCR pending`, to be
+    recovered by `scripts/recover_texts.py --cache <cache>/pages <staged PDF>` in a Slurm job step and picked up by an
+    import rerun on the login node, which needs no PDF; text only on later pages of a usable text layer, or none on the
+    first pages of a recovered entry, stays pending with that reason. Every decision on page texts (the PDF's DOI, its
+    identity, this reason) reads only the usable pages.
 
 """
 
@@ -288,7 +291,7 @@ def _given(pdfs: Sequence[Path]) -> list[tuple[Path, str]]:
 
 def _identify(client: http.JsonClient, path: Path) -> _Found | None:
     """Return the work a PDF's own DOI identifies with PDF check `match`, None when it identifies none."""
-    head = identify.load_texts(path, client.cache).pages[: identify.TEXT_PAGES]
+    head = evidence.text.usable_pages(identify.load_texts(path, client.cache))[: identify.TEXT_PAGES]
     doi, work, _ = identify.identify_by_pdf_doi(client, head)
     if work is None:
         return None
@@ -408,7 +411,8 @@ def _retained(folder: Path, state: _State, cache: Path) -> _Found | None:
     offered = review.run.read_proposals(run / review.run.PROPOSALS).get(work.key) if (run / review.apply.REPORT).exists() else None
     if (found := _staged_found(work, [*state.dois, openalex.normalize_doi(offered.doi if offered else "")])) is None:
         return None
-    return found if identify.pdf_identity(work, identify.load_texts(_snapshot(folder, state.sha256), cache).pages).status == "match" else None
+    usable = evidence.text.usable_pages(identify.load_texts(_snapshot(folder, state.sha256), cache))
+    return found if identify.pdf_identity(work, usable).status == "match" else None
 
 
 def _read_state(folder: Path) -> _State:
@@ -472,13 +476,17 @@ def _stage(folder: Path, settings: schema.ProjectSettings, file: Path, result: P
 
 
 def _text_reason(texts: evidence.text.PageTexts) -> str:
-    """Return why the first pages of a staged PDF hold no text (module Notes), empty when they hold some."""
-    if any(page.strip() for page in texts.pages[: identify.TEXT_PAGES]):
+    """Return why the first pages of a staged PDF hold no usable text (module Notes), empty when they hold some.
+
+    The pages are those of `evidence.text.usable_pages`, so a blank or garbled text layer holds none and is `OCR pending`.
+    """
+    usable = evidence.text.usable_pages(texts)
+    if any(page.strip() for page in usable[: identify.TEXT_PAGES]):
         return ""
     if texts.extractor != evidence.text.TEXT_LAYER:
         return "no text on the first pages after the text recovery"
-    if any(page.strip() for page in texts.pages):
-        return "no text on the first pages; the text recovery serves only PDFs without any text layer"
+    if usable:
+        return "no text on the first pages; the text recovery serves only PDFs without a usable text layer"
     return _OCR_PENDING
 
 

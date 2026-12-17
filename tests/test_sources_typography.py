@@ -7,6 +7,16 @@ Responsibilities:
   - Check that no literal text goes: a dash spaced on both sides, an inequality that is no markup or only resembles a tag
     (escaped too), and a tag without its pair stay, and a closing tag pairs with the nearest opening tag
   - Check the name cleaning once, with a nested entity, and its idempotence
+  - Check the accent folding once per rule (a spacing accent inside a word, a space after a spacing accent or before a
+    combining mark that splits a word, a precomposed letter with its case kept, a spacing accent NFD makes, compatibility
+    characters kept, so a superscript stays apart from a subscript), that every other space stays a word boundary
+    (around an accent standing alone, after a combining mark that ends a word, beside U+0060 on either side), and that
+    folding a folded text changes nothing
+  - Check the affiliation letters once: a lowercase letter before a capital counts glued (at a line start and inside a
+    line) and at a line start spaced or alone on its line, in a text with CR LF line ends; a spaced letter inside a line
+    (the article in "John Sanda, a University researcher", the conjunction "e"), an uppercase letter, a letter inside a
+    word and one before a lowercase letter do not; and the marks run from "a" without a gap, so a lone letter after a
+    gap (a footnote's "y", a "g" without "a" to "f") is none
 
 Design principles:
   - Non-ASCII characters are written by their Unicode names, so the expected texts are unambiguous
@@ -68,3 +78,78 @@ def test_clean_name_applies_each_name_rule_and_is_idempotent() -> None:
     clean = "Sea'n O'Brien-M\N{LATIN SMALL LETTER U WITH DIAERESIS}ller"
     assert typography.clean_name(raw) == clean
     assert typography.clean_name(clean) == clean
+
+
+COMPATIBLE = "Fran\N{FULLWIDTH GRAVE ACCENT}Cois, \N{LATIN SMALL LIGATURE FI}ne"  # compatibility characters, no accent
+FOLDED = [  # printed, folded
+    ("Espa\N{SMALL TILDE}nol, Montre\N{ACUTE ACCENT}al, So\N{MODIFIER LETTER CIRCUMFLEX ACCENT}nia", "Espanol, Montreal, Sonia"),
+    ("Hans Christian O\N{DIAERESIS} ttinger", "Hans Christian Ottinger"),  # the space after the accent splits the word
+    ("ivan bili \N{COMBINING ACUTE ACCENT}c", "ivan bilic"),  # the space before the mark splits the word
+    ("\N{LATIN CAPITAL LETTER O WITH DIAERESIS}ttinger, Bili\N{LATIN SMALL LETTER C WITH ACUTE}", "Ottinger, Bilic"),  # NFD, case kept
+    ("Fran\N{GREEK VARIA}cois", "Francois"),  # NFD makes the spacing accent U+0060, which goes too
+    (COMPATIBLE, COMPATIBLE),  # no NFKD: a fullwidth grave accent and a ligature stay
+]
+APART = [  # printed, its words: a space that splits no word at an accent stays a word boundary
+    ("Ottinger \N{DIAERESIS} next", ["Ottinger", "next"]),  # an accent standing alone between spaces
+    ("Hans Christian Ottinger \N{DIAERESIS}", ["Hans", "Christian", "Ottinger"]),
+    ("Jose\N{COMBINING ACUTE ACCENT} Garci\N{COMBINING ACUTE ACCENT}a", ["Jose", "Garcia"]),  # decomposed: a mark ends the word before
+    ("Cafe\N{COMBINING ACUTE ACCENT} Noir", ["Cafe", "Noir"]),
+    ("Van \N{GRAVE ACCENT}Dyke", ["Van", "Dyke"]),  # U+0060, also LaTeX's opening quote, starts the word after
+    ("Van\N{GRAVE ACCENT} Dyke", ["Van", "Dyke"]),  # or ends the word before
+]
+
+
+@pytest.mark.parametrize(
+    ("printed", "folded"),
+    FOLDED,
+    ids=["spacing-accent-in-word", "space-after-accent", "space-before-mark", "precomposed", "spacing-accent-of-nfd", "compatibility-characters"],
+)
+def test_fold_accents_applies_each_rule(printed: str, folded: str) -> None:
+    assert typography.fold_accents(printed) == folded
+
+
+def test_fold_accents_keeps_a_superscript_apart_from_a_subscript() -> None:
+    assert typography.fold_accents("x\N{SUPERSCRIPT TWO}") != typography.fold_accents("x\N{SUBSCRIPT TWO}")  # NFKD makes "x2" of both
+
+
+@pytest.mark.parametrize(
+    ("printed", "words"),
+    APART,
+    ids=[
+        "accent-alone",
+        "accent-alone-at-the-end",
+        "mark-ends-a-word",
+        "mark-ends-a-word-before-a-capital",
+        "grave-starts-a-word",
+        "grave-ends-a-word",
+    ],
+)
+def test_fold_accents_keeps_every_other_word_boundary(printed: str, words: list[str]) -> None:
+    assert typography.fold_accents(printed).split() == words
+
+
+@pytest.mark.parametrize("printed", [printed for printed, _ in [*FOLDED, *APART]])
+def test_fold_accents_is_idempotent(printed: str) -> None:
+    folded = typography.fold_accents(printed)
+    assert typography.fold_accents(folded) == folded
+
+
+def test_affiliation_letters_are_lowercase_letters_glued_to_a_capital_or_at_a_line_start() -> None:
+    page = (  # the four forms of real title pages, with the CR LF line ends of a PDFium text layer
+        "Nabil T. Fadaia, John Melroseb,c\r\n"
+        "a Mathematical Institute, Leiden\r\n"  # spaced at a line start
+        "b\r\nJacobs R&D\r\n"  # alone on its line
+        "cDepartment of Mathematics; and dDipartimento di Fisica e Astronomia"  # glued at a line start and inside a line
+    )
+    assert typography.affiliation_letters(page) == {"a", "b", "c", "d"}  # the conjunction "e", spaced inside a line, is none
+    refused = "A Mathematical Institute; Wei Cheng, and Google; e.g. The"  # uppercase, inside a word, before a lowercase letter
+    assert typography.affiliation_letters(refused) == frozenset()
+
+
+def test_affiliation_letters_take_no_spaced_letter_inside_a_line() -> None:
+    assert typography.affiliation_letters("John Sanda, a University researcher") == frozenset()  # the article in running text
+
+
+def test_affiliation_letters_run_from_a_without_a_gap() -> None:
+    assert typography.affiliation_letters("a Mathematical Institute\nbGoogle Research\ny Deceased 2020") == {"a", "b"}  # a footnote's "y"
+    assert typography.affiliation_letters("g Graduate Institute") == frozenset()  # no marks "a" to "f"

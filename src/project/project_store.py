@@ -8,6 +8,8 @@ Responsibilities:
   - Dump a record as deterministic YAML and replace its file atomically
   - Own the PDF source list `reports/pdf_sources.tsv` (`PDF_SOURCES`), which the migration writes and the import of PDFs
     extends: its header and the line of a row (`pdf_sources_row`)
+  - Own the one verified PDF copy (`copy_pdf`: copy into a new file, hash the copy, refuse a digest that differs from the
+    record's sha256), which the migration and the re-key use
 
 Design principles:
   - Fail closed: a stray file in `taxonomy/`, `works/` or `resources/`, a repeated YAML key, a YAML constructor error (a
@@ -22,11 +24,15 @@ Design principles:
     record; a string with a character `str.isprintable` rejects (line breaks included) is double-quoted, the one YAML style
     that restores every character
   - The loaded project is immutable; its mappings are sorted by key
+  - A PDF copy never replaces a file: `copy_pdf` creates its target exclusively, so no later copy overwrites a verified one
 
 This module does NOT:
-  - Create or migrate project folders, assign keys, verify quotes or touch anything but the one file of `write_record`
+  - Create or migrate project folders, assign keys, verify quotes or write any file but the one of `write_record` and the
+    new copy of `copy_pdf`
 """
 
+import hashlib
+import shutil
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -556,3 +562,23 @@ def pdf_sources_row(values: Sequence[str]) -> str:
         msg = f"a PDF source field holds a tab or line break: {values}"
         raise ValueError(msg)
     return "\t".join(values) + "\n"
+
+
+def copy_pdf(source: Path, target: Path, sha256: str | None) -> None:
+    """Copy a PDF into a new file and, when its record holds a sha256, verify the copy against it.
+
+    Raises
+    ------
+    FileExistsError
+        If `target` exists (a dangling symlink included); it stays as it is.
+    ValueError
+        If `sha256` is set and the copy's digest differs; the copy stays at `target`.
+
+    """
+    with source.open("rb") as reading, target.open("xb") as writing:  # "x" creates the target or refuses it, never replaces a file
+        shutil.copyfileobj(reading, writing)
+    with target.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    if sha256 is not None and digest != sha256:
+        msg = f"{source}: sha256 {digest} differs from the record's {sha256}"
+        raise ValueError(msg)

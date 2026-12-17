@@ -13,9 +13,10 @@ Responsibilities:
     against the renamed PDF, the reports and carried files, and the load of the result
   - Check the admission: a work with stale stamps, a missing declared PDF or no stamps keeps its names with the reason
     next to a renamed checked work, and so does a work whose PDF PDFium cannot read, whose page-text cache entry is
-    refused or whose four stamps hold one stale; a retained key or PDF name stays reserved without regard to case, a
-    key that fits its data is kept against a changed work with deterministic collision suffixes, and a checked surname
-    without transliteration keeps its names with the status "checked, naming unresolved"
+    refused, whose four stamps hold one stale or whose PDF record has no sha256 (its filed PDF is copied without a
+    comparison); a retained key or PDF name stays reserved without regard to case, a key that fits its data is kept
+    against a changed work with deterministic collision suffixes, and a checked surname without transliteration keeps
+    its names with the status "checked, naming unresolved"
   - Check that an audit entry is copied as history, only the implementation selector of its path renamed, that
     `origin_url` stays, and that a PDF source path holding U+2028 is carried intact
   - Check the refusals, one per class (a statement or resource check, a re-keyed source, an invalid source, a sha256
@@ -427,6 +428,13 @@ def test_a_pdf_that_pdfium_cannot_read_keeps_its_names_with_the_reason(tmp_path:
     assert _files(tmp_path / "out" / "pdfs") == {f"{LEE}.pdf": b"no PDF"}  # copied, its bytes hashed against the record
 
 
+def test_a_pdf_record_without_sha256_keeps_the_names_and_its_pdf_is_copied_without_comparison(tmp_path: Path, cache: Path) -> None:
+    work = _lee(LEE)
+    work["metadata"]["pdf"] = {"name": f"{LEE}.pdf"}  # no sha256: nothing to compare the filed bytes with
+    assert _retained(tmp_path, work, b"%PDF unrecorded", cache) == (rekey.UNCHECKED, f"the record of PDF {LEE}.pdf has no sha256")
+    assert _files(tmp_path / "out" / "pdfs") == {f"{LEE}.pdf": b"%PDF unrecorded"}
+
+
 def test_a_refused_page_text_cache_entry_keeps_the_names_with_the_reason(tmp_path: Path, binding: schema.EvidenceBinding) -> None:
     refusing = tmp_path / "cache"
     refusing.mkdir()
@@ -596,7 +604,7 @@ def _disk_full(*_: object) -> None:
     [  # (owner, attribute, replacement of the original, message)
         (rekey, "_rekeyed_work", lambda write: lambda *args: write(*args).model_copy(update={"checks": []}), "lost a bibliographic check"),
         (rekey, "_rekeyed_resource", lambda write: lambda *args: write(*args).model_copy(update={"key": "other"}), "Invalid project folder"),
-        (shutil, "copyfile", lambda _: _disk_full, "disk full"),  # the first copy: a PDF
+        (shutil, "copyfileobj", lambda _: _disk_full, "disk full"),  # the first copy: a PDF (`project_store.copy_pdf`)
         (common.files, "write_new_text", lambda _: _disk_full, "disk full"),  # the first new file: reports/rekey.tsv
     ],
     ids=["stamps-lost-in-the-copy", "copy-does-not-load", "pdf-copy-fails", "report-write-fails"],

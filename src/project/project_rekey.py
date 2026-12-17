@@ -64,7 +64,6 @@ Notes:
 
 """
 
-import hashlib
 import re
 import shutil
 import tempfile
@@ -278,13 +277,7 @@ def _write(partial: Path, project: store.Project, renames: _Renames, pdfs: list[
         store.write_record(partial / "resources" / f"{key}.yaml", _rekeyed_resource(resource, renames))
     recorded = {pdf.name: pdf.sha256 for work in project.works.values() if (pdf := work.metadata.pdf) is not None}
     for path in pdfs:
-        copy = partial / "pdfs" / renames.pdfs[path.name]
-        shutil.copyfile(path, copy)
-        with copy.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        if recorded[path.name] is not None and digest != recorded[path.name]:
-            msg = f"{path}: sha256 {digest} differs from the record's {recorded[path.name]}"
-            raise ValueError(msg)
+        store.copy_pdf(path, partial / "pdfs" / renames.pdfs[path.name], recorded[path.name])
     old_pdfs = {work.key: work.metadata.pdf.name if work.metadata.pdf else "" for work in project.works.values()}
     rows = ["old_key\tnew_key\told_pdf_name\tnew_pdf_name"]
     rows += [f"{old}\t{new}\t{old_pdfs[old]}\t{renames.pdfs.get(old_pdfs[old], '')}" for old, new in renames.keys.items()]
