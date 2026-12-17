@@ -77,6 +77,7 @@ def test_cache_round_trip_serves_the_published_file(two_page_pdf: Path, tmp_path
     record = json.loads((tmp_path / f"{first.sha256}.json").read_text(encoding="utf-8"))
     assert set(record) == {"sha256", "extractor", "pages_sha256", "pages"}
     assert (record["sha256"], record["pages"]) == (first.sha256, list(first.pages))
+    assert (record["extractor"], record["pages_sha256"]) == (first.extractor, first.pages_sha256)  # the binding of a check
     assert metadata.version("pypdfium2") in record["extractor"]
     monkeypatch.setattr(text, "_extract", _no_extraction)
     assert text.load_page_texts(two_page_pdf, tmp_path) == first

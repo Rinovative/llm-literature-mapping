@@ -2,13 +2,21 @@
 
 Responsibilities:
   - Declare one frozen pydantic model per record of the project folder (docs/PLAN.md sections 4.2 and 4.4)
-  - Validate each record on its own: closed vocabularies, key, implementation-id and OpenAlex-id patterns, locator completeness, edge-type weights,
-    matrix codes, the PDF name against the work key and every alternative's field path against its own record
-  - Resolve a dotted field path on a record (`resolve_field`), the one rule for the alternative check and its readers
+  - Validate each record on its own: closed vocabularies, key, implementation-id, list-item-id and OpenAlex-id patterns,
+    locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
+    check's field path against its own record, unique item ids and check paths, and supporting quotes only for held cells
+  - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
+    item and the PDF text) and the append-only audit of what a correction replaced
+  - Resolve a dotted field path on a record (`resolve_field`, a malformed path refused before resolving), the one rule for
+    the alternative and check paths and their readers
 
 Design principles:
   - Every model forbids unknown fields and coerces nothing, so a YAML value must have the declared type; `schema_version`
-    is the integer 1 (YAML `true` and `1.0` are refused) and no number is NaN or infinite
+    is the integer 2 (YAML `true` and `2.0` are refused, version 1 with a message naming it) and no number is NaN or infinite
+  - Relations, application evidence and resource-work links carry a stable id (`r<n>`, `e<n>`, `l<n>` with n of at most
+    nine digits, allocated by `project_ids`), so a field path selects them by id and a selector survives additions and
+    removals
+  - An audit entry's path and readings are history: they need not resolve on the current record
   - A locator claims only what its fields hold: a verified status needs page, a non-blank place and a non-blank quote,
     `needs_review` a non-blank quote; the strings are kept as given
   - The statuses are the closed set of the quote verification, and the work-key and PDF-name lengths those of `project_keys`,
@@ -27,7 +35,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationError, field_validator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from src import evidence, layout
@@ -56,7 +64,8 @@ OPENALEX_ID_PATTERN = r"^W[0-9]+$"  # the short form of an OpenAlex work id, wit
 MAX_RESOURCE_KEY_CHARS = 60
 RESOURCE_KEY_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 COLUMN_KEY_PATTERN = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"  # snake_case, so an alternative can name a cell
-_SELECTOR = r"[A-Za-z0-9_-]+"  # an implementation id, so a field path can select its implementation
+_SELECTOR = r"[A-Za-z0-9_-]+"  # an implementation or list-item id, so a field path can select its item
+ITEM_NUMBER_PATTERN = r"[1-9][0-9]{0,8}"  # the number of a list-item id (r<n>, e<n>, l<n>), the one form project_ids counts
 _PATH_NAME = rf"[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\[{_SELECTOR}\])?"
 FIELD_PATH_PATTERN = rf"^{_PATH_NAME}(?:\.{_PATH_NAME})*$"  # "implementations[B023].how"
 _PDF_WORDS = r"(?:_[A-Za-z0-9]+)*\.pdf"  # what follows the work key in its PDF name (D6)
@@ -64,6 +73,8 @@ _PDF_WORDS = r"(?:_[A-Za-z0-9]+)*\.pdf"  # what follows the work key in its PDF 
 WorkKey = Annotated[str, StringConstraints(pattern=WORK_KEY_PATTERN, max_length=keys.MAX_KEY)]
 ResourceKey = Annotated[str, StringConstraints(pattern=RESOURCE_KEY_PATTERN, max_length=MAX_RESOURCE_KEY_CHARS)]
 Weight = Annotated[float, Field(ge=layout.graph.MIN_WEIGHT, le=layout.graph.MAX_WEIGHT)]
+FieldPath = Annotated[str, StringConstraints(pattern=FIELD_PATH_PATTERN)]
+Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 _VERIFIED = ("verified", "verified_normalized")
 
 type _Problem = tuple[tuple[str | int, ...], object, str]  # location in the record, offending value, message
@@ -78,14 +89,19 @@ def resolve_field(record: BaseModel, path: str) -> object:
     """Return the value at a dotted field path of the record.
 
     A segment names a field of the model reached so far or an existing key of a mapping field (`matrix.cells.<column>`);
-    a `[id]` selector names the item of that list whose `legacy_id` is the id.
+    a `[x]` selector names the item of that list whose `legacy_id` (an implementation) or `id` (a relation, application
+    evidence or resource-work link) is `x`.
 
     Raises
     ------
     LookupError
-        If the path names nothing on the record; the message says which segment fails and why.
+        If the path does not match `FIELD_PATH_PATTERN` (checked before resolving) or names nothing on the record; the
+        message says which segment fails and why.
 
     """
+    if not re.fullmatch(FIELD_PATH_PATTERN, path):
+        msg = f"{path!r} is no field path: dotted snake_case names, each with an optional [<id>] selector"
+        raise LookupError(msg)
     node: object = record
     for segment in path.split("."):
         name, _, selector = segment.removesuffix("]").partition("[")
@@ -98,9 +114,9 @@ def resolve_field(record: BaseModel, path: str) -> object:
             raise LookupError(msg)
         if selector:
             items = node if isinstance(node, list) else []
-            node = next((item for item in items if getattr(item, "legacy_id", None) == selector), None)
+            node = next((item for item in items if selector in (getattr(item, "legacy_id", None), getattr(item, "id", None))), None)
             if node is None:
-                msg = f"{name!r} holds no item with legacy_id {selector!r}"
+                msg = f"{name!r} holds no item with legacy_id or id {selector!r}"
                 raise LookupError(msg)
     return node
 
@@ -158,10 +174,11 @@ class Locator(_Record):
 
 
 class Statement(_Record):
-    """A claim with its locator."""
+    """A claim with its locator, the primary evidence, and further quotes that support it."""
 
     text: str
     locator: Locator
+    supporting: list[Locator] = []
 
 
 class Link(_Record):
@@ -175,19 +192,64 @@ class Link(_Record):
 class Alternative(_Record):
     """Another reading of a field that disagrees with the canonical value; `field` is a dotted path inside the record."""
 
-    field: Annotated[str, StringConstraints(pattern=FIELD_PATH_PATTERN)]
+    field: FieldPath
     value: JsonValue
     source: SourceRef
     note: str | None = None
 
 
-def _alternative_problems(record: BaseModel, alternatives: Sequence[Alternative]) -> list[_Problem]:
-    """Return a problem for every alternative whose field path names nothing on its record."""
-    return [
-        (("alternatives", index, "field"), alternative.field, f"{alternative.field!r} does not resolve: {reason}")
-        for index, alternative in enumerate(alternatives)
-        if (reason := _unresolved(record, alternative.field))
+class EvidenceBinding(_Record):
+    """The PDF text an item was checked against: the sha256 of the PDF, of its page list, and the extractor that read it."""
+
+    pdf_sha256: Sha256
+    pages_sha256: Sha256
+    extractor: Annotated[str, StringConstraints(min_length=1)]
+
+
+class Check(_Record):
+    """Acceptance of one item of a record by the review; `digest` binds the item's value and its evidence (`project_checks`)."""
+
+    field: FieldPath
+    outcome: Literal["confirmed", "corrected", "added"]
+    digest: Sha256
+    evidence: EvidenceBinding
+    worker: str
+    checker: str
+    arbiter: str | None = None
+    run: str
+
+
+class AuditEntry(_Record):
+    """What a review run replaced, removed or resolved at a field path; the path and readings are history and need not resolve."""
+
+    run: str
+    field: FieldPath
+    action: Literal["corrected", "removed", "alternative_resolved", "check_withdrawn"]
+    previous: JsonValue = None
+    readings: list[Alternative] = []
+    reason: str
+    decided_by: str
+
+
+def _shared_problems(record: BaseModel, alternatives: Sequence[Alternative], checks: Sequence[Check], lists: Sequence[str]) -> list[_Problem]:
+    """Return a problem for every alternative or check whose path names nothing, every repeated check path and list-item id."""
+    paths = [("alternatives", index, item.field) for index, item in enumerate(alternatives)]
+    paths += [("checks", index, item.field) for index, item in enumerate(checks)]
+    problems: list[_Problem] = [
+        ((name, index, "field"), path, f"{path!r} does not resolve: {reason}") for name, index, path in paths if (reason := _unresolved(record, path))
     ]
+    seen: set[str] = set()
+    for index, check in enumerate(checks):
+        if check.field in seen:
+            problems.append((("checks", index, "field"), check.field, f"a check of {check.field!r} is listed before"))
+        seen.add(check.field)
+    for name in lists:
+        ids: set[str] = set()
+        for index, item in enumerate(getattr(record, name)):
+            if item.id in ids:
+                problems.append(((name, index, "id"), item.id, f"id {item.id!r} is used by an earlier item of {name}"))
+            ids.add(item.id)
+    return problems
 
 
 # ---------------------------------------------------------------- project.yaml
@@ -239,7 +301,7 @@ class MatrixSpec(_Record):
 class ProjectSettings(_Record):
     """Content of `project.yaml`."""
 
-    schema_version: Annotated[int, Field(ge=1, le=1)]  # a strict int: Literal[1] would take YAML `true` and `1.0` for 1
+    schema_version: Annotated[int, Field(ge=1, le=2)]  # a strict int: Literal[2] would take YAML `2.0` for 2; 1 is refused below
     name: str
     title: str
     language: Language
@@ -250,6 +312,14 @@ class ProjectSettings(_Record):
     edge_type_weights: EdgeTypeWeights
     tiers: list[Tier] = []
     matrix: MatrixSpec | None = None
+
+    @field_validator("schema_version")
+    @classmethod
+    def _refuse_version_1(cls, value: int) -> int:
+        if value == 1:
+            msg = "schema_version 1 is the format before checks and audit; migrate the legacy project again"
+            raise ValueError(msg)
+        return value
 
 
 # ---------------------------------------------------------------- taxonomy/
@@ -332,7 +402,10 @@ class Metadata(_Record):
     """Bibliographic data of a work.
 
     `authors` holds the display names in author order, `openalex_id` the short OpenAlex work id (`W` and digits) and
-    `open_access` the status OpenAlex reports; all three are empty until the work is identified in a bibliographic source.
+    `open_access` the status OpenAlex reports. `identified_from` names the source chosen by the work's first successful
+    identification (OpenAlex with the work id, else Crossref with the DOI); that identification replaced each bibliographic
+    field the source reports, and a field the source omits kept its existing value. None means no identification has
+    succeeded yet; the fields may still hold earlier values.
     """
 
     title: str
@@ -345,6 +418,7 @@ class Metadata(_Record):
     url: str | None = None
     open_access: OpenAccess | None = None
     pdf: PdfFile | None = None
+    identified_from: SourceRef | None = None
 
 
 class Classification(_Record):
@@ -404,13 +478,14 @@ class WorkMatrix(_Record):
     `labels` holds, by column key, the label the source writes for this work, only where it names a specific form that
     differs from the column's label in `project.yaml` (an energy column written as "Innere Energie" or "Kontaktwärme").
     `locators` holds, by column key, the PDF evidence of a cell (docs/PLAN.md section 4.4: a verified cell has a PDF
-    locator); a cell without an entry has none yet.
+    locator); a cell without an entry has none yet. `supporting` holds, by column key of a held cell, further quotes.
     """
 
     scope: Statement | None = None
     cells: dict[str, str | None] = {}
     labels: dict[str, str] = {}
     locators: dict[str, Locator] = {}
+    supporting: dict[str, list[Locator]] = {}
 
 
 class Assignment(_Record):
@@ -443,17 +518,20 @@ class Implementation(_Record):
 
 
 class RelationLegacy(_Record):
-    """Position of a relation in the legacy dataset."""
+    """Position of a relation in the legacy dataset, with the component labels at the ends of a legacy inheritance row."""
 
     kind: LegacyEdgeKind
     index: int | None = None
     from_implementation: str | None = None
     to_implementation: str | None = None
+    from_label: str | None = None
+    to_label: str | None = None
 
 
 class Relation(_Record):
-    """Relation of the citing work to a work, or to a building block for `uses_block`."""
+    """Relation of the citing work to a work, or to a building block for `uses_block`; `id` selects it in a field path."""
 
+    id: Annotated[str, StringConstraints(pattern=rf"^r{ITEM_NUMBER_PATTERN}$")]
     role: RelationRole
     target: str
     detail: str
@@ -463,8 +541,9 @@ class Relation(_Record):
 
 
 class ApplicationEvidence(_Record):
-    """Experiment or application evidence of a work."""
+    """Experiment or application evidence of a work; `id` selects it in a field path."""
 
+    id: Annotated[str, StringConstraints(pattern=rf"^e{ITEM_NUMBER_PATTERN}$")]
     role: str
     description: str
     locators: list[Locator] = []
@@ -485,11 +564,21 @@ class Work(_Record):
     relations: list[Relation] = []
     application_evidence: list[ApplicationEvidence] = []
     alternatives: list[Alternative] = []
+    checks: list[Check] = []
+    audit: list[AuditEntry] = []
 
     @model_validator(mode="after")
     def _check_own_names(self) -> Self:
-        """Refuse a PDF name other than the key with further `_word` parts, and alternative paths that name nothing here."""
-        problems = _alternative_problems(self, self.alternatives)
+        """Refuse a bad PDF name, unresolved or repeated paths, repeated item ids and supporting quotes of no held cell.
+
+        The PDF name must be the key with further `_word` parts; alternative and check paths must name something here.
+        """
+        problems = _shared_problems(self, self.alternatives, self.checks, ("relations", "application_evidence"))
+        problems += [
+            (("matrix", "supporting", column), column, f"supporting quotes of column {column!r}, which cells does not hold")
+            for column in self.matrix.supporting
+            if column not in self.matrix.cells
+        ]
         pdf = self.metadata.pdf
         if pdf is not None and not (len(pdf.name) <= keys.MAX_PDF_NAME and re.fullmatch(re.escape(self.key) + _PDF_WORDS, pdf.name)):
             message = f"{pdf.name!r} is not the work key with optional _<letters or digits> parts and .pdf, at most {keys.MAX_PDF_NAME} characters"
@@ -508,12 +597,14 @@ class DescribedBy(_Record):
 
 
 class ResourceWorkLink(_Record):
-    """Link of a resource to a work with its role."""
+    """Link of a resource to a work with its role; `id` selects it in a field path, `origin_url` is the connection's origin outside the work's URL."""
 
+    id: Annotated[str, StringConstraints(pattern=rf"^l{ITEM_NUMBER_PATTERN}$")]
     work: str
     role: ResourceLinkRole
     reason: str
     locator: Locator
+    origin_url: str | None = None
 
 
 class Price(_Record):
@@ -536,7 +627,7 @@ class Product(_Record):
 
 
 class Resource(_Record):
-    """Content of `resources/<key>.yaml`."""
+    """Content of `resources/<key>.yaml`; `origin_url` is the origin of the description where it is not among the links."""
 
     key: ResourceKey
     legacy_id: str | None = None
@@ -549,14 +640,17 @@ class Resource(_Record):
     citation: str | None = None
     tags: list[str] = []
     links: list[Link] = []
+    origin_url: str | None = None
     access_note: str | None = None
     described_by: DescribedBy | None = None
     work_links: list[ResourceWorkLink] = []
     product: Product | None = None
     alternatives: list[Alternative] = []
+    checks: list[Check] = []
+    audit: list[AuditEntry] = []
 
     @model_validator(mode="after")
     def _check_own_names(self) -> Self:
-        """Refuse alternative paths that name nothing on the resource."""
-        _refuse(self, _alternative_problems(self, self.alternatives))
+        """Refuse alternative and check paths that name nothing on the resource, repeated check paths and work-link ids."""
+        _refuse(self, _shared_problems(self, self.alternatives, self.checks, ("work_links",)))
         return self

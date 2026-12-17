@@ -12,8 +12,8 @@ Design principles:
   - The records are the source; the legacy sidecar (`reports/legacy_unmapped.json`) supplies only what no record holds:
     date keys, guide groups, method branches and paths, the non-work entries of `clusterAtlas.of` and `.also` and the
     resource and connection sources; a sidecar entry the projection does not consume is refused
-  - Graph alternatives replay legacy values that have no canonical field: the component labels of an inheritance row
-    and a resource or connection source outside the sidecar
+  - The component labels of an inheritance row come from `relation.legacy`, a resource or connection source outside
+    the sidecar from the record's `origin_url`; alternatives are never read
   - PDF targets point to the filed PDF under `pdf_base`, a path relative to the output page; an implementation without
     own target or filed PDF points to its work's web page (`metadata.url`, else the DOI link), one without any is
     refused; both access tables hold the union `links.access`; a missing record text becomes the page's empty string,
@@ -40,7 +40,7 @@ Notes:
 """
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -100,11 +100,6 @@ def _link(link: schema.Link) -> dict[str, Any]:
 
 def _anchor(locator: schema.Locator) -> dict[str, Any]:
     return {"pg": locator.page, "label": locator.place or ""}
-
-
-def _graph_value(alternatives: Sequence[schema.Alternative], field: str, ref: str) -> Any:  # noqa: ANN401 - any JSON value
-    """Return the value of the graph alternative of the field with the legacy reference, None when there is none."""
-    return next((item.value for item in alternatives if item.field == field and item.source.artifact == "graph" and item.source.ref == ref), None)
 
 
 class _Sidecar:
@@ -229,9 +224,8 @@ class _Projector:
         row |= {"fromIdea": legacy.from_implementation} if legacy.from_implementation else {"cited": self.legacy[relation.target]}
         row |= {"page": relation.citing.page, "detail": self.mark(relation.detail, relation.citing), "citingLabel": relation.citing.place or ""}
         row |= {"sourcePage": cited.page if cited else None, "sourceLabel": (cited.place if cited else None) or ""}
-        labels = _graph_value(work.alternatives, "relations", f"inheritance/{legacy.index}")
-        if isinstance(labels, dict):
-            row |= {"fromLabel": labels.get("from_label"), "toLabel": labels.get("to_label")}
+        if legacy.from_label is not None or legacy.to_label is not None:
+            row |= {"fromLabel": legacy.from_label, "toLabel": legacy.to_label}
         return row
 
     def relation(self, work: schema.Work, relation: schema.Relation, kind: str) -> dict[str, Any]:
@@ -249,7 +243,7 @@ class _Projector:
 
     def resource(self, resource: schema.Resource) -> dict[str, Any]:
         legacy = resource.legacy_id or resource.key
-        path, ref = f"resources[{legacy}]", f"resources/{legacy}"
+        path = f"resources[{legacy}]"
         kind = _RESOURCE_KINDS.get(resource.kind, resource.kind)
         row: dict[str, Any] = {"id": legacy, "resource": resource.name, "kind": kind, "description": resource.description}
         row |= {"links": [_link(link) for link in resource.links], "provider": resource.provider or ""}
@@ -257,14 +251,13 @@ class _Projector:
         row |= {name: value for name, value in optional.items() if value is not None} | ({"tags": list(resource.tags)} if resource.tags else {})
         if (described := resource.described_by) is not None:
             row |= {"work": self.legacy[described.work], "workReason": self.mark(described.reason, described.locator), "pg": described.locator.page}
-        if source := self.sidecar.get(f"{path}.source") or _graph_value(resource.alternatives, "links", f"{ref}/source"):
+        if source := self.sidecar.get(f"{path}.source") or resource.origin_url:
             row["source"] = source
         connections = []
         for index, link in enumerate(resource.work_links):
             connection: dict[str, Any] = {"work": self.legacy[link.work], "type": _CONNECTION_TYPES[link.role]}
             connection |= {"reason": self.mark(link.reason, link.locator)} | ({"pg": link.locator.page} if link.locator.page is not None else {})
-            other = _graph_value(resource.alternatives, "work_links", f"{ref}/connections/{index}")
-            if source := self.sidecar.get(f"{path}.connections[{index}].source") or (other.get("source") if isinstance(other, dict) else None):
+            if source := self.sidecar.get(f"{path}.connections[{index}].source") or link.origin_url:
                 connection["source"] = source
             connections.append(connection)
         return row | {"connections": connections}

@@ -1,7 +1,8 @@
 """Page texts of a PDF, read once and cached by the sha256 of the PDF bytes.
 
 Responsibilities:
-  - Extract the text of every page of a PDF with pypdfium2 and bind it to the sha256 of the bytes it came from
+  - Extract the text of every page of a PDF with pypdfium2 and bind it to the sha256 of the bytes it came from, the
+    extractor and the sha256 of the page list (the evidence binding of a review check)
   - Publish the page texts as `<sha256>.json` in a cache folder and validate every cache file before it is served
 
 Design principles:
@@ -43,11 +44,17 @@ class PageTexts:
         Hex digest of the PDF bytes.
     pages : tuple[str, ...]
         Page texts in order; page 1 is index 0.
+    extractor : str
+        The extractor that read the pages (text format version and pypdfium2 version).
+    pages_sha256 : str
+        Hex digest of the canonical JSON of the page list, the digest a cache file records.
 
     """
 
     sha256: str
     pages: tuple[str, ...]
+    extractor: str
+    pages_sha256: str
 
 
 def _extract(data: bytes, sha256: str) -> PageTexts:
@@ -67,7 +74,7 @@ def _extract(data: bytes, sha256: str) -> PageTexts:
                 page.close()
     finally:
         document.close()
-    return PageTexts(sha256=sha256, pages=tuple(pages))
+    return PageTexts(sha256=sha256, pages=tuple(pages), extractor=_EXTRACTOR, pages_sha256=_pages_sha256(pages))
 
 
 def _pages_sha256(pages: Sequence[str]) -> str:
@@ -90,7 +97,7 @@ def _validated(cache_file: Path, sha256: str) -> PageTexts:
     if differing:
         msg = f"cache file {cache_file} does not match the PDF with sha256 {sha256} in {', '.join(differing)}; remove it to extract the PDF again"
         raise ValueError(msg)
-    return PageTexts(sha256=sha256, pages=tuple(pages))
+    return PageTexts(sha256=sha256, pages=tuple(pages), extractor=_EXTRACTOR, pages_sha256=payload["pages_sha256"])
 
 
 def read_page_texts(pdf: Path) -> PageTexts:
@@ -144,7 +151,7 @@ def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
     if cache_file.exists():
         return _validated(cache_file, sha256)
     texts = _extract(data, sha256)
-    record = {"sha256": sha256, "extractor": _EXTRACTOR, "pages_sha256": _pages_sha256(texts.pages), "pages": list(texts.pages)}
+    record = {"sha256": sha256, "extractor": texts.extractor, "pages_sha256": texts.pages_sha256, "pages": list(texts.pages)}
     try:
         files.write_new_text(cache_file, json.dumps(record, ensure_ascii=False))
     except FileExistsError:  # another process published it first

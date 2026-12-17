@@ -165,7 +165,7 @@ def _settings() -> schema.ProjectSettings:
     matrix = schema.MatrixSpec(key="matrix", label="Matrix", columns=columns, codes=[schema.MatrixCode(code="V", meaning="kept")])
     tiers = [schema.Tier(key=key, label=key, description=key, core=key == "K1") for key in ("K1", "V")]
     names = {"name": "p", "title": "P", "language": "de"}
-    return schema.ProjectSettings(schema_version=1, search_allowed=False, edge_type_weights=weights, tiers=tiers, matrix=matrix, **names)
+    return schema.ProjectSettings(schema_version=2, search_allowed=False, edge_type_weights=weights, tiers=tiers, matrix=matrix, **names)
 
 
 def _build(
@@ -262,6 +262,20 @@ def test_relations_live_on_the_citing_work_with_their_legacy_position(tmp_path: 
     own = {relation.legacy.kind: relation for relation in first.relations if relation.legacy}
     assert (own["edge"].role, own["edge"].target, own["edge"].legacy.index, own["edge"].cited) == ("extends", second.key, 7, None)  # type: ignore[union-attr]
     assert (own["component_use"].role, own["component_use"].target, own["component_use"].citing.page) == ("uses_block", "A003", 7)
+    ids = [[relation.id for relation in work.relations] for work in (first, second)]
+    assert (ids, [item.id for item in first.application_evidence]) == ([["r1", "r2"], ["r1", "r2", "r3"]], ["e1"])  # per work, legacy order
+
+
+def test_inheritance_component_labels_go_into_the_legacy_position(tmp_path: Path) -> None:
+    dataset = _dataset()
+    dataset["inheritance"][0] |= {"fromLabel": "Encoder", "toLabel": ""}
+    _, second = _works(_build(tmp_path, dataset))
+    legacy = next(relation.legacy for relation in second.relations if relation.role == "adopts")
+    assert legacy is not None
+    assert (legacy.from_label, legacy.to_label) == ("Encoder", "")
+    assert not any(alternative.field == "relations" for alternative in second.alternatives)
+    _, unlabelled = _works(_build(tmp_path))
+    assert [(relation.legacy.from_label, relation.legacy.to_label) for relation in unlabelled.relations if relation.legacy] == [(None, None)] * 3
 
 
 @pytest.mark.parametrize(("end", "work"), [("citing", "P1"), ("cited", "P2")])
@@ -325,8 +339,15 @@ def test_unheld_readings_become_alternatives(tmp_path: Path) -> None:
     assert [link.label for link in first.links.access] == ["Data", "Other"]
     resource = project.resources["prufstand-alpha"]
     assert (resource.kind, resource.described_by.work if resource.described_by else None) == ("industrial", first.key)
-    assert [(link.role, link.locator.page) for link in resource.work_links] == [("method_reference", 3)]
-    assert [alternative.field for alternative in resource.alternatives] == ["links"]
+    assert [(link.id, link.role, link.locator.page, link.origin_url) for link in resource.work_links] == [("l1", "method_reference", 3, None)]
+    assert (resource.origin_url, resource.alternatives) == ("https://example.org/rig", [])  # not among the links
+
+
+def test_a_connection_origin_outside_the_works_url_goes_into_its_origin_url(tmp_path: Path) -> None:
+    dataset = _dataset()
+    dataset["resources"][0]["connections"][0]["source"] = "https://example.org/origin"
+    resource = _build(tmp_path, dataset).resources["prufstand-alpha"]
+    assert ([link.origin_url for link in resource.work_links], resource.alternatives) == (["https://example.org/origin"], [])
 
 
 def test_a_repeated_dataset_access_url_keeps_its_first_reading_and_the_others_as_alternatives(tmp_path: Path) -> None:
@@ -383,7 +404,8 @@ def test_origin_urls_already_held_elsewhere_are_kept_in_unmapped(tmp_path: Path)
     project = _build(tmp_path, dataset)
     assert project.unmapped["resources[R1].source"] == resource["source"]
     assert project.unmapped["resources[R1].connections[0].source"] == second_web
-    assert project.resources["prufstand-alpha"].alternatives == []
+    resource = project.resources["prufstand-alpha"]
+    assert (resource.origin_url, resource.work_links[0].origin_url, resource.alternatives) == (None, None, [])
 
 
 def test_a_pdf_named_by_two_works_is_reported_and_kept_for_both(tmp_path: Path) -> None:

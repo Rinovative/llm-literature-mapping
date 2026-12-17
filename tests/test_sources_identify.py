@@ -3,15 +3,26 @@
 Responsibilities:
   - Check one run over four works that takes every path: record DOI (with a contradicting PDF DOI), DOI from the PDF
     text, an accepted title search whose hit's DOI is looked up and a DOI unknown to OpenAlex found in Crossref
-  - Check the write policy on that run: empty and new fields filled, a differing title kept with an alternative, a key-year
-    mismatch reported; and that a second run changes no record and sends no request
+  - Check the write policy on that run: the source values taken on the first identification without alternatives,
+    `identified_from` set for OpenAlex and Crossref, the changed fields and a key-year mismatch reported; and that a
+    second run changes no record and sends no request
+  - Check that a first identification replaces every differing field (title, authors, year, date, open access and a DOI
+    alias) with the cleaned values of the answer to the DOI it stores, so a second run changes no record; that an empty
+    or blank source value keeps the record value; and that a later run with a differing source (a less precise date
+    too) changes no record and reports the difference as not applied
   - Check the citation edges: a new `cites` relation, none beside a typed relation to the same target, and a typed relation
-    without citation evidence reported; and the PDF identity `match` and `mismatch`
+    without citation evidence reported; and the PDF identity `match`
+  - Check the identity gate once per treatment: a filed PDF whose text was read decides (`match` applies the found work,
+    `mismatch` applies nothing, whatever the route); without one, the record DOI applies, a title search only when an
+    author surname agrees and the answer of the hit's DOI still passes the search rule (a shorter title or a distant
+    year does not); an unevidenced work keeps its record, gets no edge, is no citation target, and its reason and PDF
+    check are reported
+  - Check that a blank open-access URL is offered as None
   - Check the refusals: an ambiguous, a dissimilar and a distant-year title search and a hit whose DOI names another work;
-    a PDF DOI of a cited paper; a Crossref answer for another DOI; an identity conflict; a cache folder inside the project;
-    a network error and a failed report publication (`reports` a regular file, a failing write), which leave every
-    record unchanged
-  - Check that an OpenAlex DOI alias becomes an alternative and that a declared PDF that is not filed is reported missing
+    a PDF DOI of a cited paper; a Crossref answer for another DOI; an identity conflict, its source differences reported
+    as not applied; a cache folder inside the project; a network error and a failed report publication (`reports` a
+    regular file, a failing write), which leave every record unchanged
+  - Check that a declared PDF that is not filed is reported missing
 
 Design principles:
   - The project folder is written by `write_record` from small dictionaries and the PDFs are built in the test, so no
@@ -40,8 +51,10 @@ ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Network", "2021_Beta_Method", "2019_Gamm
 OPENALEX = "https://api.openalex.org/works"
 GAMMA_TITLE = "Gamma Model for Granular Flows"
 SEARCH = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': GAMMA_TITLE})}"
+BETA_SEARCH = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': 'Beta Method'})}"
+NO_AGREEMENT = "identity not evidenced: record title and authors do not match"
 SETTINGS = {
-    "schema_version": 1,
+    "schema_version": 2,
     "name": "demo",
     "title": "Demo",
     "language": "en",
@@ -113,7 +126,7 @@ def answers() -> dict[str, tuple[int, Any]]:
     delta = {"DOI": "10.1000/DELTA", "title": ["Delta Net"], "author": [{"given": "Di", "family": "Ng"}], "issued": {"date-parts": [[2022, 5]]}}
     return {
         f"{OPENALEX}/doi:10.1000/alpha": (200, alpha),
-        f"{OPENALEX}/doi:10.1000/beta": (200, oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": "https://doi.org/10.1000/beta"}),
+        f"{OPENALEX}/doi:10.1000/beta": (200, oa_work(2, "Beta Method", 2021, ("Cy Brown",), (1, 3)) | {"doi": "https://doi.org/10.1000/beta"}),
         SEARCH: (200, {"results": [oa_work(9, "Gamma Models of Something Else", 2019), gamma]}),
         f"{OPENALEX}/doi:10.1000/gamma": (200, gamma | {"authorships": [{"author": {"display_name": "Gil Grey"}}]}),
         "https://api.crossref.org/works/10.1000/delta": (200, {"message": delta}),
@@ -136,7 +149,11 @@ def _work(key: str, title: str, *, doi: str | None = None, pdf: str | None = Non
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
-    """Return a valid project with four works, PDFs for Alpha and Beta, and an empty cache folder beside it."""
+    """Return a valid project with four works and an empty cache folder beside it.
+
+    Each work has identity evidence: Alpha and Beta a PDF that names the title and an author, Gamma a record title and
+    author that confirm its title search, Delta its record DOI.
+    """
     folder = tmp_path / "project"
     for name in ("taxonomy", "works", "resources", "pdfs"):
         (folder / name).mkdir(parents=True)
@@ -146,20 +163,20 @@ def project(tmp_path: Path) -> Path:
         (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     pdfs = {
         ALPHA: _pdf(["The Alpha Network by A. Smith1 and B. Jones2, doi: 10.1000/other.", "Results."]),  # affiliation marks
-        BETA: _pdf(["Beta Method. Journal header, https://doi.org/10.1000/BETA.", "Nothing about the authors."]),
+        BETA: _pdf(["Beta Method by C. Brown. Journal header, https://doi.org/10.1000/BETA.", "Results."]),
     }
     hashes = {}
     for key, data in pdfs.items():
         (folder / "pdfs" / f"{key}.pdf").write_bytes(data)
         hashes[key] = hashlib.sha256(data).hexdigest()
     relations = [
-        {"role": "extends", "target": GAMMA, "detail": "d", "citing": LEGACY},
-        {"role": "uses", "target": DELTA, "detail": "d", "citing": LEGACY},
+        {"id": "r1", "role": "extends", "target": GAMMA, "detail": "d", "citing": LEGACY},
+        {"id": "r3", "role": "uses", "target": DELTA, "detail": "d", "citing": LEGACY},
     ]
     works = [
         _work(ALPHA, "Alpha Network", doi="10.1000/ALPHA", pdf=hashes[ALPHA], relations=relations),
         _work(BETA, "Beta Method", pdf=hashes[BETA]),
-        _work(GAMMA, GAMMA_TITLE) | {"metadata": {"title": GAMMA_TITLE, "citation_label": GAMMA, "year": 2019}},
+        _work(GAMMA, GAMMA_TITLE) | {"metadata": {"title": GAMMA_TITLE, "citation_label": GAMMA, "year": 2019, "authors": ["G. Grey"]}},
         _work(DELTA, "Delta Net", doi="https://doi.org/10.1000/delta"),
     ]
     for work in works:
@@ -183,29 +200,35 @@ def test_a_run_identifies_fills_links_checks_and_a_second_run_changes_nothing(pr
     }
     assert results[ALPHA].doi_contradiction == ("10.1000/alpha", "10.1000/other")
     assert results[ALPHA].key_year == 2020  # OpenAlex says 2021
-    assert results[ALPHA].differences == (identify.Difference("title", "Alpha Network", "The Alpha Network"),)
+    changes = {change.field: (change.record, change.source) for change in results[ALPHA].changes}
+    assert changes["title"] == ("Alpha Network", "The Alpha Network")
+    assert (changes["doi"], changes["year"]) == (("10.1000/ALPHA", "10.1000/alpha"), (None, 2021))
+    assert results[ALPHA].differences == ()
     assert results[ALPHA].new_edges == (BETA,)  # Gamma has a typed relation already, W99 is no work of the project
     assert results[ALPHA].unsupported == (("uses", DELTA),)  # Delta has no OpenAlex id, so no reference names it
-    assert (results[ALPHA].pdf, results[BETA].pdf and results[BETA].pdf.status) == (identify.PdfCheck("match", ""), "mismatch")
+    assert (results[ALPHA].pdf, results[BETA].pdf) == (identify.PdfCheck("match", ""), identify.PdfCheck("match", ""))
     loaded = store.load_project(project).works
     alpha = loaded[ALPHA].metadata
-    assert (alpha.title, alpha.doi, alpha.year, alpha.openalex_id) == ("Alpha Network", "10.1000/ALPHA", 2021, "W1")
+    assert (alpha.title, alpha.doi, alpha.year, alpha.openalex_id) == ("The Alpha Network", "10.1000/alpha", 2021, "W1")
     assert alpha.authors == ["Ada Smith", "Bo Jones"]
     assert alpha.open_access == schema.OpenAccess(is_oa=True, url="https://arxiv.org/pdf/1")
     source = schema.SourceRef(artifact="openalex", ref="W1")
-    note = "bibliographic source disagrees"
-    assert loaded[ALPHA].alternatives == [schema.Alternative(field="metadata.title", value="The Alpha Network", source=source, note=note)]
+    assert (alpha.identified_from, loaded[ALPHA].alternatives) == (source, [])
     cites = [relation for relation in loaded[ALPHA].relations if relation.role == "cites"]
-    assert [(relation.target, relation.detail, relation.citing) for relation in cites] == [
-        (BETA, "OpenAlex reference list", schema.Locator(status="unverified", source=source))
+    assert [(relation.id, relation.target, relation.detail, relation.citing) for relation in cites] == [
+        ("r4", BETA, "OpenAlex reference list", schema.Locator(status="unverified", source=source))  # after the largest taken id
     ]
+    assert [(relation.id, relation.target) for relation in loaded[BETA].relations] == [("r1", GAMMA), ("r2", ALPHA)]  # one run, two ids
     assert (loaded[BETA].metadata.doi, loaded[GAMMA].metadata.openalex_id) == ("10.1000/beta", "W3")
     assert (loaded[GAMMA].metadata.doi, loaded[GAMMA].metadata.authors) == ("10.1000/gamma", ["Gil Grey"])  # from the DOI answer
     delta = loaded[DELTA].metadata
     assert (delta.title, delta.year, delta.publication_date, delta.authors, delta.openalex_id) == ("Delta Net", 2022, "2022-05", ["Di Ng"], None)
+    assert delta.identified_from == schema.SourceRef(artifact="crossref", ref="10.1000/delta")
     text = report.path.read_text(encoding="utf-8")
     assert report.path == project / "reports" / "identify.md"
-    assert all(part in text for part in ("10.1000/other", "The Alpha Network", f"| {ALPHA} | {BETA} |", "mismatch"))
+    assert all(part in text for part in ("10.1000/other", f"| {ALPHA} | {BETA} |"))
+    assert text.partition("## PDF identity problems")[2] == "\n\nNone.\n"
+    assert f"| {ALPHA} | title | `'Alpha Network'` | `'The Alpha Network'` | openalex W1 |" in text.partition("## Changed fields")[2]
     assert set(report.changed) == {ALPHA, BETA, GAMMA, DELTA}
     before, calls = _records(project), len(api.calls)
     again = identify.identify_works(project, project.parent / "cache", env={}, transport=api)
@@ -232,15 +255,14 @@ def test_a_title_search_is_refused_unless_one_candidate_passes_and_its_doi_names
 
 
 def test_a_pdf_doi_of_a_cited_paper_falls_through_to_the_title_search(project: Path) -> None:
-    data = _pdf(["Beta Method. Abstract: we build on earlier work.", "References: An Earlier Cited Paper, doi 10.1000/cited."])
+    data = _pdf(["Beta Method by C. Brown. Abstract: we build on earlier work.", "References: An Earlier Cited Paper, doi 10.1000/cited."])
     (project / "pdfs" / f"{BETA}.pdf").write_bytes(data)
     record = _work(BETA, "Beta Method", pdf=hashlib.sha256(data).hexdigest())
     store.write_record(project / "works" / f"{BETA}.yaml", schema.Work.model_validate(record))
-    search = f"{OPENALEX}?{urllib.parse.urlencode({'per_page': '5', 'search': 'Beta Method'})}"
     api = FakeApi(
         {
             f"{OPENALEX}/doi:10.1000/cited": (200, oa_work(7, "An Earlier Cited Paper", 2010)),
-            search: (200, {"results": [oa_work(2, "Beta Method", 2021)]}),
+            BETA_SEARCH: (200, {"results": [oa_work(2, "Beta Method", 2021, ("Cy Brown",))]}),
         }
     )
     report = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api)
@@ -251,17 +273,151 @@ def test_a_pdf_doi_of_a_cited_paper_falls_through_to_the_title_search(project: P
     assert store.load_project(project).works[BETA].metadata.openalex_id == "W2"
 
 
-def test_an_openalex_doi_alias_becomes_an_alternative_listed_as_alias(project: Path) -> None:
-    alias = oa_work(1, "Alpha Network", 2020) | {"doi": "https://doi.org/10.1000/published"}
-    api = FakeApi({f"{OPENALEX}/doi:10.1000/alpha": (200, alias)})
-    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA], env={}, transport=api)
+def _set_metadata(project: Path, key: str, **fields: Any) -> None:  # noqa: ANN401 - metadata field values of any type
+    work = store.load_project(project).works[key]
+    store.write_record(project / "works" / f"{key}.yaml", work.model_copy(update={"metadata": work.metadata.model_copy(update=fields)}))
+
+
+def test_a_first_identification_replaces_every_differing_field_with_the_answer_of_the_doi_it_stores(project: Path) -> None:
+    _set_metadata(
+        project,
+        ALPHA,
+        title="Alpha  `Network`",  # a backtick in the value: the code span of the report takes a longer fence
+        authors=["A. Smith"],
+        year=2020,
+        publication_date="2020-01-15",
+        open_access=schema.OpenAccess(is_oa=False),
+        pdf=None,  # the answer's title and author are not in the PDF, so the record DOI is the identity evidence
+    )
+    name = "Ada\N{NO-BREAK SPACE}O\N{RIGHT SINGLE QUOTATION MARK}Smith"
+    alias = oa_work(1, "Mori--Zwanzig  <i>Alpha</i> Network", 2021, (name,)) | {"doi": "https://doi.org/10.1000/published"}
+    published = alias | {"referenced_works": ["https://openalex.org/W2"]}  # the answer of the stored DOI cites Beta
+    api = FakeApi(answers() | {f"{OPENALEX}/doi:10.1000/alpha": (200, alias), f"{OPENALEX}/doi:10.1000/published": (200, published)})
+    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA, BETA], env={}, transport=api)
     alpha = store.load_project(project).works[ALPHA]
-    assert (report.works[0].found and report.works[0].found.id, alpha.metadata.doi) == ("W1", "10.1000/ALPHA")
-    source = schema.SourceRef(artifact="openalex", ref="W1")
-    assert alpha.alternatives == [
-        schema.Alternative(field="metadata.doi", value="10.1000/published", source=source, note="bibliographic source disagrees")
-    ]
-    assert "| DOI alias | 10.1000/ALPHA | 10.1000/published |" in report.path.read_text(encoding="utf-8")
+    metadata = alpha.metadata
+    assert (metadata.title, metadata.authors, metadata.year, metadata.publication_date, metadata.doi) == (
+        "Mori\N{EN DASH}Zwanzig Alpha Network",
+        ["Ada O'Smith"],
+        2021,
+        "2021-03-01",
+        "10.1000/published",
+    )
+    assert metadata.open_access == schema.OpenAccess(is_oa=True, url="https://arxiv.org/pdf/1")
+    assert (metadata.identified_from, alpha.alternatives) == (schema.SourceRef(artifact="openalex", ref="W1"), [])
+    result = report.works[0]
+    assert result.new_edges == (BETA,)  # from the answer of the DOI the run stores, the request of the next run
+    changes = {change.field: (change.record, change.source) for change in result.changes}
+    assert (changes["authors"], changes["open_access"]) == (
+        (["A. Smith"], ["Ada O'Smith"]),
+        ({"is_oa": False, "url": None}, {"is_oa": True, "url": "https://arxiv.org/pdf/1"}),
+    )
+    assert {"title", "year", "publication_date", "doi"} <= changes.keys()
+    text = report.path.read_text(encoding="utf-8").partition("## Changed fields")[2]
+    assert f"| {ALPHA} | title | ``'Alpha\\x20\\x20`Network`'`` | `'Mori\N{EN DASH}Zwanzig Alpha Network'` | openalex W1 |" in text
+    before = _records(project)
+    again = identify.identify_works(project, project.parent / "cache", keys=[ALPHA, BETA], env={}, transport=api)
+    assert (_records(project), again.changed) == (before, ())
+
+
+def test_an_empty_source_value_keeps_the_record_value(project: Path) -> None:
+    _set_metadata(project, ALPHA, year=2020, publication_date="2020-05", authors=["A. Smith"], pdf=None)  # evidence: the record DOI
+    answer = oa_work(1, "Alpha Network", 2020) | {"publication_year": None, "publication_date": "  ", "doi": "https://doi.org/10.1000/alpha"}
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/alpha": (200, answer)})
+    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA], env={}, transport=api)
+    metadata = store.load_project(project).works[ALPHA].metadata
+    assert (metadata.year, metadata.publication_date, metadata.authors, metadata.openalex_id) == (2020, "2020-05", ["A. Smith"], "W1")
+    assert {"year", "publication_date", "authors"}.isdisjoint(change.field for change in report.works[0].changes)
+
+
+def test_a_blank_open_access_url_is_offered_as_none(project: Path) -> None:
+    answer = answers()[f"{OPENALEX}/doi:10.1000/alpha"][1] | {"open_access": {"is_oa": True, "oa_url": "  "}}
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/alpha": (200, answer)})
+    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA], env={}, transport=api)
+    assert store.load_project(project).works[ALPHA].metadata.open_access == schema.OpenAccess(is_oa=True, url=None)
+    assert identify.Difference("open_access", None, {"is_oa": True, "url": None}) in report.works[0].changes
+
+
+def test_a_later_run_changes_no_bibliographic_field_and_reports_the_source_difference(project: Path) -> None:
+    _set_metadata(project, ALPHA, pdf=None)  # the revised title is not in the PDF, so the record DOI is the identity evidence
+    identify.identify_works(project, project.parent / "cache", keys=[ALPHA], env={}, transport=FakeApi(answers()))
+    before = _records(project)
+    revised = answers()[f"{OPENALEX}/doi:10.1000/alpha"][1] | {"title": "The Alpha Network, Revised", "publication_date": "2021-03"}
+    (project.parent / "fresh").mkdir()  # a fresh cache, so the revised answer is read
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/alpha": (200, revised)})
+    report = identify.identify_works(project, project.parent / "fresh", keys=[ALPHA], env={}, transport=api)
+    assert (_records(project), report.changed, report.works[0].changes) == (before, (), ())
+    assert report.works[0].differences == (
+        identify.Difference("title", "The Alpha Network", "The Alpha Network, Revised"),
+        identify.Difference("publication_date", "2021-03-01", "2021-03"),  # another precision is a difference too
+    )
+    text = report.path.read_text(encoding="utf-8").partition("## Source differences (not applied)")[2]
+    assert f"| {ALPHA} | title | `'The Alpha Network'` | `'The Alpha Network, Revised'` | openalex W1 |" in text
+
+
+@pytest.mark.parametrize(
+    ("doi", "authors", "pages", "expected"),
+    [
+        (None, [], ["Beta Method by C. Brown."], ("title_search", "match", "")),
+        (None, ["C. Brown"], ["Beta Method, a journal header."], ("title_search", "mismatch", "identity not evidenced: mismatch")),
+        ("10.1000/beta", ["C. Brown"], ["Beta Method, a journal header."], ("record_doi", "mismatch", "identity not evidenced: mismatch")),
+        ("10.1000/beta", [], None, ("record_doi", None, "")),
+        (None, ["C. Brown"], None, ("title_search", None, "")),
+        (None, ["D. White"], None, ("title_search", None, NO_AGREEMENT)),
+        (None, [], [""], ("title_search", "no_text", NO_AGREEMENT)),
+    ],
+    ids=["pdf-match", "pdf-mismatch-title-search", "pdf-mismatch-record-doi", "record-doi", "record-agrees", "no-shared-surname", "no-text"],
+)
+def test_a_found_work_is_applied_only_with_identity_evidence(
+    project: Path, doi: str | None, authors: list[str], pages: list[str] | None, expected: tuple[str, str | None, str]
+) -> None:
+    pdf = None
+    if pages is not None:
+        data = _pdf(pages)
+        (project / "pdfs" / f"{BETA}.pdf").write_bytes(data)
+        pdf = schema.PdfFile(name=f"{BETA}.pdf", sha256=hashlib.sha256(data).hexdigest())
+    _set_metadata(project, BETA, doi=doi, authors=authors, pdf=pdf)
+    before = _records(project)[f"{BETA}.yaml"]
+    beta = oa_work(2, "Beta Method", 2021, ("Cy Brown",), (1,)) | {"doi": "https://doi.org/10.1000/beta"}  # cites Alpha
+    api = FakeApi(answers() | {f"{OPENALEX}/doi:10.1000/beta": (200, beta), BETA_SEARCH: (200, {"results": [beta]})})
+    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA, BETA], env={}, transport=api)
+    alpha, result = report.works  # Alpha, identified by its record DOI and a matching PDF, cites Beta (W2)
+    route, status, reason = expected
+    assert (result.route, result.pdf and result.pdf.status, result.reason) == (route, status, reason)
+    if not reason:
+        source = store.load_project(project).works[BETA].metadata.identified_from
+        assert (source, result.new_edges, alpha.new_edges) == (schema.SourceRef(artifact="openalex", ref="W2"), (ALPHA,), (BETA,))
+        return
+    # nothing applied: the record unchanged, no edge from or to the work, the reason and the PDF check reported
+    assert (result.found, result.new_edges, alpha.new_edges, _records(project)[f"{BETA}.yaml"]) == (None, (), (), before)
+    text = report.path.read_text(encoding="utf-8")
+    assert f"| {BETA} | {route} | {reason} |" in text.partition("## Unresolved works")[2]
+    assert status is None or f"| {BETA} | {status} |" in text.partition("## PDF identity problems")[2]
+
+
+def test_a_found_title_with_markup_is_compared_with_the_pdf_without_it(project: Path) -> None:
+    data = _pdf(["Beta Method by C. Brown."])
+    (project / "pdfs" / f"{BETA}.pdf").write_bytes(data)
+    _set_metadata(project, BETA, doi="10.1000/beta", authors=[], pdf=schema.PdfFile(name=f"{BETA}.pdf", sha256=hashlib.sha256(data).hexdigest()))
+    beta = oa_work(2, "<i>Beta</i> Method", 2021, ("Cy Brown",), (1,)) | {"doi": "https://doi.org/10.1000/beta"}
+    api = FakeApi(answers() | {f"{OPENALEX}/doi:10.1000/beta": (200, beta)})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api).works
+    assert (result.pdf and result.pdf.status, result.reason) == ("match", "")
+    assert store.load_project(project).works[BETA].metadata.title == "Beta Method"
+
+
+@pytest.mark.parametrize(
+    "follow_up",
+    [{"title": "Beta"}, {"publication_year": 1990, "publication_date": "1990-03-01"}],
+    ids=["shorter-title", "distant-year"],
+)
+def test_a_title_search_hit_is_applied_only_when_the_answer_of_its_doi_still_agrees(project: Path, follow_up: dict[str, Any]) -> None:
+    _set_metadata(project, BETA, year=2021, authors=["C. Brown"], pdf=None)  # no PDF: the record agreement is the only evidence
+    before = _records(project)
+    beta = oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": "https://doi.org/10.1000/beta"}
+    api = FakeApi({BETA_SEARCH: (200, {"results": [beta]}), f"{OPENALEX}/doi:10.1000/beta": (200, beta | follow_up)})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api).works
+    assert (result.route, result.found, result.reason, _records(project)) == ("title_search", None, NO_AGREEMENT, before)
 
 
 @pytest.mark.parametrize("message", [{}, {"DOI": "10.1000/other", "title": ["Delta Net"]}])
@@ -273,6 +429,18 @@ def test_a_crossref_answer_that_does_not_name_the_queried_doi_is_refused(project
     assert _records(project) == before
 
 
+def test_a_hit_without_identity_evidence_makes_no_other_work_ambiguous(project: Path) -> None:
+    _set_metadata(project, BETA, doi="10.1000/gamma")  # Beta's record DOI names Gamma's work W3, but Beta's PDF is Beta Method
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA, GAMMA], env={}, transport=FakeApi(answers()))
+    results = {result.key: result for result in report.works}
+    assert (results[BETA].found, results[BETA].pdf and results[BETA].pdf.status, results[BETA].reason) == (
+        None,
+        "mismatch",
+        "identity not evidenced: mismatch",
+    )
+    assert (results[GAMMA].found and results[GAMMA].found.id, results[GAMMA].reason) == ("W3", "")
+
+
 def test_a_stored_openalex_id_that_differs_from_the_found_one_is_a_conflict_without_edges_or_writes(project: Path) -> None:
     beta = store.load_project(project).works[BETA]
     store.write_record(
@@ -281,10 +449,17 @@ def test_a_stored_openalex_id_that_differs_from_the_found_one_is_a_conflict_with
     before = _records(project)[f"{BETA}.yaml"]
     report = identify.identify_works(project, project.parent / "cache", env={}, transport=FakeApi(answers()))
     results = {result.key: result for result in report.works}
-    assert (results[BETA].found, results[ALPHA].new_edges) == (None, ())  # Alpha's references W2 and W99 confirm no work
+    assert (results[BETA].found, results[BETA].pdf, results[ALPHA].new_edges) == (
+        None,
+        identify.PdfCheck("match", ""),  # the gate ran first: the PDF fits W2, yet the stored id W99 conflicts
+        (),  # Alpha's references W2 and W99 confirm no work
+    )
     assert re.fullmatch(r"identity conflict: .*W99.*W2", results[BETA].reason)
+    assert identify.Difference("openalex_id", "W99", "W2") in results[BETA].differences  # reported, not applied
     assert _records(project)[f"{BETA}.yaml"] == before
-    assert "identity conflict" in report.path.read_text(encoding="utf-8")
+    text = report.path.read_text(encoding="utf-8")
+    assert "identity conflict" in text
+    assert f"| {BETA} | openalex_id | `'W99'` | `'W2'` | openalex W2 |" in text.partition("## Source differences (not applied)")[2]
 
 
 def test_a_declared_pdf_that_is_not_filed_is_reported_missing_and_the_work_still_enriched(project: Path) -> None:

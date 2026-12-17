@@ -3,6 +3,7 @@
 Responsibilities:
   - Check one projected value per mapping class: direct work fields, rule-derived edges, PDF targets and matrix cells
     through the inverted columns, and sidecar values (date keys, method paths)
+  - Check that inheritance labels come from the relation's legacy position and sources from the sidecar, else `origin_url`
   - Check the target of an implementation without own target or filed PDF: the work's web page, or a refusal
   - Check the legend order: single codes in code-list order, then the combined codes of the cells, sorted
   - Check the D2 marker of statements and shown relation and resource texts for both project languages and its absence
@@ -54,10 +55,10 @@ def _locator(status: quotes.QuoteStatus = "unverified") -> schema.Locator:
     return schema.Locator(page=3, place="Sec. 2", status=status, source=source)
 
 
-def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, target: str, status: quotes.QuoteStatus) -> schema.Relation:
-    """Return a relation of the legacy kind at index 0 whose detail is `<role> it`."""
-    legacy = schema.RelationLegacy(kind=kind, index=0)
-    return schema.Relation(role=role, target=target, detail=f"{role} it", citing=_locator(status), legacy=legacy)
+def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, target: str, status: quotes.QuoteStatus, number: int) -> schema.Relation:
+    """Return relation `r<number>` of the legacy kind at index 0 whose detail is `<role> it`; an inheritance row names a source label."""
+    legacy = schema.RelationLegacy(kind=kind, index=0, from_label="Encoder" if kind == "inheritance" else None)
+    return schema.Relation(id=f"r{number}", role=role, target=target, detail=f"{role} it", citing=_locator(status), legacy=legacy)
 
 
 def _project(language: schema.Language = "de") -> store.Project:
@@ -69,7 +70,7 @@ def _project(language: schema.Language = "de") -> store.Project:
     )
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=1, refers=1)
     settings = schema.ProjectSettings(
-        schema_version=1, name="t", title="T", language=language, search_allowed=False, edge_type_weights=weights, matrix=matrix
+        schema_version=2, name="t", title="T", language=language, search_allowed=False, edge_type_weights=weights, matrix=matrix
     )
     taxonomy = store.Taxonomy(
         guiding_questions=(schema.GuidingQuestion(id="T1", name="Guide", task="Task", description="Guide text"),),
@@ -90,10 +91,10 @@ def _project(language: schema.Language = "de") -> store.Project:
         assignments=[schema.Assignment(block="A001", task="Task")],
     )
     relations = [  # one per shown relation text: unverified, verified, verified_normalized, unverified
-        _relation("edge", "cites", _KEYS[1], "unverified"),
-        _relation("additional_role", "compares", _KEYS[1], "verified"),
-        _relation("inheritance", "extends", _KEYS[1], "verified_normalized"),
-        _relation("component_use", "uses_block", "A001", "unverified"),
+        _relation("edge", "cites", _KEYS[1], "unverified", 1),
+        _relation("additional_role", "compares", _KEYS[1], "verified", 2),
+        _relation("inheritance", "extends", _KEYS[1], "verified_normalized", 3),
+        _relation("component_use", "uses_block", "A001", "unverified", 4),
     ]
     first = schema.Work(
         key=_KEYS[0],
@@ -113,11 +114,22 @@ def _project(language: schema.Language = "de") -> store.Project:
         display=schema.Display(title="Second label"),
     )
     links = [  # unverified, verified
-        schema.ResourceWorkLink(work=_KEYS[0], role="uses", reason="uses it", locator=_locator()),
-        schema.ResourceWorkLink(work=_KEYS[1], role="uses", reason="checked", locator=_locator("verified")),
+        schema.ResourceWorkLink(id="l1", work=_KEYS[0], role="uses", reason="uses it", locator=_locator()),
+        schema.ResourceWorkLink(
+            id="l2", work=_KEYS[1], role="uses", reason="checked", locator=_locator("verified"), origin_url="https://example.org/c"
+        ),
     ]
     described = schema.DescribedBy(work=_KEYS[0], reason="describes it", locator=_locator())
-    resource = schema.Resource(key="r1", legacy_id="R1", kind="dataset", name="Data", description="Data", described_by=described, work_links=links)
+    resource = schema.Resource(
+        key="r1",
+        legacy_id="R1",
+        kind="dataset",
+        name="Data",
+        description="Data",
+        origin_url="https://example.org/r",
+        described_by=described,
+        work_links=links,
+    )
     return store.Project(settings, taxonomy, {work.key: work for work in (first, second)}, {resource.key: resource})
 
 
@@ -138,6 +150,17 @@ def test_projection_maps_direct_rule_and_sidecar_values() -> None:
     assert papers["P1"]["dateKey"] == 20200100  # sidecar
     assert payloads.dataset["methodPaths"] == {"T1": [["M1", "A001"]]}
     assert payloads.cluster_atlas["groups"]["c1"]["size"] == 3
+
+
+def test_projection_reads_labels_and_sources_from_their_fields_with_the_sidecar_first() -> None:
+    data = _project_payloads(sidecar=_SIDECAR | {"resources[R1].connections[0].source": "https://example.org/sidecar"}).dataset
+    assert (data["inheritance"][0]["fromLabel"], data["inheritance"][0]["toLabel"]) == ("Encoder", None)
+    resource = data["resources"][0]
+    assert [resource["source"], *(connection.get("source") for connection in resource["connections"])] == [
+        "https://example.org/r",
+        "https://example.org/sidecar",
+        "https://example.org/c",
+    ]
 
 
 def test_legend_lists_single_codes_then_sorted_combined_codes() -> None:

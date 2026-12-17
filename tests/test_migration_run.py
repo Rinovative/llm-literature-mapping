@@ -35,7 +35,7 @@ from src.project import project_store as store
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate_legacy_project.py"
 _SETTINGS = {
-    "schema_version": 1,
+    "schema_version": 2,
     "name": "synthetic",
     "title": "Synthetic",
     "language": "en",

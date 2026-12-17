@@ -13,6 +13,9 @@ Design principles:
     entry of a table keyed by a work or implementation id that names no recorded one, a relation, hierarchy or
     connection row with an unknown or conflicting reference) goes whole into `unmapped`, and its issue names the key
   - Every statement enters `unverified` without quote; every locator and alternative names its legacy field path
+  - Relations, application evidence and resource-work links get their ids from `project_ids` in legacy order per work
+    or resource; legacy presentation values with a structured field (the component labels of an inheritance row, the
+    origin URL of a resource description or connection outside its links or the work's URL) go there, not into alternatives
   - Records are the validated schema models; data that cannot be mapped at all (a repeated paper, idea or resource id, a
     block name two blocks share, an unparsable citation label, a conservation key without matrix column, an unknown
     connection type or resource kind, a PDF path outside the root) raises ValueError, every other gap becomes an issue
@@ -51,6 +54,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import JsonValue
 
+from src.project import project_ids as ids
 from src.project import project_keys as keys
 from src.project import project_schema as schema
 from src.project import project_store as store
@@ -264,7 +268,6 @@ class _Mapper:
                 if legacy not in known[kind]:
                     self.drop("unknown-reference", f"{table}/{legacy}", f"names unknown {kind} {legacy}; not recorded", {f"{table}.{legacy}": value})
         self.relations: defaultdict[str, list[schema.Relation]] = defaultdict(list)
-        self.alternatives: defaultdict[str, list[schema.Alternative]] = defaultdict(list)
 
     def issue(self, kind: str, subject: str, detail: str) -> None:
         self.issues.append(MigrationIssue(kind, subject, detail))
@@ -347,6 +350,10 @@ class _Mapper:
         )
 
     # ------------------------------------------------------------ relations
+    def relation_id(self, paper: str) -> str:
+        """Return the next relation id of the work with the legacy id."""
+        return ids.next_id("relations", (relation.id for relation in self.relations[paper]))
+
     def paper_relation(self, edge: Mapping[str, Any], kind: schema.LegacyEdgeKind, name: str, position: int) -> None:
         """Record an edge or additional role on its citing work (`to`), targeting the cited work (`f`).
 
@@ -359,6 +366,7 @@ class _Mapper:
             return
         cited = _locator(ref, source.get("pg"), source.get("label")) if source.get("pg") or source.get("label") else None
         relation = schema.Relation(
+            id=self.relation_id(edge["to"]),
             role=edge["t"],
             target=self.names[edge["f"]].key,
             detail=edge["d"],
@@ -390,19 +398,25 @@ class _Mapper:
         citing, cited = row.get("citing") or owners.get("citing"), row.get("cited") or owners.get("cited")
         if not self.resolves(ref, kept, citing, cited) or citing is None or cited is None:  # resolves() already noted a None
             return
+        labelled = bool(row.get("fromLabel") or row.get("toLabel"))  # the component labels are kept only where the row names one
+        legacy = schema.RelationLegacy(
+            kind="inheritance",
+            index=index,
+            from_implementation=ends["cited"],
+            to_implementation=ends["citing"],
+            from_label=row.get("fromLabel") if labelled else None,
+            to_label=row.get("toLabel") if labelled else None,
+        )
         relation = schema.Relation(
+            id=self.relation_id(citing),
             role="adopts",
             target=self.names[cited].key,
             detail=row["detail"],
             citing=_locator(ref, row.get("page"), row.get("citingLabel")),
             cited=_locator(ref, row.get("sourcePage"), row.get("sourceLabel")),
-            legacy=schema.RelationLegacy(kind="inheritance", index=index, from_implementation=ends["cited"], to_implementation=ends["citing"]),
+            legacy=legacy,
         )
         self.relations[citing].append(relation)
-        if row.get("fromLabel") or row.get("toLabel"):
-            labels = {"from_label": row.get("fromLabel"), "to_label": row.get("toLabel")}
-            note = "component labels of an inheritance row without implementation ids"
-            self.alternatives[citing].append(_alternative("relations", labels, ref, note))
 
     def component_use(self, use: Mapping[str, Any], index: int) -> None:
         ref, kept = f"componentUses/{index}", {f"componentUses[{index}]": use}
@@ -413,6 +427,7 @@ class _Mapper:
         if not self.resolves(ref, kept, use["paper"]):
             return
         relation = schema.Relation(
+            id=self.relation_id(use["paper"]),
             role="uses_block",
             target=block,
             detail=use["how"],
@@ -540,7 +555,7 @@ class _Mapper:
         if labels is None:
             msg = f"work {legacy} has no paperLabels entry"
             raise ValueError(msg)
-        alternatives = list(self.alternatives[legacy])
+        alternatives: list[schema.Alternative] = []
         metadata = schema.Metadata(
             title=paper["title"],
             citation_label=paper["cite"],
@@ -562,8 +577,9 @@ class _Mapper:
         )
         claims = {field: _statement(labels.get(name), f"paperLabels/{legacy}/{name}") for name, field in _CLAIMS.items()}
         drum = self.data.get("drumEvidence", {}).get(legacy)
-        evidence = [
+        evidence = [  # the page holds at most one entry per work
             schema.ApplicationEvidence(
+                id=ids.next_id("application_evidence", ()),
                 role=drum["role"],
                 description=drum["description"],
                 locators=[_locator(f"drumEvidence/{legacy}", page) for page in drum.get("pages", [])],
@@ -593,9 +609,9 @@ class _Mapper:
                 self.issue("pdf-without-work", path.relative_to(self.pdf_root).as_posix(), "no work names this PDF")
 
     # ------------------------------------------------------------ resources
-    def work_links(self, row: Mapping[str, Any], ref: str, alternatives: list[schema.Alternative]) -> list[schema.ResourceWorkLink]:
-        """Map the connections; a source equal to the work's URL goes into `unmapped`, any other source becomes an alternative."""
-        links = []
+    def work_links(self, row: Mapping[str, Any], ref: str) -> list[schema.ResourceWorkLink]:
+        """Map the connections; a source equal to the work's URL goes into `unmapped`, any other source into `origin_url`."""
+        links: list[schema.ResourceWorkLink] = []
         for index, connection in enumerate(row.get("connections", [])):
             cref, path = f"{ref}/connections/{index}", f"resources[{row['id']}].connections[{index}]"
             role = _CONNECTION_ROLES.get(connection["type"])
@@ -604,15 +620,19 @@ class _Mapper:
                 raise ValueError(msg)
             if not self.resolves(cref, {path: connection}, connection["work"]):
                 continue
-            key = self.names[connection["work"]].key
-            locator = _locator(cref, connection.get("pg"))
-            links.append(schema.ResourceWorkLink(work=key, role=role, reason=connection.get("reason") or "", locator=locator))
-            origin = connection.get("source")
-            if origin and origin == self.web[connection["work"]]:
+            origin = _text(connection.get("source"))
+            if origin is not None and origin == self.web[connection["work"]]:
                 self.unmapped[f"{path}.source"] = origin
-            elif origin:
-                note = "origin URL of the connection, not the work's URL"
-                alternatives.append(_alternative("work_links", {"work": key, "source": origin}, cref, note))
+                origin = None
+            link = schema.ResourceWorkLink(
+                id=ids.next_id("work_links", (link.id for link in links)),
+                work=self.names[connection["work"]].key,
+                role=role,
+                reason=connection.get("reason") or "",
+                locator=_locator(cref, connection.get("pg")),
+                origin_url=origin,
+            )
+            links.append(link)
         return links
 
     def resource(self, row: Mapping[str, Any], key: str) -> schema.Resource:
@@ -621,18 +641,16 @@ class _Mapper:
         if kind is None:
             msg = f"{ref}: unknown resource kind {row['kind']!r}"
             raise ValueError(msg)
-        alternatives: list[schema.Alternative] = []
         links = [_link(link) for link in row.get("links", [])]
-        if row.get("source") in {link.url for link in links}:  # the designated link of the description
+        among_links = row.get("source") in {link.url for link in links}  # the designated link of the description
+        if among_links:
             self.unmapped[f"{path}.source"] = row["source"]
-        elif row.get("source"):
-            alternatives.append(_alternative("links", row["source"], f"{ref}/source", "origin URL of the description, not among the links"))
         described_by = None
         describing = {f"{path}.{name}": row[name] for name in ("work", "workReason", "pg") if name in row}
         if row.get("work") and self.resolves(ref, describing, row["work"]):
             locator = _locator(ref, row.get("pg"))
             described_by = schema.DescribedBy(work=self.names[row["work"]].key, reason=row.get("workReason") or "", locator=locator)
-        work_links = self.work_links(row, ref, alternatives)
+        work_links = self.work_links(row, ref)
         return schema.Resource(
             key=key,
             legacy_id=row["id"],
@@ -645,10 +663,10 @@ class _Mapper:
             citation=_text(row.get("cite")),
             tags=list(row.get("tags", [])),
             links=links,
+            origin_url=None if among_links else _text(row.get("source")),
             access_note=_text(row.get("accessNote")),
             described_by=described_by,
             work_links=work_links,
-            alternatives=alternatives,
         )
 
     def resources(self) -> dict[str, schema.Resource]:

@@ -2,8 +2,11 @@
 
 Responsibilities:
   - Check locator completeness (blank place and quote included), closed vocabularies, required fields, key,
-    implementation-id and OpenAlex-id patterns, field paths and their resolution on the owning record (`resolve_field` included), PDF
-    names, matrix code lists, the column labels and cell locators of a work, edge-type weights and the schema version
+    implementation-id and OpenAlex-id patterns, field paths and their resolution on the owning record (`resolve_field`
+    included, a malformed path refused before resolving), PDF names, matrix code lists, the column labels, cell locators
+    and supporting quotes of a work, edge-type weights and the schema version (version 1 refused with its message)
+  - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
+    per path, outcome vocabulary, digest and binding patterns) and that audit entries need not resolve
   - Check that no model coerces types, accepts unknown fields or holds a non-finite number
 
 Design principles:
@@ -30,11 +33,11 @@ def locator_data(status: str = "unverified", **fields: object) -> dict[str, Any]
 
 
 def settings_data() -> dict[str, Any]:
-    return {"schema_version": 1, "name": "demo", "title": "Demo", "language": "en", "search_allowed": False, "edge_type_weights": dict(WEIGHTS)}
+    return {"schema_version": 2, "name": "demo", "title": "Demo", "language": "en", "search_allowed": False, "edge_type_weights": dict(WEIGHTS)}
 
 
 def work_data() -> dict[str, Any]:
-    relation = {"role": "extends", "target": "2021_Beta_Method", "detail": "d", "citing": locator_data()}
+    relation = {"id": "r1", "role": "extends", "target": "2021_Beta_Method", "detail": "d", "citing": locator_data()}
     implementation = {"legacy_id": "I1", "name": "N", "question": "Q", "task": "T", "how": {"text": "h", "locator": locator_data()}}
     return {
         "key": KEY,
@@ -132,7 +135,7 @@ def test_locator_keeps_its_strings_as_given() -> None:
         (schema.Work, work_data, ("relations", 0, "role"), "cited"),
         (schema.Work, work_data, ("relations", 0, "legacy"), {"kind": "dump"}),
         (schema.Resource, resource_data, ("kind",), "model"),
-        (schema.Resource, resource_data, ("work_links",), [{"work": "w", "role": "cites", "reason": "", "locator": locator_data()}]),
+        (schema.Resource, resource_data, ("work_links",), [{"id": "l1", "work": "w", "role": "cites", "reason": "", "locator": locator_data()}]),
     ],
 )
 def test_closed_vocabularies_refuse_other_values(
@@ -166,8 +169,8 @@ def test_required_fields_must_be_present(model: type[BaseModel], make: Callable[
         (schema.ProjectSettings, settings_data, ("search_allowed",), "no"),
         (schema.ProjectSettings, settings_data, ("edge_type_weights", "cites"), "1"),
         (schema.ProjectSettings, settings_data, ("schema_version",), True),
-        (schema.ProjectSettings, settings_data, ("schema_version",), 1.0),
-        (schema.ProjectSettings, settings_data, ("schema_version",), 2),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 2.0),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 3),
         (schema.Resource, resource_data, ("year",), True),
         (schema.Work, work_data, ("surprise",), 1),
         (schema.Locator, locator_data, ("source", "surprise"), 1),
@@ -275,7 +278,7 @@ def test_implementation_id_refuses_what_a_field_path_cannot_select() -> None:
 
 
 def test_alternative_paths_must_resolve_on_their_work() -> None:
-    resolving = ["metadata.title", "implementations[I1].how.locator.page", "matrix.cells.mass", "relations", "claims.result"]
+    resolving = ["metadata.title", "implementations[I1].how.locator.page", "matrix.cells.mass", "relations[r1].detail", "claims.result"]
     unresolved = ["metadata.titel", "metadata.title[x]", "implementations[I9].how", "relations[x]", "matrix.cells.volume", "claims.result.text"]
     data = work_data() | {"alternatives": [alternative_data(field) for field in resolving]}
     assert len(schema.Work.model_validate(data).alternatives) == len(resolving)
@@ -290,8 +293,106 @@ def test_resolve_field_returns_the_value_or_says_why_the_path_names_nothing() ->
     work = schema.Work.model_validate(work_data())
     assert schema.resolve_field(work, "implementations[I1].how.text") == "h"
     assert schema.resolve_field(work, "matrix.cells.mass") is None
-    with pytest.raises(LookupError, match=r"^'implementations' holds no item with legacy_id 'I9'$"):
+    assert schema.resolve_field(work, "relations[r1].detail") == "d"
+    with pytest.raises(LookupError, match=r"^'implementations' holds no item with legacy_id or id 'I9'$"):
         schema.resolve_field(work, "implementations[I9].how")
+
+
+@pytest.mark.parametrize("path", ["relations[]", "metadata.title]"])
+def test_resolve_field_refuses_a_malformed_path_before_resolving(path: str) -> None:
+    with pytest.raises(LookupError, match="is no field path"):
+        schema.resolve_field(schema.Work.model_validate(work_data()), path)
+
+
+def test_schema_version_1_is_refused_with_a_message_that_names_it() -> None:
+    with pytest.raises(ValidationError, match="schema_version 1 is the format before checks and audit; migrate the legacy project again"):
+        schema.ProjectSettings.model_validate(with_value(settings_data, ("schema_version",), 1))
+
+
+@pytest.mark.parametrize(
+    ("list_name", "prefix", "item", "other_prefix"),
+    [
+        ("relations", "r", {"role": "cites", "target": "t", "detail": "d", "citing": locator_data()}, "e1"),
+        ("application_evidence", "e", {"role": "r", "description": "d"}, "r1"),
+    ],
+)
+def test_work_list_ids_follow_their_pattern_and_are_unique(list_name: str, prefix: str, item: dict[str, Any], other_prefix: str) -> None:
+    first = item | {"id": f"{prefix}1"}
+    assert schema.Work.model_validate(work_data() | {list_name: [first, item | {"id": f"{prefix}{'9' * 9}"}]})
+    for bad in (f"{prefix}0", other_prefix, f"{prefix}1{'0' * 9}"):  # the number has at most nine digits
+        with pytest.raises(ValidationError, match=rf"{list_name}\.0\.id"):
+            schema.Work.model_validate(work_data() | {list_name: [item | {"id": bad}]})
+    with pytest.raises(ValidationError) as caught:
+        schema.Work.model_validate(work_data() | {list_name: [first, first, first]})
+    assert [error["loc"] for error in caught.value.errors()] == [(list_name, 1, "id"), (list_name, 2, "id")]
+
+
+def test_resource_work_link_ids_follow_their_pattern_and_are_unique() -> None:
+    link = {"id": "l1", "work": "w", "role": "uses", "reason": "", "locator": locator_data()}
+    assert schema.Resource.model_validate(resource_data() | {"work_links": [link, link | {"id": f"l{'9' * 9}"}]})
+    for bad in ("l0", "r1", f"l1{'0' * 9}"):
+        with pytest.raises(ValidationError, match=r"work_links\.0\.id"):
+            schema.Resource.model_validate(resource_data() | {"work_links": [link | {"id": bad}]})
+    with pytest.raises(ValidationError) as caught:
+        schema.Resource.model_validate(resource_data() | {"work_links": [link, link]})
+    assert [error["loc"] for error in caught.value.errors()] == [("work_links", 1, "id")]
+
+
+def test_supporting_quotes_of_a_matrix_cell_need_a_held_cell() -> None:
+    supporting = {"mass": [locator_data()]}
+    assert schema.Work.model_validate(with_value(work_data, ("matrix", "supporting"), supporting)).matrix.supporting["mass"]
+    with pytest.raises(ValidationError) as caught:
+        schema.Work.model_validate(with_value(work_data, ("matrix", "supporting"), supporting | {"volume": [], "energy": []}))
+    assert [error["loc"] for error in caught.value.errors()] == [("matrix", "supporting", "volume"), ("matrix", "supporting", "energy")]
+
+
+def check_data(field: str) -> dict[str, Any]:
+    binding = {"pdf_sha256": "a" * 64, "pages_sha256": "b" * 64, "extractor": "text-range/1"}
+    return {"field": field, "outcome": "confirmed", "digest": "c" * 64, "evidence": binding, "worker": "w", "checker": "c", "run": "run1"}
+
+
+def test_checks_must_resolve_and_name_each_path_once() -> None:
+    checks = [check_data("relations[r1]"), check_data("implementations")]
+    assert len(schema.Work.model_validate(work_data() | {"checks": checks}).checks) == 2
+    with pytest.raises(ValidationError) as caught:
+        schema.Work.model_validate(work_data() | {"checks": [*checks, check_data("relations[r2]"), check_data("implementations")]})
+    assert [error["loc"] for error in caught.value.errors()] == [("checks", 2, "field"), ("checks", 3, "field")]
+    with pytest.raises(ValidationError, match="does not resolve"):
+        schema.Resource.model_validate(resource_data() | {"checks": [check_data("work_links[l1]")]})
+    with pytest.raises(ValidationError, match="listed before"):
+        schema.Resource.model_validate(resource_data() | {"checks": [check_data("description"), check_data("description")]})
+
+
+@pytest.mark.parametrize(
+    ("path", "bad"),
+    [
+        (("field",), "relations[]"),
+        (("outcome",), "rejected"),
+        (("digest",), "C" * 64),
+        (("evidence", "pdf_sha256"), "a" * 63),
+        (("evidence", "pages_sha256"), "b" * 65),
+        (("evidence", "extractor"), ""),
+    ],
+)
+def test_a_check_needs_a_known_outcome_lowercase_sha256_digests_and_an_extractor(path: tuple[str, ...], bad: str) -> None:
+    with pytest.raises(ValidationError):
+        schema.Check.model_validate(with_value(lambda: check_data("relations"), path, bad))
+
+
+def test_audit_entries_are_history_that_need_not_resolve() -> None:
+    entry = {
+        "run": "run1",
+        "field": "relations[r7].detail",
+        "action": "removed",
+        "previous": {"detail": "gone"},
+        "readings": [alternative_data("relations[r7].detail", "x")],
+        "reason": "not in the paper",
+        "decided_by": "arbiter",
+    }
+    assert schema.Work.model_validate(work_data() | {"audit": [entry]}).audit[0].readings[0].field == "relations[r7].detail"
+    for bad in ({"action": "kept"}, {"field": "relations[r7].detail]"}):
+        with pytest.raises(ValidationError):
+            schema.Work.model_validate(work_data() | {"audit": [entry | bad]})
 
 
 def test_alternative_paths_must_resolve_on_their_resource() -> None:

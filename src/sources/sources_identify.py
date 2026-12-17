@@ -3,7 +3,11 @@
 Responsibilities:
   - Identify each chosen work by its record DOI, else by the first DOI on the first two pages of its filed PDF, else by an
     OpenAlex title search; a DOI that OpenAlex does not know (404) is looked up in Crossref
-  - Fill new and empty metadata fields from the identified source and keep every disagreeing value as an alternative
+  - Apply a found work (fields, `identified_from`, `cites` relations) only with evidence of its identity, decided after
+    the PDF check; without it the work stays unresolved with the reason and its record unchanged
+  - On a work's first identification, take the bibliographic fields from the identified source, title and author names
+    typographically cleaned (sources_typography), and record the source in `metadata.identified_from`; on later runs
+    only report where the source differs
   - Add a `cites` relation for every work of the run in the OpenAlex reference list that has no relation from the work yet
   - Check that the first two pages of the filed PDF name the identified title and an author, and report a declared PDF
     that is not filed
@@ -14,32 +18,44 @@ Design principles:
     differs from its record, an invalid changed work, a refused answer or a network error stops the run with every record
     unchanged and no report published; the report is published before the first record is written, so a failed
     publication changes no record either
-  - Nothing existing is overwritten: the canonical value stays, the source's value becomes an alternative on
-    `metadata.<field>` with the source and the note "bibliographic source disagrees"; the key never changes; a DOI that
-    OpenAlex answers for the record DOI is such an alternative, reported as a DOI alias
-  - Idempotent: an alternative or relation that exists is not added again, and a title-search hit with a DOI is merged as
-    the answer of that DOI's lookup, the request the next run makes; so a second run on the result changes no record
-  - A title-search candidate counts only when it is the one candidate with a title similarity of at least 95 and a year
-    within one of the record's, and its DOI, if any, resolves to it; a DOI from the PDF that contradicts the record DOI is
-    reported, the record DOI used
+  - The identified source is canonical, once: on the first identification (`identified_from` None) every source value
+    of title, authors, year, publication date, DOI (an OpenAlex DOI alias of the record DOI included), OpenAlex id and
+    open access (a blank URL as None) that is neither empty nor blank replaces the record's value, without alternatives,
+    and each change is reported; once `identified_from` is set, these fields never change and source differences are
+    reported as not applied; the key never changes
+  - Identity evidence, per found work: a filed PDF whose text was read decides alone, `match` is evidence and `mismatch`
+    is not, whatever the route; without one, the record's own DOI is evidence, and a title search is when the answer
+    that is merged (after its DOI follow-up) still passes the title-search rule below against the record and one of the
+    record's author surnames is one of the found work's (a record without authors gives none); nothing else counts
+  - Idempotent: a relation that exists is not added again, and an OpenAlex answer that carries another DOI than the one
+    queried (an alias, or the DOI of a title-search hit) counts only when OpenAlex answers that DOI with the same work
+    and DOI, and that answer, the request the next run makes, is the one merged; so a second run on the result changes
+    no record
+  - A title-search candidate counts only when it is the one candidate with a title similarity of at least 95 (its title
+    cleaned) and a year within one of the record's; a DOI from the PDF that contradicts the record DOI is reported, the
+    record DOI used
   - A DOI from the PDF counts only when its work's title is in the PDF's own title block (page 1 before "Abstract", else
     its first 1,500 characters), so a cited paper on the first pages does not count; otherwise it is reported as rejected
     and the title search decides
   - Identities are unambiguous or left unresolved: a work whose stored OpenAlex id differs from the one found is an
-    identity conflict, and a work whose found id another work holds or was identified with is unresolved too; only the
-    works identified in this run with an unambiguous id are citation targets
+    identity conflict, and a work whose found id another work holds or was identified with is unresolved too; only hits
+    with identity evidence take part (the gate runs first), so a wrong hit never blocks the right work; the source
+    differences of both are reported as not applied; only the works identified in this run with an unambiguous id and
+    identity evidence are citation targets
   - The report is regenerated on every run, in English and without timestamps
 
 This module does NOT:
-  - Decide between disagreeing values, download PDFs, touch resources or remove relations
+  - Change keys, download PDFs, touch resources or remove relations
 
 Notes:
   Cache folder (outside the project folder):
     `<cache>/api.openalex.org/` and `<cache>/api.crossref.org/` hold the answers (sources_http), `<cache>/pages/` the page
     texts of the PDFs (evidence.text).
-  Normalisation:
-    a title is compared in lower case after Unicode NFKC and whitespace collapse, a DOI by `normalize_doi`; a publication
-    date agrees with another that it starts (`2021-05` and `2021-05-03`).
+  Comparison:
+    a title is matched (title search, PDF check) in lower case after Unicode NFKC and whitespace collapse, a DOI by
+    `normalize_doi`; a record field is compared exactly with the cleaned source value, so `2021-05` and `2021-05-03`
+    differ, and the report shows both values as Python's `repr` writes them, with every space beside another space
+    escaped too, in a Markdown code span, so a difference in whitespace, an HTML entity or markup stays visible.
 
 """
 
@@ -55,12 +71,14 @@ from typing import Any, Literal
 from rapidfuzz import fuzz
 
 from src import common, evidence
+from src.project import project_ids  # concrete modules: `project` is the name of the project folder
 from src.project import project_schema as schema
 from src.project import project_store as store
 
 from . import sources_crossref as crossref
 from . import sources_http as http
 from . import sources_openalex as openalex
+from . import sources_typography as typography
 
 Route = Literal["record_doi", "pdf_doi", "title_search"]
 PdfStatus = Literal["match", "mismatch", "no_text", "not_identified", "missing"]
@@ -71,18 +89,18 @@ TEXT_PAGES = 2
 _TITLE_BLOCK = 1500  # characters of page 1 that stand for its title block when the page has no "Abstract"
 _DOI_IN_TEXT = re.compile(r"10\.\d{4,9}/\S+")
 _DOI_TRAILING = ".,;:)]}>'\""
-_DISAGREES = "bibliographic source disagrees"
 _PDF_DOI_REJECTED = "PDF DOI rejected: title not in the title block of page 1"
 _PDF_DOI_UNKNOWN = "PDF DOI rejected: unknown to OpenAlex and Crossref"
 _EDGE_DETAIL = "OpenAlex reference list"
 _TYPED = frozenset({"extends", "uses", "compares", "adopts"})
 _REPORT = Path("reports") / "identify.md"
 _TEXT_HEAD = 120  # characters of the PDF text a mismatch shows
+_SPACE_RUN = re.compile(r" (?= )|(?<= ) ")  # a space beside another space, which a rendered table would collapse
 
 
 @dataclass(frozen=True, slots=True)
 class Difference:
-    """A metadata field whose canonical value differs from the source's value."""
+    """A metadata field whose record value differs from the source's value: changed to it, or a difference not applied."""
 
     field: str
     record: object
@@ -115,15 +133,19 @@ class WorkResult:
         The record DOI (used) and the DOI on the first PDF pages that contradicts it.
     pdf_doi_rejected : tuple[str, str] | None
         A DOI from the PDF that was not taken, with the note why; the identification went on with the title search.
+    ambiguous : openalex.SourceWork | None
+        The answer left unresolved because its OpenAlex identity is ambiguous; kept only to report its differences.
+    changes : tuple[Difference, ...]
+        Fields this run's first identification changed, the record value before and the source value after.
     differences : tuple[Difference, ...]
-        Canonical values the source disagrees with.
+        Fields whose source value differs, not applied: of a work identified earlier, or of the `ambiguous` answer.
     key_year : int | None
         The year of the key when the source year differs from it.
     new_edges : tuple[str, ...]
         Targets of the `cites` relations this run adds.
     unsupported : tuple[tuple[str, str], ...]
-        Typed relations (role, target) whose target is no work of the OpenAlex reference list identified unambiguously in
-        this run.
+        Typed relations (role, target) whose target is no work of the OpenAlex reference list identified unambiguously and
+        with identity evidence in this run.
     pdf : PdfCheck | None
         PDF identity, `missing` for a declared PDF that is not filed; None when the record names no PDF.
 
@@ -135,6 +157,8 @@ class WorkResult:
     reason: str
     doi_contradiction: tuple[str, str] | None = None
     pdf_doi_rejected: tuple[str, str] | None = None
+    ambiguous: openalex.SourceWork | None = None
+    changes: tuple[Difference, ...] = ()
     differences: tuple[Difference, ...] = ()
     key_year: int | None = None
     new_edges: tuple[str, ...] = ()
@@ -189,14 +213,22 @@ def _pdf_doi(texts: Sequence[str]) -> str | None:
     return openalex.normalize_doi(found.group().rstrip(_DOI_TRAILING)) if found else None
 
 
+def _title_ratio(found: openalex.SourceWork, title: str) -> float:
+    """Return the `ratio` of the found work's cleaned and normalised title against the normalised record title."""
+    return fuzz.ratio(_norm(typography.clean_title(found.title or "")), _norm(title))
+
+
+def _agrees(found: openalex.SourceWork, title: str, year: int | None) -> bool:
+    """Return whether the found work passes the title-search rule: title ratio of `TITLE_SIMILARITY` and year within `YEAR_TOLERANCE`."""
+    year_fits = year is None or (found.year is not None and abs(found.year - year) <= YEAR_TOLERANCE)
+    return _title_ratio(found, title) >= TITLE_SIMILARITY and year_fits
+
+
 def _search(client: http.JsonClient, title: str, year: int | None) -> tuple[openalex.SourceWork | None, str]:
     """Return the one title-search candidate that passes, or None with the reason."""
-    scored = [(fuzz.ratio(_norm(title), _norm(candidate.title or "")), candidate) for candidate in openalex.search_title(client, title)]
-    passing = [
-        candidate
-        for score, candidate in scored
-        if score >= TITLE_SIMILARITY and (year is None or (candidate.year is not None and abs(candidate.year - year) <= YEAR_TOLERANCE))
-    ]
+    candidates = openalex.search_title(client, title)
+    scored = [(_title_ratio(candidate, title), candidate) for candidate in candidates]
+    passing = [candidate for candidate in candidates if _agrees(candidate, title, year)]
     if len(passing) == 1:
         return passing[0], ""
     if passing:
@@ -213,13 +245,28 @@ def _title_block(texts: Sequence[str]) -> str:
 
 
 def _title_score(found: openalex.SourceWork, text: str) -> float:
-    """Return the `partial_ratio` of the found work's normalised title against the normalised text."""
-    return fuzz.partial_ratio(_norm(found.title or ""), _norm(text))
+    """Return the `partial_ratio` of the found work's cleaned and normalised title against the normalised text."""
+    return fuzz.partial_ratio(_norm(typography.clean_title(found.title or "")), _norm(text))  # markup is no title text
 
 
 def _by_doi(client: http.JsonClient, doi: str) -> openalex.SourceWork | None:
     """Return the work of the DOI from OpenAlex, else from Crossref, else None."""
     return openalex.work_by_doi(client, doi) or crossref.work_by_doi(client, doi)
+
+
+def _own_doi(client: http.JsonClient, found: openalex.SourceWork, queried: str | None) -> tuple[openalex.SourceWork | None, str]:
+    """Return the answer of the found work's own DOI, the request of the next run once the merge stores it, or None with the reason.
+
+    A found DOI that is the queried one, or none, needs no lookup; any other counts only when OpenAlex answers it with the
+    same work and DOI.
+    """
+    if not found.doi or found.doi == queried:
+        return found, ""
+    resolved = openalex.work_by_doi(client, found.doi)
+    if resolved is not None and (resolved.id, resolved.doi) == (found.id, found.doi):
+        return resolved, ""
+    shown = f"{resolved.id} (DOI {resolved.doi or 'none'})" if resolved else "no work"
+    return None, f"{found.id} carries DOI {found.doi}, which OpenAlex resolves to {shown}"
 
 
 def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] | None) -> WorkResult:
@@ -229,64 +276,57 @@ def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] |
     if record_doi:
         found = _by_doi(client, record_doi)
         contradiction = (record_doi, pdf_doi) if pdf_doi and pdf_doi != record_doi else None
-        return WorkResult(work.key, "record_doi", found, "" if found else f"DOI {record_doi} is unknown to OpenAlex and Crossref", contradiction)
+        found, reason = _own_doi(client, found, record_doi) if found else (None, f"DOI {record_doi} is unknown to OpenAlex and Crossref")
+        return WorkResult(work.key, "record_doi", found, reason, contradiction)
     rejected = None
     if pdf_doi and texts:
         found = _by_doi(client, pdf_doi)
         if found is not None and _title_score(found, _title_block(texts)) >= PDF_TITLE_SIMILARITY:
-            return WorkResult(work.key, "pdf_doi", found, "")
+            found, reason = _own_doi(client, found, pdf_doi)
+            return WorkResult(work.key, "pdf_doi", found, reason)
         rejected = (pdf_doi, _PDF_DOI_REJECTED if found else _PDF_DOI_UNKNOWN)
     if not work.metadata.title.strip():
         return WorkResult(work.key, None, None, "no DOI and no title", pdf_doi_rejected=rejected)
     found, reason = _search(client, work.metadata.title, work.metadata.year)
-    if found is not None and found.doi:  # the merge fills this DOI and the next run looks it up, so that answer decides now
-        resolved = openalex.work_by_doi(client, found.doi)
-        if resolved is None or resolved.id != found.id:
-            reason = f"title search: {found.id} carries DOI {found.doi}, which OpenAlex resolves to {resolved.id if resolved else 'no work'}"
-            return WorkResult(work.key, "title_search", None, reason, pdf_doi_rejected=rejected)
-        found = resolved
+    if found is not None:
+        found, reason = _own_doi(client, found, None)
+        reason = reason and f"title search: {reason}"
     return WorkResult(work.key, "title_search", found, reason, pdf_doi_rejected=rejected)
 
 
-def _agree(name: str, current: Any, offered: Any) -> bool:  # noqa: ANN401 - JSON values of a metadata field
-    """Return whether a canonical value and a source value agree after the field's normalisation."""
-    if name == "title":
-        return _norm(current) == _norm(offered)
-    if name == "doi":
-        return openalex.normalize_doi(current) == openalex.normalize_doi(offered)
-    if name == "authors":
-        return [_norm(author) for author in current] == [_norm(author) for author in offered]
-    if name == "publication_date":
-        return current == offered or offered.startswith(f"{current}-") or current.startswith(f"{offered}-")
-    return bool(current == offered)
+def _differences(metadata: Mapping[str, Any], found: openalex.SourceWork) -> list[Difference]:
+    """Return the bibliographic fields whose JSON record value is not exactly the source's cleaned value.
 
-
-def _merge(data: dict[str, Any], found: openalex.SourceWork) -> list[Difference]:
-    """Fill the new and empty metadata fields of the work's JSON data and add an alternative for each disagreeing one."""
-    metadata = data["metadata"]
-    source = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "").model_dump(mode="json")
+    Title and author names are cleaned (sources_typography), the date and the open-access URL stripped, a blank URL offered as
+    None beside the `is_oa` flag; an empty or blank source value never counts.
+    """
+    access = found.open_access
     offered = {
-        "title": found.title,
-        "authors": list(found.authors),
+        "title": typography.clean_title(found.title or ""),
+        "authors": [name for name in map(typography.clean_name, found.authors) if name],
         "year": found.year,
-        "publication_date": found.publication_date,
+        "publication_date": (found.publication_date or "").strip(),
         "doi": found.doi,
         "openalex_id": found.id,
-        "open_access": found.open_access.model_dump(mode="json") if found.open_access else None,
+        "open_access": access.model_dump(mode="json") | {"url": (access.url or "").strip() or None} if access else None,
     }
-    differences: list[Difference] = []
-    for name, value in offered.items():
-        current = metadata[name]
-        if value in (None, [], ""):
-            continue
-        if current in (None, []) or (isinstance(current, str) and not current.strip()):
-            metadata[name] = value
-        elif not _agree(name, current, value):
-            differences.append(Difference(name, current, value))
-            alternative = {"field": f"metadata.{name}", "value": value, "source": source, "note": _DISAGREES}
-            if alternative not in data["alternatives"]:
-                data["alternatives"].append(alternative)
-    return differences
+    return [Difference(name, metadata[name], value) for name, value in offered.items() if value not in (None, [], "") and metadata[name] != value]
+
+
+def _merge(data: dict[str, Any], found: openalex.SourceWork) -> tuple[list[Difference], list[Difference]]:
+    """Return the changes and the differences not applied; a first identification sets the differing source values in the JSON data."""
+    metadata = data["metadata"]
+    differences = _differences(metadata, found)
+    if metadata["identified_from"] is not None:
+        return [], differences
+    metadata.update({difference.field: difference.source for difference in differences})
+    metadata["identified_from"] = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "").model_dump(mode="json")
+    return differences, []
+
+
+def _surnames(names: Sequence[str]) -> list[str]:
+    """Return the last word of each name that is not blank, normalised."""
+    return [_norm(name).split()[-1] for name in names if _norm(name)]
 
 
 def _check_pdf(work: schema.Work, texts: Sequence[str] | None, found: openalex.SourceWork | None) -> PdfCheck | None:
@@ -299,7 +339,7 @@ def _check_pdf(work: schema.Work, texts: Sequence[str] | None, found: openalex.S
     if not text:
         return PdfCheck("no_text", "")
     score = _title_score(found, text)
-    surnames = [_norm(author).split()[-1] for author in found.authors if _norm(author)]
+    surnames = _surnames(found.authors)
     # bounded by non-letters only: an affiliation mark sticks to the name in the PDF text ("hernández1")
     named = [surname for surname in surnames if re.search(rf"(?<![^\W\d_]){re.escape(surname)}(?![^\W\d_])", text)]
     if score >= PDF_TITLE_SIMILARITY and named:
@@ -311,27 +351,43 @@ def _check_pdf(work: schema.Work, texts: Sequence[str] | None, found: openalex.S
     return PdfCheck("mismatch", detail)
 
 
+def _identity_gap(work: schema.Work, route: Route | None, found: openalex.SourceWork, pdf: PdfCheck | None) -> str:
+    """Return why the identity of the found work is not evidenced (module Design principles), empty when it is."""
+    if pdf is not None and pdf.status in {"match", "mismatch"}:  # a PDF whose text was read decides alone
+        return "" if pdf.status == "match" else pdf.status
+    if route == "record_doi":
+        return ""
+    shared = set(_surnames(work.metadata.authors)).intersection(_surnames(found.authors))
+    # `found` is the answer that is merged (after the DOI follow-up), so the search rule is checked again on it
+    if route == "title_search" and _agrees(found, work.metadata.title, work.metadata.year) and shared:
+        return ""
+    return "record title and authors do not match"
+
+
 def _refuse_ambiguous_ids(results: dict[str, WorkResult], works: Mapping[str, schema.Work]) -> None:
-    """Leave unresolved every work of the run whose OpenAlex identity is ambiguous.
+    """Leave unresolved every work of the run whose OpenAlex identity is ambiguous, keeping its answer as `ambiguous`.
 
     That is a work whose stored OpenAlex id differs from the one found (an identity conflict), or whose found id another
-    work holds or was identified with.
+    work holds or was identified with; `results` holds only hits that passed the identity gate.
     """
     ids = {key: result.found.id for key, result in results.items() if result.found is not None and result.found.id}
     held = Counter(openalex_id for key, work in works.items() for openalex_id in {work.metadata.openalex_id, ids.get(key)} - {None})
     for key, openalex_id in ids.items():
         stored = works[key].metadata.openalex_id
         if stored not in (None, openalex_id):
-            results[key] = replace(results[key], found=None, reason=f"identity conflict: stored OpenAlex id {stored}, found {openalex_id}")
+            reason = f"identity conflict: stored OpenAlex id {stored}, found {openalex_id}"
         elif held[openalex_id] > 1:
-            results[key] = replace(results[key], found=None, reason=f"OpenAlex work {openalex_id} is also held by or identified for another work")
+            reason = f"OpenAlex work {openalex_id} is also held by or identified for another work"
+        else:
+            continue
+        results[key] = replace(results[key], found=None, ambiguous=results[key].found, reason=reason)
 
 
 def _link(data: dict[str, Any], result: WorkResult, works: Mapping[str, schema.Work], index: Mapping[str, str]) -> WorkResult:
     """Add the new `cites` relations from the OpenAlex reference list to the JSON data and return the result with them.
 
-    `index` maps the OpenAlex id of every work identified unambiguously in this run to its key; only these works are
-    citation targets, and a typed relation to any other work has no citation evidence.
+    `index` maps the OpenAlex id of every work identified unambiguously and with identity evidence in this run to its key;
+    only these works are citation targets, and a typed relation to any other work has no citation evidence.
     """
     if result.found is None or result.found.source != "openalex":
         return result
@@ -339,8 +395,10 @@ def _link(data: dict[str, Any], result: WorkResult, works: Mapping[str, schema.W
     related = {relation["target"] for relation in data["relations"]}
     new = sorted(cited - related - {result.key})
     citing = schema.Locator(status="unverified", source=schema.SourceRef(artifact="openalex", ref=result.found.id or ""))
-    for target in new:
-        data["relations"].append(schema.Relation(role="cites", target=target, detail=_EDGE_DETAIL, citing=citing).model_dump(mode="json"))
+    for target in new:  # each new relation is taken before the next id is allocated
+        relation_id = project_ids.next_id("relations", project_ids.taken_ids(data, "relations"))
+        relation = schema.Relation(id=relation_id, role="cites", target=target, detail=_EDGE_DETAIL, citing=citing)
+        data["relations"].append(relation.model_dump(mode="json"))
     unsupported = tuple(
         (relation.role, relation.target)
         for relation in works[result.key].relations
@@ -410,16 +468,24 @@ def identify_works(
     (cache / "pages").mkdir(exist_ok=True)
     texts = {key: _pdf_texts(project, loaded.works[key], cache / "pages") for key in chosen}
     results = {key: _identify(client, loaded.works[key], texts[key]) for key in chosen}  # every request before any write
-    _refuse_ambiguous_ids(results, loaded.works)
+    for key, result in results.items():  # the identity gate first, so a hit without evidence makes no other work ambiguous
+        pdf = _check_pdf(loaded.works[key], texts[key], result.found)
+        gap = _identity_gap(loaded.works[key], result.route, result.found, pdf) if result.found is not None else ""
+        results[key] = replace(result, pdf=pdf, found=None, reason=f"identity not evidenced: {gap}") if gap else replace(result, pdf=pdf)
+    _refuse_ambiguous_ids(results, loaded.works)  # then the evidenced hits; the index of citation targets after both
     index = {result.found.id: key for key, result in results.items() if result.found is not None and result.found.id}
     changed: dict[str, schema.Work] = {}
     for key, result in results.items():
         data = loaded.works[key].model_dump(mode="json")
-        outcome = replace(result, pdf=_check_pdf(loaded.works[key], texts[key], result.found))
+        outcome = result
         if result.found is not None:
             key_year = int(key[:4]) if key[:4].isdigit() else None
             mismatch = key_year if result.found.year is not None and key_year is not None and result.found.year != key_year else None
-            outcome = _link(data, replace(outcome, differences=tuple(_merge(data, result.found)), key_year=mismatch), loaded.works, index)
+            changes, differences = _merge(data, result.found)
+            outcome = replace(outcome, changes=tuple(changes), differences=tuple(differences), key_year=mismatch)
+            outcome = _link(data, outcome, loaded.works, index)
+        elif result.ambiguous is not None:  # unresolved: its differences are reported, never applied
+            outcome = replace(outcome, differences=tuple(_differences(data["metadata"], result.ambiguous)))
         results[key] = outcome
         record = schema.Work.model_validate(data)
         if record != loaded.works[key]:
@@ -438,6 +504,19 @@ def _cell(value: object) -> str:
     if isinstance(value, list | tuple):
         value = "; ".join(str(item) for item in value)
     return "" if value is None else " ".join(str(value).split()).replace("|", "\\|")
+
+
+def _literal(value: object) -> str | None:
+    """Return a field value as Python's `repr` writes it, every space beside another space escaped, in a code span; None stays None.
+
+    The fence is one backtick longer than the longest backtick run of the text, so entities and markup render as written;
+    a `repr` never starts or ends with a backtick, so the span needs no padding.
+    """
+    if value is None:
+        return None
+    text = _SPACE_RUN.sub(r"\\x20", repr(value))
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    return f"{fence}{text}{fence}"
 
 
 def _table(title: str, header: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
@@ -460,15 +539,16 @@ def render_identify_report(report: IdentifyReport) -> str:
         *(f"| {name} | {count} |" for name, count in report.counts().items()),
     ]
     lines += _table("Unresolved works", ["Work", "Path", "Reason"], [(w.key, w.route, w.reason) for w in works if w.found is None])
+    sources = {w.key: f"{answer.source} {answer.id or answer.doi}" for w in works if (answer := w.found or w.ambiguous)}
     lines += _table(
-        "Field differences",
+        "Changed fields",
+        ["Work", "Field", "Before", "After", "Source"],
+        [(w.key, d.field, _literal(d.record), _literal(d.source), sources[w.key]) for w in works for d in w.changes],
+    )
+    lines += _table(
+        "Source differences (not applied)",
         ["Work", "Field", "Record", "Source value", "Source"],
-        [  # only an OpenAlex answer to the record DOI can differ from it, so a DOI difference is an alias
-            (w.key, "DOI alias" if d.field == "doi" else d.field, d.record, d.source, f"{w.found.source} {w.found.id or w.found.doi}")
-            for w in works
-            if w.found
-            for d in w.differences
-        ],
+        [(w.key, d.field, _literal(d.record), _literal(d.source), sources[w.key]) for w in works for d in w.differences],
     )
     lines += _table(
         "Key-year mismatches", ["Work", "Key year", "Source year"], [(w.key, w.key_year, w.found and w.found.year) for w in works if w.key_year]

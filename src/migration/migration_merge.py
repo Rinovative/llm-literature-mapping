@@ -64,7 +64,7 @@ from urllib.parse import unquote, urldefrag, urlsplit
 
 from pydantic import JsonValue
 
-from src.project import project_keys  # concrete modules: `project` is the name of every function's input
+from src.project import project_ids, project_keys  # concrete modules: `project` is the name of every function's input
 from src.project import project_schema as schema
 
 from . import migration_deck as deck
@@ -741,7 +741,11 @@ def _work_links(
         issues.add("catalogue-reference-ambiguous", resource, f"{ref}: {_collapse(reference)!r} matches the works {named}, no link")
         named = []
     locator = schema.Locator(place=reference, status="unverified", source=schema.SourceRef(artifact="catalogue", ref=ref))
-    return [schema.ResourceWorkLink(work=key, role="uses", reason=reference, locator=locator) for key in named]
+    links: list[schema.ResourceWorkLink] = []
+    for key in named:  # a new resource: only the links allocated here are taken
+        link_id = project_ids.next_id("work_links", (link.id for link in links))
+        links.append(schema.ResourceWorkLink(id=link_id, work=key, role="uses", reason=reference, locator=locator))
+    return links
 
 
 def merge_catalogue(

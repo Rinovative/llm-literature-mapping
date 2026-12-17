@@ -47,6 +47,7 @@ from typing import Annotated, Any, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from src import common, evidence
+from src.project import project_ids
 from src.project import project_schema as schema
 from src.project import project_store as store
 
@@ -305,7 +306,7 @@ def _judgements(work: schema.Work) -> list[str]:
         *(f"matrix.cells.{column}" for column, code in work.matrix.cells.items() if code),
         *(f"matrix.locators.{column}" for column in work.matrix.locators),
         *(["implementations"] if work.implementations else []),
-        *(f"relations[{index}]" for index, relation in enumerate(work.relations) if not _openalex_cites(relation)),
+        *(f"relations[{relation.id}]" for relation in work.relations if not _openalex_cites(relation)),
         *(f"classification.{name}" for name in ("tier", "cluster", "also_clusters", "method_tags") if getattr(classification, name)),
     ]
 
@@ -567,7 +568,8 @@ def _relations(work: _Work, answer: WorkAnswer, data: dict[str, Any]) -> list[It
         row, locator = _quoted(work, item, given.page, given.place, given.quote)
         rows.append(row)
         if locator is not None:
-            relation = {"role": given.role, "target": given.target, "detail": given.detail, "citing": locator.model_dump(mode="json")}
+            relation: dict[str, Any] = {"id": project_ids.next_id("relations", project_ids.taken_ids(data, "relations")), "role": given.role}
+            relation |= {"target": given.target, "detail": given.detail, "citing": locator.model_dump(mode="json")}
             data["relations"].append(relation)  # the role is checked against ROLES, the schema validates the work
     return rows
 

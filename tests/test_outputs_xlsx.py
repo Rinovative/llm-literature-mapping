@@ -41,7 +41,7 @@ VERIFIED = {"page": 4, "place": "Section 3", "quote": "The model conserves mass.
 NEEDS_REVIEW = {"quote": "A quote that is similar.", "status": "needs_review", "source": SOURCE}
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "ideas/I2"}}
 SETTINGS: dict[str, Any] = {
-    "schema_version": 1,
+    "schema_version": 2,
     "name": "demo",
     "title": "Demo project",
     "language": "en",

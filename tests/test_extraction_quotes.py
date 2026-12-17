@@ -41,7 +41,7 @@ LEGACY = {"page": 3, "place": "Section 2", "status": "unverified", "source": {"a
 CELL_LEGACY = {"status": "unverified", "source": {"artifact": "workbook", "ref": "row 7"}}
 CHECKED = {"page": 1, "place": "Abstract", "quote": PAGE_ONE, "status": "verified", "source": {"artifact": "pdf", "ref": PDF}}
 SETTINGS = {
-    "schema_version": 1,
+    "schema_version": 2,
     "name": "demo",
     "title": "Demo",
     "language": "en",

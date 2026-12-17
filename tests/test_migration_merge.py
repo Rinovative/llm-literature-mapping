@@ -98,7 +98,7 @@ def _work(
 @pytest.fixture
 def project() -> records.MigratedProject:
     settings = schema.ProjectSettings(
-        schema_version=1,
+        schema_version=2,
         name="demo",
         title="Demo",
         language="en",
@@ -560,7 +560,8 @@ def test_catalogue_rows_become_resources(project: records.MigratedProject) -> No
     assert (prices["cam-a-1-2"].amount, prices["cam-a-1-2"].currency) == (1299.5, "EUR")
     assert (prices["graph-cam-2"].amount, prices["graph-cam-2"].status) == (None, "No verified price")
     assert (prices["cam-b"].amount, prices["cam-b"].status) == (None, "579")
-    assert {link.work for link in result.resources["graph-cam-2"].work_links} == {W1, W3}
+    links = result.resources["graph-cam-2"].work_links
+    assert ({link.work for link in links}, [link.id for link in links]) == ({W1, W3}, ["l1", "l2"])
     assert [(issue.kind, issue.subject) for issue in result.issues] == [
         ("catalogue-reference-unmatched", "cam-a-1-2"),
         ("catalogue-duplicates-resource", "graph-cam-2"),

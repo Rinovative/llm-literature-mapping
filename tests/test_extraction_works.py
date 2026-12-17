@@ -54,7 +54,7 @@ PAGES = (
     "The graph network learns the particle interactions from simulation data.",
 )
 SETTINGS = {
-    "schema_version": 1,
+    "schema_version": 2,
     "name": "demo",
     "title": "Demo",
     "inclusion_criteria": ["learned surrogate of a physical simulation"],
@@ -133,7 +133,7 @@ def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
     alpha, beta = _pdf(PAGES), _pdf(PAGES[2:])
     (project / "pdfs" / f"{ALPHA}.pdf").write_bytes(alpha)
     (project / "pdfs" / f"{BETA}.pdf").write_bytes(beta)
-    cites = {"role": "cites", "target": GAMMA, "detail": "cites", "citing": OPENALEX}
+    cites = {"id": "r1", "role": "cites", "target": GAMMA, "detail": "cites", "citing": OPENALEX}
     _write_work(project, _work(ALPHA, "W1", alpha, relations=[cites]))
     _write_work(project, _work(BETA, "W2", beta))
     _write_work(project, _work(GAMMA, "W3", None, classification={"core": True, "tier": "K1"}))
@@ -333,7 +333,10 @@ def test_prepare_refuses_invalid_inputs(
             ),
             "implementations",
         ),
-        (lambda data: data["relations"].append({"role": "extends", "target": GAMMA, "detail": "d", "citing": LEGACY}), r"relations\[1\]"),
+        (
+            lambda data: data["relations"].append({"id": "r2", "role": "extends", "target": GAMMA, "detail": "d", "citing": LEGACY}),
+            r"relations\[r2\]",
+        ),
         (lambda data: data["classification"].update(cluster="time"), "classification.cluster"),
     ],
 )
@@ -420,7 +423,11 @@ def test_ingest_writes_every_accepted_field_kind(root: Path) -> None:
     assert written.how.locator.status == "verified"
     assert written.transfer is not None
     assert written.transfer.locator == schema.Locator(status="unverified", source=schema.SourceRef(artifact="agent", ref="extraction"))
-    assert [(relation.role, relation.target) for relation in work.relations] == [("cites", GAMMA), ("uses", BETA), ("extends", GAMMA)]
+    assert [(relation.id, relation.role, relation.target) for relation in work.relations] == [
+        ("r1", "cites", GAMMA),
+        ("r2", "uses", BETA),
+        ("r3", "extends", GAMMA),
+    ]
     assert (work.relations[1].detail, work.relations[1].citing.page, work.relations[1].citing.source) == ("Uses its data.", 3, pdf)
     assert (root / "project" / "works" / f"{BETA}.yaml").read_bytes() == beta
     text = (root / "tasks" / works.REPORT_FILE).read_text(encoding="utf-8")

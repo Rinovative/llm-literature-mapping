@@ -36,8 +36,8 @@ _CHECKED = schema.Locator(page=2, place="Sec. 1", quote="a quote", status="verif
 _ORDERED = ("papers", "ideas", "resources", "guides", "methodGroups", "componentHierarchy")
 
 
-def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: str) -> schema.Relation:
-    return schema.Relation(role=role, target=_KEY, detail=detail, citing=_OPEN, legacy=schema.RelationLegacy(kind=kind, index=0))
+def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: str, number: int) -> schema.Relation:
+    return schema.Relation(id=f"r{number}", role=role, target=_KEY, detail=detail, citing=_OPEN, legacy=schema.RelationLegacy(kind=kind, index=0))
 
 
 def _project() -> store.Project:
@@ -49,7 +49,7 @@ def _project() -> store.Project:
     )
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=1, refers=1)
     settings = schema.ProjectSettings(
-        schema_version=1, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, matrix=matrix
+        schema_version=2, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, matrix=matrix
     )
     implementation = schema.Implementation(
         legacy_id="B1",
@@ -69,19 +69,19 @@ def _project() -> store.Project:
         matrix=schema.WorkMatrix(scope=schema.Statement(text="Scope", locator=_OPEN), cells={"count": "B", "mass": "B"}),
         implementations=[implementation],
         relations=[
-            _relation("edge", "cites", "Cites"),
-            _relation("additional_role", "compares", "Compares"),
-            _relation("inheritance", "extends", "Extends"),
-            _relation("component_use", "uses_block", "Uses"),
+            _relation("edge", "cites", "Cites", 1),
+            _relation("additional_role", "compares", "Compares", 2),
+            _relation("inheritance", "extends", "Extends", 3),
+            _relation("component_use", "uses_block", "Uses", 4),
         ],
-        application_evidence=[schema.ApplicationEvidence(role="Simulation", description="Drum", locators=[_OPEN])],
+        application_evidence=[schema.ApplicationEvidence(id="e1", role="Simulation", description="Drum", locators=[_OPEN])],
         alternatives=[
             schema.Alternative(field="matrix.cells.count", value="V", source=schema.SourceRef(artifact="graph", ref="papers/P1/conservation")),
             schema.Alternative(field="metadata.title", value="First", source=schema.SourceRef(artifact="graph", ref="papers/P1")),
         ],
     )
-    link = schema.ResourceWorkLink(work=_KEY, role="uses", reason="Uses it", locator=schema.Locator(status="unverified", source=_SOURCE))
-    checked = schema.ResourceWorkLink(work=_KEY, role="uses", reason="Checks it", locator=_CHECKED)
+    link = schema.ResourceWorkLink(id="l1", work=_KEY, role="uses", reason="Uses it", locator=schema.Locator(status="unverified", source=_SOURCE))
+    checked = schema.ResourceWorkLink(id="l1", work=_KEY, role="uses", reason="Checks it", locator=_CHECKED)
     resources = [
         schema.Resource(key="r1", legacy_id="R1", kind="dataset", name="Data", description="Data", work_links=[link]),
         schema.Resource(

@@ -45,7 +45,7 @@ def _work(key: str, implementations: list[str], alternatives: list[schema.Altern
 
 def _project() -> records.MigratedProject:
     weights = schema.EdgeTypeWeights(cites=1, compares=2, uses=2, extends=3, hierarchy=3, block=2, describes=2, refers=1)
-    settings = schema.ProjectSettings(schema_version=1, name="synthetic", title="S", language="en", search_allowed=False, edge_type_weights=weights)
+    settings = schema.ProjectSettings(schema_version=2, name="synthetic", title="S", language="en", search_allowed=False, edge_type_weights=weights)
     beta = _work("2021_beta", ["B2"], [_alternative("metadata.url", "https://example.org/other"), _alternative("implementations[B2].how.text", "x")])
     b1, a9 = _alternative("implementations[B1].how.text", "word " * 40), _alternative("implementations[A9].how.text", "y")
     alpha = _work("2020_alpha", ["B1", "A9"], [b1, a9])  # two fields of one kind, out of field order

@@ -64,7 +64,7 @@ TRICKY_TEXTS = [
 ]
 
 SETTINGS = {
-    "schema_version": 1,
+    "schema_version": 2,
     "name": "demo",
     "title": "Demo project",
     "language": "en",
@@ -144,12 +144,22 @@ WORKS = {
         "W1",
         "Alpha network",
         [
-            {"role": "extends", "target": BETA, "detail": "d", "citing": VERIFIED, "cited": UNVERIFIED, "legacy": {"kind": "edge", "index": 3}},
-            {"role": "uses_block", "target": "A2", "detail": "d", "citing": UNVERIFIED},
+            {
+                "id": "r1",
+                "role": "extends",
+                "target": BETA,
+                "detail": "d",
+                "citing": VERIFIED,
+                "cited": UNVERIFIED,
+                "legacy": {"kind": "edge", "index": 3},
+            },
+            {"id": "r2", "role": "uses_block", "target": "A2", "detail": "d", "citing": UNVERIFIED},
         ],
         {"cells": {"mass": "R+B", "energy": "?"}, "labels": {"energy": "Innere Energie"}},
     ),
-    BETA: _work(BETA, "W2", TRICKY_TITLE, [{"role": "cites", "target": ALPHA, "detail": "d", "citing": UNVERIFIED}], {"cells": {"mass": None}}),
+    BETA: _work(
+        BETA, "W2", TRICKY_TITLE, [{"id": "r1", "role": "cites", "target": ALPHA, "detail": "d", "citing": UNVERIFIED}], {"cells": {"mass": None}}
+    ),
 }
 RESOURCES = {
     "demo-dataset": {
@@ -161,7 +171,7 @@ RESOURCES = {
         "year": 2019,
         "links": [{"label": "Data", "url": "https://example.org/data"}],
         "described_by": {"work": BETA, "reason": "Introduces it", "locator": UNVERIFIED},
-        "work_links": [{"work": ALPHA, "role": "uses", "reason": "", "locator": UNVERIFIED}],
+        "work_links": [{"id": "l1", "work": ALPHA, "role": "uses", "reason": "", "locator": UNVERIFIED}],
         "product": {"category": "camera", "configuration": "c", "model": "m", "price": {"text": "about 100", "amount": 100, "currency": "EUR"}},
     },
 }
@@ -395,7 +405,8 @@ def test_an_alternative_path_must_resolve_on_its_own_record(project_dir: Path) -
     mutate(project_dir, f"works/{BETA}.yaml", lambda data: data["alternatives"][0].update(field="implementations[I1].how"))
     assert violations(project_dir) == [
         SKIPPED + "implementation legacy ids",
-        f"works/{BETA}.yaml: alternatives[0].field: 'implementations[I1].how' does not resolve: 'implementations' holds no item with legacy_id 'I1'",
+        f"works/{BETA}.yaml: alternatives[0].field: 'implementations[I1].how' does not resolve: "
+        "'implementations' holds no item with legacy_id or id 'I1'",
     ]
 
 
