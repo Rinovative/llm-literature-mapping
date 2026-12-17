@@ -4,13 +4,15 @@ Responsibilities:
   - Declare one frozen pydantic model per record of the project folder (docs/PLAN.md sections 4.2 and 4.4)
   - Validate each record on its own: closed vocabularies, key, implementation-id, list-item-id and OpenAlex-id patterns,
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
-    check's field path against its own record, unique item ids and check paths, supporting quotes only for held cells,
-    and the project's claim slots as distinct `Claims` field names
+    check's field path against its own record, unique item ids and check paths, a check on page images only at the
+    four bibliographic fields (`BIBLIOGRAPHIC_PATHS`) of a work with a bibliography, supporting quotes only for held
+    cells, and the project's claim slots as distinct `Claims` field names
   - Hold a work's checked title-page bibliography (structured author names, the PDF version, the title, byline and year
     locators) and refuse authors and a citation label that differ from it (`project_keys.citation_label`), a missing
     PDF and a locator that cites anything but the declared PDF
   - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
-    item and the PDF text) and the append-only audit of what a correction replaced
+    item and the PDF text, or for a bibliographic field verified by agent the PDF's page images, `ImageBinding`) and
+    the append-only audit of what a correction replaced
   - Hold the candidate ledger's records and the search bounds of `project.yaml`: a candidate's discoveries (each route
     with its own fields and level, no other route's), its normalised DOI and its append-only screening decisions
   - Hold a search run's records: the query plan (`SearchPlan`: queries of one line without URL syntax, at most ten
@@ -47,7 +49,7 @@ This module does NOT:
 """
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
@@ -107,6 +109,8 @@ _DOI_RESOLVERS = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", 
 _ROUTE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {"query": ("question", "query"), "reference": ("parent",), "citation": ("parent",), "seed": ()},
 )
+# The four fields of a work its title-page bibliography decides, the only paths a check on page images (`ImageBinding`) names
+BIBLIOGRAPHIC_PATHS = frozenset({"metadata.title", "metadata.authors", "metadata.year", "metadata.citation_label"})
 
 type _Problem = tuple[tuple[str | int, ...], object, str]  # location in the record, offending value, message
 
@@ -250,13 +254,37 @@ class EvidenceBinding(_Record):
     extractor: Annotated[str, StringConstraints(min_length=1)]
 
 
+class ImageBinding(_Record):
+    """The page images two agreeing readers read: the sha256 of the PDF, its physical pages, of their images and the render profile.
+
+    `images_sha256` is the sha256 of the images' sha256 hex digests in page order, joined by line breaks.
+    """
+
+    pdf_sha256: Sha256
+    pages: Annotated[list[Annotated[int, Field(ge=1)]], Field(min_length=1, max_length=2)]
+    images_sha256: Sha256
+    render: NonBlank
+
+    @field_validator("pages")
+    @classmethod
+    def _ascending(cls, value: list[int]) -> list[int]:
+        if value != sorted(set(value)):
+            msg = "pages must be ascending and distinct"
+            raise ValueError(msg)
+        return value
+
+
 class Check(_Record):
-    """Acceptance of one item of a record by the review; `digest` binds the item's value and its evidence (`project_checks`)."""
+    """Acceptance of one item of a record by the review; `digest` binds the item's value and its evidence (`project_checks`).
+
+    The evidence is the page texts of a check by code, or the page images of a bibliographic field verified by agent,
+    which its owner admits only at `BIBLIOGRAPHIC_PATHS` of a work with a bibliography.
+    """
 
     field: FieldPath
     outcome: Literal["confirmed", "corrected", "added"]
     digest: Sha256
-    evidence: EvidenceBinding
+    evidence: EvidenceBinding | ImageBinding
     worker: str
     checker: str
     arbiter: str | None = None
@@ -275,12 +303,23 @@ class AuditEntry(_Record):
     decided_by: str
 
 
-def _shared_problems(record: BaseModel, alternatives: Sequence[Alternative], checks: Sequence[Check], lists: Sequence[str]) -> list[_Problem]:
-    """Return a problem for every alternative or check whose path names nothing, every repeated check path and list-item id."""
+def _shared_problems(
+    record: BaseModel, alternatives: Sequence[Alternative], checks: Sequence[Check], lists: Sequence[str], imaged: Collection[str] = ()
+) -> list[_Problem]:
+    """Return a problem for every alternative or check whose path names nothing, every repeated check path and list-item id.
+
+    A check on page images (`ImageBinding`) at a path outside `imaged`, the paths of the record that take one, is one too.
+    """
     paths = [("alternatives", index, item.field) for index, item in enumerate(alternatives)]
     paths += [("checks", index, item.field) for index, item in enumerate(checks)]
     problems: list[_Problem] = [
         ((name, index, "field"), path, f"{path!r} does not resolve: {reason}") for name, index, path in paths if (reason := _unresolved(record, path))
+    ]
+    imaging = "on page images: only the four bibliographic fields of a work with a bibliography take one"
+    problems += [
+        (("checks", index, "evidence"), check.field, f"a check of {check.field!r} {imaging}")
+        for index, check in enumerate(checks)
+        if isinstance(check.evidence, ImageBinding) and check.field not in imaged
     ]
     seen: set[str] = set()
     for index, check in enumerate(checks):
@@ -700,9 +739,11 @@ class Work(_Record):
     def _check_own_names(self) -> Self:
         """Refuse a bad PDF name, unresolved or repeated paths, repeated item ids and supporting quotes of no held cell.
 
-        The PDF name must be the key with further `_word` parts; alternative and check paths must name something here.
+        The PDF name must be the key with further `_word` parts; alternative and check paths must name something here; a
+        check on page images names one of `BIBLIOGRAPHIC_PATHS` of a work with a bibliography.
         """
-        problems = _shared_problems(self, self.alternatives, self.checks, ("relations", "application_evidence"))
+        imaged = BIBLIOGRAPHIC_PATHS if self.metadata.bibliography is not None else ()
+        problems = _shared_problems(self, self.alternatives, self.checks, ("relations", "application_evidence"), imaged)
         problems += [
             (("matrix", "supporting", column), column, f"supporting quotes of column {column!r}, which cells does not hold")
             for column in self.matrix.supporting
@@ -780,7 +821,7 @@ class Resource(_Record):
 
     @model_validator(mode="after")
     def _check_own_names(self) -> Self:
-        """Refuse alternative and check paths that name nothing on the resource, repeated check paths and work-link ids."""
+        """Refuse alternative and check paths naming nothing on the resource, repeated check paths and work-link ids, any check on page images."""
         _refuse(self, _shared_problems(self, self.alternatives, self.checks, ("work_links",)))
         return self
 

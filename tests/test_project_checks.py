@@ -15,6 +15,8 @@ Responsibilities:
     by an unrelated field), their quote rule for a published version, another version and no bibliography, checked
     authors withdrawn by a changed byline, family or binding, and all four checks kept by a renamed PDF that every
     locator cites, with the same binding
+  - Check a bibliography read on page images: checked with unverified locators while the PDF and the value stay, also
+    against new page texts of that PDF, and its one evidence (`bibliography_basis`), none for a mix of text and images
 
 Design principles:
   - A small work and resource built from dictionaries; the expected digest is computed from the documented payload, not
@@ -222,7 +224,7 @@ def test_the_quote_rule_names_the_primary_locators_of_each_kind_of_item() -> Non
         checks.quote_required(work, "implementations[I9]")
 
 
-def _checked(work: schema.Work, path: str, binding: schema.EvidenceBinding = BINDING) -> schema.Work:
+def _checked(work: schema.Work, path: str, binding: schema.EvidenceBinding | schema.ImageBinding = BINDING) -> schema.Work:
     """Return the work with a check of the path whose digest is the one of its current value under the binding."""
     data = {"field": path, "outcome": "confirmed", "digest": checks.item_digest(work, path, binding), "evidence": binding.model_dump()}
     check = schema.Check.model_validate(data | {"worker": "w", "checker": "c", "run": "run1"})
@@ -289,7 +291,7 @@ _NO_QUOTE: tuple[bool, list[str]] = (False, [])
             "other",
             {"metadata.title": _NO_QUOTE, "metadata.authors": (True, ["q"]), "metadata.year": _NO_QUOTE, "metadata.citation_label": (True, ["q"])},
         ),
-        (None, dict.fromkeys(checks.BIBLIOGRAPHIC_PATHS, (True, []))),  # quote-required without locator: never checked
+        (None, dict.fromkeys(schema.BIBLIOGRAPHIC_PATHS, (True, []))),  # quote-required without locator: never checked
     ],
 )
 def test_the_quote_rule_of_the_bibliographic_fields_follows_the_version(version: str | None, expected: dict[str, tuple[bool, list[str]]]) -> None:
@@ -313,17 +315,55 @@ def test_checked_authors_are_withdrawn_by_a_changed_byline_family_or_binding() -
 
 def test_the_bibliographic_checks_survive_a_renamed_pdf_with_the_same_binding() -> None:
     work = _work(metadata=_metadata())
-    for path in sorted(checks.BIBLIOGRAPHIC_PATHS):
+    for path in sorted(schema.BIBLIOGRAPHIC_PATHS):
         work = _checked(work, path)
     renamed = work.metadata.model_dump(mode="json")  # the re-key's rewrite: a new key and PDF name, which every locator cites
     renamed["pdf"]["name"] = "2020_Kim_Network.pdf"
     for name in ("title", "byline", "year"):
         renamed["bibliography"][name]["source"]["ref"] = "2020_Kim_Network.pdf"
     rekeyed = _work(key="2020_Kim_Network", metadata=renamed, checks=[check.model_dump(mode="json") for check in work.checks])
-    assert [path for path in sorted(checks.BIBLIOGRAPHIC_PATHS) if not checks.is_checked(rekeyed, path, BINDING)] == []
+    assert [path for path in sorted(schema.BIBLIOGRAPHIC_PATHS) if not checks.is_checked(rekeyed, path, BINDING)] == []
 
 
 @pytest.mark.parametrize("binding", [BINDING, None])
 def test_a_path_that_names_nothing_is_refused_by_the_checked_rule(binding: schema.EvidenceBinding | None) -> None:
     with pytest.raises(LookupError, match="holds no item"):
         checks.is_checked(_work(), "implementations[I9]", binding)
+
+
+# ---------------------------------------------------------------- the bibliography verified by agent
+IMAGES = schema.ImageBinding(pdf_sha256=BINDING.pdf_sha256, pages=[1, 2], images_sha256="c" * 64, render="png/1 test")
+
+
+def _read_on_images(work: schema.Work, binding: schema.EvidenceBinding | schema.ImageBinding = IMAGES) -> schema.Work:
+    """Return the work with its four bibliographic fields checked on the binding."""
+    for path in sorted(schema.BIBLIOGRAPHIC_PATHS):
+        work = _checked(work, path, binding)
+    return work
+
+
+def _unverified() -> dict[str, Any]:
+    """Return `_metadata()` with every locator unverified, as an agreed reading of the page images stores them."""
+    metadata = _metadata()
+    for name in ("title", "byline", "year"):
+        metadata["bibliography"][name]["status"] = "unverified"
+    return metadata
+
+
+def test_a_bibliography_read_on_page_images_stays_checked_while_its_pdf_and_value_stay() -> None:
+    work = _read_on_images(_work(metadata=_unverified()))
+    recovered = BINDING.model_copy(update={"pages_sha256": "e" * 64, "extractor": "ocr/1"})  # new page texts of the same PDF
+    assert [checks.bibliography_basis(work, binding) for binding in (BINDING, recovered)] == [IMAGES, IMAGES]
+    assert all(checks.is_checked(work, path, recovered) for path in schema.BIBLIOGRAPHIC_PATHS)  # no verified quote needed
+    other_pdf = BINDING.model_copy(update={"pdf_sha256": "f" * 64})
+    changed = work.model_copy(update={"metadata": schema.Metadata.model_validate(_metadata(family="Park"))})
+    assert [checks.is_checked(found, "metadata.authors", binding) for found, binding in ((work, other_pdf), (changed, BINDING))] == [False, False]
+    assert (checks.bibliography_basis(work, other_pdf), checks.bibliography_basis(work, None)) == (None, None)
+
+
+def test_the_four_bibliographic_checks_count_only_on_one_evidence() -> None:
+    text = _read_on_images(_work(metadata=_metadata()), BINDING)
+    assert checks.bibliography_basis(text, BINDING) == BINDING
+    mixed = _checked(text.model_copy(update={"checks": text.checks[1:]}), text.checks[0].field, IMAGES)
+    assert all(checks.is_checked(mixed, path, BINDING) for path in schema.BIBLIOGRAPHIC_PATHS)  # each counts on its own
+    assert checks.bibliography_basis(mixed, BINDING) is None

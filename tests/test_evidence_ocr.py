@@ -1,9 +1,11 @@
-"""Tests of the OCR page texts: the engine's thread bounds, the reading order and one run of the real engine.
+"""Tests of the OCR page texts and page images: the engine's thread bounds, the reading order, the render profile, the real engine.
 
 Responsibilities:
   - Check that `_engine` builds RapidOCR with the given intra-op threads and one inter-op thread, sets OpenCV's threads
     and turns the engine's boxes and texts into lines (and an empty result into none)
   - Check `_ordered` on synthetic boxes: a spanning title, two columns, a spanning line between two column bands
+  - Check `render_pngs` on blank pages: the page cap, 180 dpi, the page's rotation and the 2400-pixel edge, RGB PNG,
+    also for a long edge (1101 points) whose capped scale PDFium would round up to 2401 pixels
   - Recognise a printed sentence on a one-page PDF without text layer with the real engine
 
 Design principles:
@@ -15,6 +17,7 @@ This module does NOT:
   - Check the cache, the lock or the replacement of a text layer (test_evidence_text owns that)
 """
 
+import io
 import sys
 import types
 from typing import Any
@@ -22,6 +25,7 @@ from typing import Any
 import cv2
 import numpy as np
 import pytest
+from PIL import Image
 
 from src.evidence import evidence_ocr as ocr
 
@@ -94,6 +98,37 @@ def _image_pdf(pixels: np.ndarray) -> bytes:
     body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
     body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
     return body + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+
+
+def _blank_pdf(pages: list[tuple[float, float, int]]) -> bytes:
+    """Build a PDF of blank pages, each of the given width and height in points and its /Rotate."""
+    kids = " ".join(f"{3 + index} 0 R" for index in range(len(pages)))
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode()]
+    objects += [f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Rotate {rotate} >>".encode() for width, height, rotate in pages]
+    body, offsets = b"%PDF-1.4\n", []
+    for number, obj in enumerate(objects, start=1):
+        offsets.append(len(body))
+        body += b"%d 0 obj\n" % number + obj + b"\nendobj\n"
+    xref = len(body)
+    body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return body + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+
+
+def test_the_page_images_are_rgb_pngs_at_180_dpi_rotated_and_capped_at_2400_pixels() -> None:
+    data = _blank_pdf([(72, 144, 0), (72, 144, 90), (2000, 1000, 0)])  # one by two inches, the same turned, a large page
+    assert len(ocr.render_pngs(data, 2)) == 2  # the first pages only
+    images = [Image.open(io.BytesIO(png)) for png in ocr.render_pngs(data, 5)]  # fewer for a shorter PDF
+    assert [(image.format, image.mode, image.size) for image in images] == [
+        ("PNG", "RGB", (180, 360)),
+        ("PNG", "RGB", (360, 180)),
+        ("PNG", "RGB", (2400, 1200)),
+    ]
+
+
+def test_a_long_edge_whose_capped_scale_rounds_up_still_renders_at_most_2400_pixels() -> None:
+    (png,) = ocr.render_pngs(_blank_pdf([(1101, 851, 0)]), 2)  # 1101 * (2400 / 1101) is 2400.0000000000005 in floating point
+    assert Image.open(io.BytesIO(png)).size == (2400, 1856)
 
 
 def test_the_real_engine_reads_a_printed_sentence() -> None:

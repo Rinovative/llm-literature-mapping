@@ -16,6 +16,7 @@ Responsibilities:
   - Check that the writer replaces exactly the three payload spans and the legend literal, keeps every other byte of a
     CRLF template, re-reads equal payloads (also a legend label with braces), keeps the template's layout and row order,
     and refuses an existing output or a template whose anchors are missing or repeated
+  - Check the three states of a paper title: evidenced by code, verified by agent, unverified (missing or stale)
 
 Design principles:
   - One small synthetic project and template page built in the test; no real project content
@@ -150,7 +151,7 @@ def _project_payloads(
     return dataset.project_payloads(project or _project(), sidecar, graph_columns=_COLUMNS, pdf_base="../pdfs/", bindings=bindings or {})
 
 
-def _check(owner: schema.Work | schema.Resource, path: str, binding: schema.EvidenceBinding) -> schema.Check:
+def _check(owner: schema.Work | schema.Resource, path: str, binding: schema.EvidenceBinding | schema.ImageBinding) -> schema.Check:
     digest = checks.item_digest(owner, path, binding)
     return schema.Check(field=path, outcome="confirmed", digest=digest, evidence=binding, worker="w", checker="c", run="run1")
 
@@ -276,23 +277,28 @@ def test_projection_marks_every_text_whose_item_is_not_checked(language: schema.
     assert checked == [text if text in unmarked else text + marker for text in texts]
 
 
-def _with_bibliography(work: schema.Work, binding: schema.EvidenceBinding | None) -> schema.Work:
+def _with_bibliography(work: schema.Work, binding: schema.EvidenceBinding | schema.ImageBinding | None) -> schema.Work:
     """Return the work with a title-page bibliography its label and authors agree with, its four checks against the binding where given."""
     byline = _locator("verified").model_copy(update={"source": schema.SourceRef(artifact="pdf", ref=f"{work.key}.pdf")})
     data = work.model_dump(mode="json")
     data["metadata"] |= {"authors": ["Alpha"], "bibliography": {"version": "other", "names": [{"family": "Alpha"}], "byline": byline.model_dump()}}
     work = schema.Work.model_validate(data)
-    stamps = [] if binding is None else [_check(work, path, binding) for path in sorted(checks.BIBLIOGRAPHIC_PATHS)]
+    stamps = [] if binding is None else [_check(work, path, binding) for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
     return work.model_copy(update={"checks": stamps})
 
 
+IMAGES = schema.ImageBinding(pdf_sha256=_BINDINGS[_KEYS[0]].pdf_sha256, pages=[1, 2], images_sha256="b" * 64, render="png/1")
+
+
 @pytest.mark.parametrize(
-    ("stamps", "marked"), [(_BINDINGS[_KEYS[0]], False), (None, True), (_BINDINGS[_KEYS[1]], True)], ids=["current", "missing", "stale"]
+    ("stamps", "suffix"),
+    [(_BINDINGS[_KEYS[0]], ""), (IMAGES, " [vom Agenten geprüft]"), (None, " [ungeprüft]"), (_BINDINGS[_KEYS[1]], " [ungeprüft]")],
+    ids=["evidenced-by-code", "verified-by-agent", "missing", "stale"],
 )
-def test_projection_marks_a_paper_title_unless_its_bibliography_is_checked(stamps: schema.EvidenceBinding | None, *, marked: bool) -> None:
+def test_projection_shows_the_three_states_of_a_paper_title(stamps: schema.EvidenceBinding | schema.ImageBinding | None, suffix: str) -> None:
     first = _with_bibliography(_project().works[_KEYS[0]], stamps)  # a stale stamp holds the binding of another PDF
     papers = {row["id"]: row for row in _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["papers"]}
-    assert papers["P1"]["title"] == "First" + (" [ungeprüft]" if marked else "")
+    assert papers["P1"]["title"] == "First" + suffix
     assert papers["P2"]["title"] == "Second [ungeprüft]"  # no PDF and no statement, still a title that shows its status
     assert (papers["P1"]["id"], papers["P1"]["cite"], papers["P1"]["year"], papers["P1"]["dateKey"]) == ("P1", "Alpha (2020)", 2020, 20200100)
 

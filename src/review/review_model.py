@@ -3,8 +3,9 @@
 Responsibilities:
   - Declare the strict, frozen models of everything the review writes into files: quotes, readings, items, the manifest
     of a work, candidates with their per-kind values, and the gate's results `Gated` and `Refused`
-  - Declare the stage files of a review group (tasks, answers, gated entries, stage records) and the terminal outcome
-    of its units (`ItemOutcome`, `GroupOutcome`)
+  - Declare the stage files of a review group (tasks, answers, gated entries, stage records), the image readers' task
+    and readings of a title page (`ImageTask`, `ImageReading`) and the terminal outcome of its units (`ItemOutcome`,
+    `GroupOutcome`)
   - Declare the plan of a review run (`RunPlan` in the run folder's `run.yaml`), which the runner writes and keeps and
     apply requires complete; a plan that names a group twice is refused when it loads, so the runner and apply refuse it;
     a screening plan pins its selection (`ScreeningPlan`), the only plan that holds one, and every stage record of a
@@ -532,7 +533,85 @@ class Judged(_Strict):
     result: Gated | Refused
 
 
-Stage = Literal["worker", "checker", "correction", "arbiter", "outcome"]
+class ImageWork(_Strict):
+    """A work of an image task: its identified bibliography, the binding of its page images and their files in page order."""
+
+    work: str
+    title: str
+    authors: list[str]
+    year: int | None
+    doi: str | None
+    binding: schema.ImageBinding
+    images: list[str]
+
+
+class ImageTask(_Strict):
+    """Content of `image_<role>/image_<role>.task.yaml`, in the reader's own folder: the same instructions and works for every reader."""
+
+    instructions: list[str]
+    works: list[ImageWork]
+
+
+class Regions(_Strict):
+    """Short cues where on the title page a reader read the title, byline, version and year (none without a year)."""
+
+    title: _Text
+    byline: _Text
+    version: _Text
+    year: _Text | None = None
+
+
+class ImageReading(_Strict):
+    """One reader's reading of a work's title page from its images, for the binding's image set (`images`, its `images_sha256`).
+
+    `read` gives the physical title page, the version, title and names in byline order, the byline as printed
+    (`printed_byline`: printed order and form, no affiliations), the year with its kind (none when no year is visible),
+    a visible DOI, for another version the identified byline's fit (`byline`, with `discrepancy` exactly when `wrong`)
+    and the region cues; `insufficient_evidence` gives only its reason.
+    """
+
+    work: str
+    images: schema.Sha256
+    status: Literal["read", "insufficient_evidence"]
+    reason: _Text | None = None
+    page: Annotated[int, Field(ge=1)] | None = None
+    version: Literal["published", "other"] | None = None
+    title: _Text | None = None
+    names: list[schema.AuthorName] = []
+    printed_byline: _Text | None = None
+    year: int | None = None
+    year_kind: Literal["publication", "online_first", "copyright", "submission", "approval", "defense"] | None = None
+    doi: _Text | None = None
+    byline: Literal["compatible", "wrong", "uncertain"] | None = None
+    discrepancy: _Text | None = None
+    regions: Regions | None = None
+
+    @model_validator(mode="after")
+    def _complete(self) -> Self:
+        read, reading = self.status == "read", (self.page, self.version, self.title, self.names or None, self.printed_byline, self.regions)
+        extra = (self.year, self.year_kind, self.doi, self.byline, self.discrepancy)
+        rules = {
+            "read gives page, version, title, names, printed_byline and regions, insufficient_evidence only its reason": (
+                all(value is not None for value in reading) if read else not any(value is not None for value in (*reading, *extra))
+            ),
+            "a reason exactly with insufficient_evidence": read == (self.reason is None),
+            "year and year_kind together, with the year's region": (self.year is None) == (self.year_kind is None)
+            and (self.regions is None or (self.regions.year is None) == (self.year is None)),
+            "byline exactly for another version, discrepancy exactly with wrong": (self.byline is not None) == (self.version == "other")
+            and (self.discrepancy is not None) == (self.byline == "wrong"),
+        }
+        if broken := [rule for rule, holds in rules.items() if not holds]:
+            raise ValueError("; ".join(broken))
+        return self
+
+
+class ImageAnswer(_Strict):
+    """Content of `image_<role>/image_<role>.answer.yaml`, beside its task: one reading per work of its task."""
+
+    readings: list[ImageReading]
+
+
+Stage = Literal["worker", "checker", "correction", "arbiter", "image_worker", "image_checker", "image_arbiter", "outcome"]
 Role = Literal["worker", "checker", "arbiter"]
 
 
@@ -569,7 +648,12 @@ class StageRecord(_Strict):
 
 
 class ItemOutcome(_Strict):
-    """The terminal state of a unit: accepted with the chosen gated candidate, declined, refused, or its work unresolved."""
+    """The terminal state of a unit: accepted with the chosen gated candidate, declined, refused, or its work unresolved.
+
+    A bibliography the image readers agreed on is accepted without candidate: its value the work's metadata fields and
+    bibliography, its binding the page images (`schema.ImageBinding`). A work they read but leave open keeps its code
+    outcome bound to their page images: a failed image recheck.
+    """
 
     work: str
     item: str
@@ -580,7 +664,7 @@ class ItemOutcome(_Strict):
     ref: schema.Sha256 | None = None
     candidate: Candidate | None = None
     value: JsonValue = None
-    binding: schema.EvidenceBinding | None = None
+    binding: schema.EvidenceBinding | schema.ImageBinding | None = None
     decided: dict[Role, str] = {}  # the model of each role that decided
     reasons: list[str] = []
 

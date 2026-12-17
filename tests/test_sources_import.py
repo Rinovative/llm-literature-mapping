@@ -64,6 +64,7 @@ Responsibilities:
     file in other case, repeated spaces of an original path in the report, a PDF that PDFium cannot read, pending in the
     script's report, a given path that does not exist and a held project lock, each refused before anything is
     written, and the script's one-line refusal of the lock without a PDF argument
+  - Check that a bibliography verified by agent on page images names the work also when its PDF has no usable text
 
 Design principles:
   - The PDFs are built once per session from page texts (the builder of test_sources_identify), and the project is
@@ -96,6 +97,8 @@ from typing import IO, Any
 import pytest
 import yaml
 from test_common_locks import held
+from test_outputs_xlsx import _pdf as _pages_pdf
+from test_project_rekey import LEE, _lee, _on_images
 from test_review_run import CLAUDE_REPORT, FAKE
 from test_sources_identify import OPENALEX, SETTINGS, TAXONOMY, FakeApi, _pdf, _set_metadata, _work, oa_work
 
@@ -373,7 +376,7 @@ def _current(project: Path, work: schema.Work) -> bool:
     """Return whether the four bibliographic checks of the work are current against its filed PDF's page texts."""
     assert work.metadata.pdf is not None
     binding = checks.binding(text.load_page_texts(project / "pdfs" / work.metadata.pdf.name, project.parent / "cache" / "pages"))
-    return all(checks.is_checked(work, path, binding) for path in checks.BIBLIOGRAPHIC_PATHS)
+    return all(checks.is_checked(work, path, binding) for path in schema.BIBLIOGRAPHIC_PATHS)
 
 
 def test_an_import_reaches_every_outcome_writes_the_records_files_and_lists_and_a_second_run_files_them(
@@ -795,6 +798,17 @@ def test_a_checked_byline_without_transliteration_stays_pending_with_its_values(
     assert set(store.load_project(project).works) == {ALPHA, BETA, GAMMA}
     assert [result.reason for result in _run(project, "elsewhere/wang.pdf", launcher=agents).pdfs] == [result.reason]
     assert len(agents.calls) == 2  # the applied check is not run again
+
+
+def test_a_bibliography_verified_on_page_images_names_the_work_also_without_usable_text(tmp_path: Path) -> None:
+    blank = _pages_pdf(("",))  # a page without text layer
+    data = _lee(LEE)
+    data["metadata"] |= {"doi": "10.1/lee", "identified_from": {"artifact": "openalex", "ref": "W1"}}
+    data["metadata"]["pdf"]["sha256"] = hashlib.sha256(blank).hexdigest()
+    (tmp_path / "cache" / "pages").mkdir(parents=True)  # the identification's page-text cache under the cache folder
+    (tmp_path / "lee.pdf").write_bytes(blank)
+    work = schema.Work.model_validate(_on_images(data, blank))
+    assert importer._eligible(work, tmp_path / "lee.pdf", tmp_path / "cache") == ""
 
 
 def _taken_key(project: Path) -> None:

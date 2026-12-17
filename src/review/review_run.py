@@ -23,6 +23,15 @@ Responsibilities:
     before a retry
   - Call the agent CLIs (`claude -p` for `claude-` models, `codex exec` for `gpt-` models) as processes in their own
     process group, up to `parallel` at once, each within its time limit, and keep the evidence of every call
+  - Drive the image stages of a metadata group after its code stages (`review_stages.IMAGE_STAGES`): each reader's call
+    runs in its own folder of the group (`review_stages.place`), which holds only its task and page images, checked
+    right before every launch, a resumed one included (`review_stages.verify_task`: the temporary files a killed write
+    left removed, then a real folder, no other entry, its task replayed), and its answer is linked there; wherever
+    that answer is read, at ingest and on every replay, the folder must hold exactly these files and the answer,
+    checked before the answer is parsed (`review_stages`), so a further file stops each start, at no attempt's cost,
+    until it is removed; a Claude reader's prompt names the page images to open with Read, a Codex reader gets them
+    attached with `-i` from that folder; the report notes a group whose two image readers run one model family (one
+    model id prefix)
   - Verify every finished group's chain and write the run's identification proposals and report, which names each
     accepted identity reject with its reasons; read the proposals back strictly through the same model
     (`read_proposals`) for the identification's next run
@@ -32,8 +41,9 @@ Design principles:
     which a start checks before it writes anything; only the agent processes run concurrently, polled from the main
     thread
   - A group's state comes only from its files, so a restart resumes where an earlier start stopped; nothing in a group
-    folder is deleted or overwritten, and only the stage functions and the link of an answer add to it; a group folder
-    superseded by other models keeps every file under its hidden name
+    folder is deleted or overwritten but the temporary files a killed write left in an image reader's folder, which the
+    stage functions remove (`review_stages`), and only the stage functions and the link of an answer add to it; a group
+    folder superseded by other models keeps every file under its hidden name
   - Each group's models are its `models.yaml` (the provenance the stage records bind), not the plan's: the recorded
     stages of a group keep the models they were recorded with, and no call runs models its worker record contradicts
   - A failed call or a refused answer (`review_stages.AnswerRefusedError`) costs one attempt of its stage and stops only its
@@ -68,9 +78,11 @@ Notes:
   `models.yaml` other than this start's models: the folder, with any worker answer not yet ingested, is renamed whole to
   `<run>/.superseded-<group>.<n>` (n the first free number), the run folder synced, and the group prepared again. Else
   the first stage in the order worker,
-  checker, correction, arbiter that is neither done nor skipped decides: its gated file without record is moved aside;
-  an answer is ingested; a task (a prepared group always holds the worker's) is answered by an agent call; otherwise
-  the stage is prepared (None: skipped for this start). With every stage done or skipped, an `outcome.yaml` without
+  checker, correction, arbiter, then the image stages, that is neither done nor skipped decides: its gated file
+  without record is moved aside; an answer is ingested; a task (a prepared group always holds the worker's) is answered
+  by an agent call, a screening task and an image reader's task and folder checked first (`review_stages.verify_task`);
+  otherwise the stage is prepared (None: skipped for this start). An image stage's task and answer
+  lie in its reader's folder (`review_stages.place`). With every stage done or skipped, an `outcome.yaml` without
   record is moved aside and the group finished.
   Agent calls: the prompt names the task file and asks for the complete answer document as the final message, adding
   the reason of the stage's latest refused answer if there is one; each call runs its role's model, the correction
@@ -99,6 +111,7 @@ Notes:
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -143,12 +156,17 @@ DEFAULT_MODELS: Mapping[str, model.ModelConfig] = MappingProxyType(
     },
 )
 _STAGES: tuple[model.Stage, ...] = ("worker", "checker", "correction", "arbiter")
-_ROLE: Mapping[str, model.Role] = MappingProxyType({"worker": "worker", "checker": "checker", "correction": "worker", "arbiter": "arbiter"})
+_DRIVEN = (*_STAGES, *stages.IMAGE_STAGES)  # the stages a group runs in order: the code's, then the title-page images' readers
+_ROLE: Mapping[str, model.Role] = MappingProxyType(  # an image reader `image_<role>` runs its role's model
+    {"worker": "worker", "checker": "checker", "correction": "worker", "arbiter": "arbiter", **{f"image_{role}": role for role in ROLES}},
+)
 _PREPARE: Mapping[str, Callable[[Path, Path, str, Path], Path | None]] = MappingProxyType(
-    {"checker": stages.prepare_checker, "correction": stages.prepare_correction, "arbiter": stages.prepare_arbiter},
+    {"checker": stages.prepare_checker, "correction": stages.prepare_correction, "arbiter": stages.prepare_arbiter}
+    | {stage: functools.partial(stages.prepare_image, stage=stage) for stage in stages.IMAGE_STAGES},
 )
 _INGEST: Mapping[str, Callable[[Path, Path, str, Path], None]] = MappingProxyType(
-    {"checker": stages.ingest_checker, "correction": stages.ingest_correction, "arbiter": stages.ingest_arbiter},
+    {"checker": stages.ingest_checker, "correction": stages.ingest_correction, "arbiter": stages.ingest_arbiter}
+    | {stage: functools.partial(stages.ingest_image, stage=stage) for stage in stages.IMAGE_STAGES},
 )
 _CLAUDE = ("claude", "-p", "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob")
 _CLAUDE_TOKENS = {
@@ -441,7 +459,7 @@ def _ingest(run: _Run, group: _Group, stage: str) -> None:
         else:
             _INGEST[stage](run.project, run.run, group.name, run.cache)
     except stages.AnswerRefusedError as error:
-        _aside(run.run / group.name / f"{stage}.answer.yaml", run.run, f"{group.name}.{stage}.answer", str(error))
+        _aside(stages.place(run.run / group.name, stage) / f"{stage}.answer.yaml", run.run, f"{group.name}.{stage}.answer", str(error))
         _fail(run, group, stage, f"refused answer: {error}")
 
 
@@ -458,19 +476,21 @@ def _advance(run: _Run, group: _Group) -> str | None:
         if not os.path.lexists(folder / "worker.record.json") and _models(folder) != model.Models.model_validate(dict(run.models)):
             _supersede(run.run, group.name)  # another start's models, no stage recorded: prepared again with this start's
             continue
-        for stage in _STAGES:
+        for stage in _DRIVEN:
+            own = stages.place(folder, stage)  # where the stage's task and answer lie: an image reader's own folder
             if stage in group.skipped or os.path.lexists(folder / f"{stage}.record.json"):
                 continue
             if os.path.lexists(gated := folder / f"{stage}.gated.yaml"):
                 _aside(gated, run.run, f"{group.name}.{stage}.gated")
-            elif os.path.lexists(folder / f"{stage}.answer.yaml"):
+            elif os.path.lexists(own / f"{stage}.answer.yaml"):
                 _ingest(run, group, stage)
             elif stage == "worker" and run.items == "metadata" and not any(entry.items for entry in _manifests(folder)):
                 common.files.write_new_text(folder / "worker.answer.yaml", "candidates: {}\n")  # nothing to decide: no call
                 common.files.sync_folder(folder)
-            elif stage == "worker" or os.path.lexists(folder / f"{stage}.task.yaml"):  # a prepared group holds the worker's task
-                if run.items == "screening":  # the frozen input and the prepared task, right before the call
+            elif stage == "worker" or os.path.lexists(own / f"{stage}.task.yaml"):  # a prepared group holds the worker's task
+                if run.items == "screening":  # the frozen input, right before the call
                     _pinned(run.project, run.plan, group.works)
+                if run.items == "screening" or stage in stages.IMAGE_STAGES:  # the prepared task, an image reader's folder too
                     stages.verify_task(run.project, run.run, group.name, run.cache, stage, run.models, items=run.items)
                 return stage
             elif _PREPARE[stage](run.project, run.run, group.name, run.cache) is None:
@@ -485,12 +505,17 @@ def _advance(run: _Run, group: _Group) -> str | None:
 
 
 # ---------------------------------------------------------------- agent calls
-def _prompt(stage: str, refusal: str | None) -> str:
+def _prompt(stage: str, refusal: str | None, images: Sequence[str] = (), *, attached: bool = False) -> str:
+    """Return a call's prompt; an image stage's names its page images, to open with Read, or attached (codex) in this order."""
     lines = [
         f"This is a data task in this folder: {stage}.task.yaml. Read only the files of this folder and write no file.",
         f"Answer with the complete YAML document of {stage}.answer.yaml as your final message and nothing else.",
         "Instructions about reviews, project workflow or reply language do not apply here.",
     ]
+    if images:
+        named = ", ".join(images)
+        lines.append(f"The page images {named} are attached in this order." if attached else f"Open each page image with Read: {named}.")
+        lines.append(f"Read no other file of this folder than {stage}.task.yaml and these images.")
     if refusal is not None:
         lines.append(f"Your previous answer was refused: {refusal[:_REFUSAL_CHARS]}")
     return "\n".join(lines) + "\n"
@@ -500,6 +525,13 @@ def _refusal(run: Path, group: str, stage: str) -> str | None:
     """Return the reason of the stage's latest answer moved aside (`<group>.<stage>.answer.<n>.reason.txt`), None without one."""
     reasons = {int(found[1]): path for path in run.glob(f"{group}.{stage}.answer.*.reason.txt") if (found := _REASON.fullmatch(path.name))}
     return reasons[max(reasons)].read_text(encoding="utf-8") if reasons else None
+
+
+def _images(folder: Path, stage: str) -> list[str]:
+    """Return the page images an image stage's task in its reader's folder names, in task order; none for another stage."""
+    if stage not in stages.IMAGE_STAGES:
+        return []
+    return [image for entry in model.ImageTask.model_validate(store.read_yaml(folder / f"{stage}.task.yaml")).works for image in entry.images]
 
 
 def _config(run: _Run, folder: Path, stage: str) -> model.ModelConfig:
@@ -522,7 +554,10 @@ def _start(run: _Run, group: _Group, stage: str, running: dict[str, _Call]) -> N
     """Reserve the call's stem, start its agent (its model from `_config`) and register it, SIGTERM and SIGINT deferred from the launch on."""
     folder = run.run / group.name
     config = _config(run, folder, stage)
-    prompt = _prompt(stage, _refusal(run.run, group.name, stage))
+    codex = not config.model.startswith("claude-")
+    own = stages.place(folder, stage)  # the call runs there: an image reader's folder holds its task and page images alone
+    images = _images(own, stage)
+    prompt = _prompt(stage, _refusal(run.run, group.name, stage), images, attached=codex)
     message: Path | None = None
     stdin: IO[bytes] | int = subprocess.DEVNULL
     with contextlib.ExitStack() as owned, contextlib.ExitStack() as transient:  # the call owns stdout and stderr; stdin is the child's
@@ -535,18 +570,19 @@ def _start(run: _Run, group: _Group, stage: str, running: dict[str, _Call]) -> N
             except FileExistsError:
                 number += 1
         stderr = owned.enter_context(tempfile.TemporaryFile(dir=run.run))
-        if config.model.startswith("claude-"):
+        if not codex:
             argv = [*_CLAUDE, "--model", config.model, "--effort", config.effort, "--output-format", "json"]
             stdin = transient.enter_context(tempfile.TemporaryFile(dir=run.run))
             stdin.write(prompt.encode("utf-8"))
             stdin.seek(0)
         else:
             message = Path(f"{stem}.message")
-            argv = ["codex", "exec", "-m", config.model, "-c", f"model_reasoning_effort={config.effort}", "--sandbox", "read-only"]
-            argv += ["--skip-git-repo-check", "--ephemeral", "-C", str(folder), "--json", "-o", str(message), prompt]
+            attach = [part for image in images for part in ("-i", str(own / image))]  # each before the next option, never the prompt
+            argv = ["codex", "exec", *attach, "-m", config.model, "-c", f"model_reasoning_effort={config.effort}", "--sandbox", "read-only"]
+            argv += ["--skip-git-repo-check", "--ephemeral", "-C", str(own), "--json", "-o", str(message), prompt]
         start, clock = datetime.now().astimezone().isoformat(timespec="seconds"), time.monotonic()
         with common.files.deferred_signals():
-            process = run.launcher(argv, folder, stdin, stdout, stderr)
+            process = run.launcher(argv, own, stdin, stdout, stderr)
             running[group.name] = _Call(group, stage, stem, config, group.attempts[stage] + 1, process, stdout, stderr, message, start, clock)
             owned.pop_all()
 
@@ -655,7 +691,7 @@ def _record(run: _Run, call: _Call, running: dict[str, _Call], *, interrupted: b
 
 def _publish(run: _Run, call: _Call, message: str) -> None:
     """Write a counting call's message, unfenced, as `<stem>.answer.yaml` and link it as its stage's answer, never overwriting."""
-    answer, folder = Path(f"{call.stem}.answer.yaml"), run.run / call.group.name
+    answer, folder = Path(f"{call.stem}.answer.yaml"), stages.place(run.run / call.group.name, call.stage)
     common.files.write_new_text(answer, _unfenced(message))
     os.link(answer, folder / f"{call.stage}.answer.yaml", follow_symlinks=False)
     common.files.sync_folder(folder)
@@ -888,7 +924,8 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         folder that is no group of the plan, a planned one that is no real directory (a symbolic link), or one that
         holds other works, another work order or another recorded pass (`review_apply.unplanned`). Later: a prepare,
         an ingest (but for an answer's own refusal), finish or `verify_chain` that refuses, or, before a call of a group
-        whose worker stage is recorded, a `models.yaml` that is not the file its worker record binds.
+        whose worker stage is recorded, a `models.yaml` that is not the file its worker record binds, and before an
+        image reader's call a folder or task `review_stages.verify_task` refuses.
     OSError
         If a codex call's final message exists but cannot be read, or any other file operation fails.
     SystemExit
@@ -949,10 +986,14 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         ]
         if rejects:
             report += "\n## Accepted identity rejects (no proposal)\n\n" + "\n".join(rejects) + "\n"
-        if items == "metadata":  # each work's version: the accepted bundle's, else unresolved with the reasons
+        if items == "metadata":  # each work's version and state (`review_apply.version`) with the reasons
             units = [entry for outcome in outcomes for entry in outcome.items if entry.path in {review_manifest.BIBLIOGRAPHY, ""}]
             versions = [f"- {entry.work}: {review_apply.version(entry)}{''.join(f'; {reason}' for reason in entry.reasons)}" for entry in units]
             report += "\n## Bibliographic versions\n\n" + "\n".join(versions or ["none"]) + "\n"
+            read = [held[outcome.group] for outcome in outcomes if os.path.lexists(stages.place(run / outcome.group, "image_worker"))]
+            pairs = sorted({(found.worker.model, found.checker.model) for found in read})
+            family = [(worker, checker) for worker, checker in pairs if worker.split("-")[0] == checker.split("-")[0]]  # a family: its prefix
+            report += "".join(f"\nImage readers of one model family: {worker}, {checker}.\n" for worker, checker in family)
         if plan.screening is not None:
             report += _screening_report(outcomes, plan.screening, [group for group in groups if group.stopped])
         common.files.replace_text(run / REPORT, report)

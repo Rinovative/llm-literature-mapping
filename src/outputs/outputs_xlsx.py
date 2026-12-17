@@ -7,8 +7,9 @@ Responsibilities:
   - Mark every statement whose item the review has not checked against the current PDF (`outputs_checks.checked`, D2):
     italic grey text; the next column shows the word for checked or else the locator's status word; a legend row at the
     top of each sheet explains it
-  - Mark the overview title of every work whose bibliography is not checked (`outputs_checks.checked` on
-    `metadata.title`, all four bibliographic fields) the same way, and explain it in the legend
+  - Mark the overview title of every work whose bibliography is not checked (all four bibliographic fields,
+    `outputs_checks.bibliography_state`) the same way, write the agent's word after a title verified by agent on its
+    page images and leave one evidenced by code plain, and explain the three states in the legend
   - Compute the current binding of each work's PDF from the page-text cache (`outputs_checks.current_bindings`)
   - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet, the
     number of marked cells and why each unchecked bibliography is not checked
@@ -162,11 +163,14 @@ _STATUS_WORDS: Mapping[str, tuple[str, str]] = MappingProxyType(
     },
 )
 _CHECKED = ("geprüft", "checked")  # status word of a statement whose item is checked
+_AGENT = (checks.AGENT_MARKERS["de"], checks.AGENT_MARKERS["en"])  # after a title whose bibliography is verified by agent
 _LEGEND = (
     "Kursiv grau: Aussage von der Prüfung nicht gegen das aktuelle PDF geprüft; ihr Status steht in der Spalte daneben. "
-    "Ein kursiv grauer Titel: Bibliographie (Titel, Autoren, Jahr, Zitierlabel) nicht gegen das aktuelle PDF geprüft.",
+    "Ein kursiv grauer Titel: Bibliographie (Titel, Autoren, Jahr, Zitierlabel) nicht gegen das aktuelle PDF geprüft; "
+    f"ein Titel mit{_AGENT[0]}: vom Agenten auf den Bildern der Titelseite des aktuellen PDF geprüft.",
     "Italic grey: statement not checked by the review against the current PDF; its status is in the column next to it. "
-    "An italic grey title: bibliography (title, authors, year, citation label) not checked against the current PDF.",
+    "An italic grey title: bibliography (title, authors, year, citation label) not checked against the current PDF; a "
+    f"title with{_AGENT[1]}: verified by agent on the title-page images of the current PDF.",
 )
 _OTHER = ("(andere)", "(other)")  # group of the questions that name no guiding question
 _NONE = ("(keine)", "(none)")  # question of the method groups that serve no guiding question
@@ -181,6 +185,7 @@ class _Words:
     headers: Mapping[str, str]
     statuses: Mapping[str, str]
     checked: str
+    agent: str
     legend: str
     other: str
     none: str
@@ -194,6 +199,7 @@ def _words(language: str) -> _Words:
         {key: pair[index] for key, pair in _HEADERS.items()},
         {key: pair[index] for key, pair in _STATUS_WORDS.items()},
         _CHECKED[index],
+        _AGENT[index],
         _LEGEND[index],
         _OTHER[index],
         _NONE[index],
@@ -269,6 +275,12 @@ class _View:
         """Return whether the work's item at the path is checked against the current PDF."""
         return checks.checked(self.bindings, work, path)
 
+    def title(self, work: schema.Work) -> _Cell:
+        """Return the overview title by its bibliography's state: plain by code, with the agent's word by agent, else marked."""
+        state = checks.bibliography_state(self.bindings, work)
+        title = work.metadata.title
+        return title if state == "code" else title + self.words.agent if state else _Marked(title)
+
     def statement(self, statement: schema.Statement | None, work: schema.Work, implementation: schema.Implementation) -> list[_Cell]:
         """Return the statement cell of an implementation, marked unless the implementation is checked, and its status word."""
         if statement is None:
@@ -299,7 +311,7 @@ class _View:
                     [
                         key,
                         metadata.citation_label,
-                        metadata.title if self.checked(work, "metadata.title") else _Marked(metadata.title),
+                        self.title(work),
                         metadata.year,
                         self._tiers.get(classification.tier, classification.tier) if classification.tier else None,
                         self._clusters.get(classification.cluster, classification.cluster) if classification.cluster else None,

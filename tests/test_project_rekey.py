@@ -16,7 +16,8 @@ Responsibilities:
     refused, whose four stamps hold one stale or whose PDF record has no sha256 (its filed PDF is copied without a
     comparison); a retained key or PDF name stays reserved without regard to case, a key that fits its data is kept
     against a changed work with deterministic collision suffixes, and a checked surname without transliteration keeps
-    its names with the status "checked, naming unresolved"
+    its names with the status "checked, naming unresolved"; a bibliography verified by agent on page images is admitted
+    also without usable text, while four current checks on mixed evidence keep the names
   - Check that an audit entry is copied as history, only the implementation selector of its path renamed, that
     `origin_url` stays, and that a PDF source path holding U+2028 is carried intact
   - Check the refusals, one per class (a statement or resource check, a re-keyed source, an invalid source, a sha256
@@ -118,7 +119,7 @@ REPORTS = {
         map(store.pdf_sources_row, [store.PDF_SOURCES_HEADER, (OLD, OLD_PDF, "legacy/alpha.pdf", SHA), (BETA, "", "legacy/beta.pdf", "")])
     ),
 }
-ALL_PATHS = ", ".join(sorted(checks.BIBLIOGRAPHIC_PATHS))
+ALL_PATHS = ", ".join(sorted(schema.BIBLIOGRAPHIC_PATHS))
 LEE = "2019_Lee_Gamma_model"  # its checked data (`_lee`) give 2020_Lee_Gamma_model
 REPEATED = "declared by more than one work, compared without regard to case"
 BARE = "the bare PDF name of another retained work without PDF"
@@ -153,7 +154,7 @@ def _stamped(data: dict[str, Any], binding: schema.EvidenceBinding) -> dict[str,
     """Return the work data with the four bibliographic checks against the binding."""
     work, evidence = schema.Work.model_validate(data), binding.model_dump(mode="json")
     stamp = {"outcome": "confirmed", "evidence": evidence, "worker": "w", "checker": "c", "run": "title"}
-    made = [stamp | {"field": path, "digest": checks.item_digest(work, path, binding)} for path in sorted(checks.BIBLIOGRAPHIC_PATHS)]
+    made = [stamp | {"field": path, "digest": checks.item_digest(work, path, binding)} for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
     return data | {"checks": made}
 
 
@@ -327,7 +328,7 @@ def test_the_four_checks_are_copied_verbatim_and_hold_against_the_renamed_pdf(
     assert bibliography is not None
     assert {locator.source.ref for locator in (bibliography.title, bibliography.byline, bibliography.year) if locator is not None} == {NEW_PDF}
     assert checks.binding(text.load_page_texts(target / "pdfs" / NEW_PDF, cache)) == binding
-    assert all(checks.is_checked(alpha, path, binding) for path in checks.BIBLIOGRAPHIC_PATHS)
+    assert all(checks.is_checked(alpha, path, binding) for path in schema.BIBLIOGRAPHIC_PATHS)
 
 
 def test_alternative_values_change_only_at_reference_positions(rekeyed: tuple[rekey.RekeyResult, Path]) -> None:
@@ -408,6 +409,30 @@ def test_only_a_work_with_four_current_checks_gets_a_new_name(tmp_path: Path, ca
     assert _files(tmp_path / "out" / "pdfs") == {"2020_Lee_Gamma_model.pdf": PDF_BYTES, f"{stale}.pdf": PDF_BYTES, f"{unstamped}.pdf": PDF_BYTES}
     report = (tmp_path / "out" / "reports" / "rekey.md").read_text(encoding="utf-8")
     assert all(f"| {key} | {rekey.UNCHECKED} |" in report for key in (stale, missing, unstamped))
+
+
+def _on_images(data: dict[str, Any], pdf: bytes) -> dict[str, Any]:
+    """Return the work data with the four bibliographic checks on page images of the PDF, as the image readers write them."""
+    work = schema.Work.model_validate(data)
+    evidence = schema.ImageBinding(pdf_sha256=hashlib.sha256(pdf).hexdigest(), pages=[1], images_sha256="b" * 64, render="png/1")
+    stamp = {"outcome": "corrected", "evidence": evidence.model_dump(mode="json"), "worker": "w", "checker": "c", "run": "images"}
+    made = [stamp | {"field": path, "digest": checks.item_digest(work, path, evidence)} for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
+    return data | {"checks": made}
+
+
+def test_a_bibliography_verified_on_page_images_gets_a_new_name_also_without_usable_text(tmp_path: Path, cache: Path) -> None:
+    blank = _pdf(("",))  # a page without text layer
+    work = _lee(LEE)
+    work["metadata"]["pdf"]["sha256"] = hashlib.sha256(blank).hexdigest()
+    source = _write_folder(tmp_path / "project", [_on_images(work, blank)], [], {f"{LEE}.pdf": blank}, referencing=False)
+    result = rekey.rekey_project(source, tmp_path / "out", cache)
+    assert (dict(result.keys), dict(result.retained)) == ({LEE: "2020_Lee_Gamma_model"}, {})
+
+
+def test_four_current_checks_on_mixed_evidence_keep_the_names(binding: schema.EvidenceBinding) -> None:
+    data = _stamped(_lee(LEE), binding)
+    data["checks"][0] = _on_images(_lee(LEE), PDF_BYTES)["checks"][0]  # one on the page images, three on the page texts
+    assert rekey.classify(schema.Work.model_validate(data), binding) == (rekey.UNCHECKED, checks.MIXED_EVIDENCE)
 
 
 def _retained(folder: Path, work: dict[str, Any], pdf: bytes, cache: Path) -> tuple[str, str]:

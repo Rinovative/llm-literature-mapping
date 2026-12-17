@@ -6,6 +6,7 @@ Responsibilities:
   - Check that quotes refuse a page below 1 and a blank place or quote, that candidates refuse an unknown action or a
     malformed proposal id, and that a run plan refuses a repeated group name; that only a screening plan pins a
     selection, whose manifests are exactly its planned candidates, and another plan's file names none
+  - Check the fields an image reading must and must not give per status and version
 
 Design principles:
   - Candidates built inline; the expected reference is computed from the documented payload, not by the module
@@ -80,3 +81,38 @@ def test_only_a_screening_plan_pins_a_selection_and_another_plan_writes_none() -
     for data, message in refused:
         with pytest.raises(ValidationError, match=message):
             model.RunPlan.model_validate(data)
+
+
+REGIONS = {"title": "centre", "byline": "under the title", "version": "journal header"}
+READ = {"work": "W1", "images": "a" * 64, "status": "read", "page": 1, "version": "published", "title": "T", "names": [{"family": "F"}]}
+READ |= {"printed_byline": "F*", "year": 2004, "year_kind": "publication", "regions": REGIONS | {"year": "journal header"}}
+OTHER = READ | {"version": "other", "year": None, "year_kind": None, "regions": REGIONS, "byline": "compatible"}
+INSUFFICIENT = {"work": "W1", "images": "a" * 64, "status": "insufficient_evidence", "reason": "blank"}
+
+
+@pytest.mark.parametrize(
+    ("reading", "broken"),
+    [
+        (READ, None),
+        (OTHER, None),
+        (OTHER | {"byline": "wrong", "discrepancy": "an author missing"}, None),
+        (INSUFFICIENT, None),
+        (READ | {"names": []}, "read gives page, version, title, names, printed_byline and regions"),
+        (READ | {"printed_byline": None}, "read gives page, version, title, names, printed_byline and regions"),
+        (READ | {"status": "insufficient_evidence", "reason": "blank"}, "insufficient_evidence only its reason"),
+        (INSUFFICIENT | {"printed_byline": "F*"}, "insufficient_evidence only its reason"),
+        (READ | {"reason": "r"}, "a reason exactly with insufficient_evidence"),
+        (READ | {"year_kind": None}, "year and year_kind together"),
+        (READ | {"regions": REGIONS}, "with the year's region"),
+        (READ | {"byline": "compatible"}, "byline exactly for another version"),
+        (OTHER | {"byline": None}, "byline exactly for another version"),
+        (OTHER | {"discrepancy": "d"}, "discrepancy exactly with wrong"),
+        (READ | {"page": 0}, "greater than or equal to 1"),
+    ],
+)
+def test_an_image_reading_gives_exactly_the_fields_of_its_status_and_version(reading: dict[str, object], broken: str | None) -> None:
+    if broken is None:
+        model.ImageReading.model_validate(reading)
+        return
+    with pytest.raises(ValidationError, match=broken):
+        model.ImageReading.model_validate(reading)

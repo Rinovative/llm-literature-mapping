@@ -16,6 +16,7 @@ Responsibilities:
     a formula or an error value staying strings, XML-invalid characters dropped from texts and link targets, the refusal of a
     text beyond the cell limit, the headers in both project languages, equal content and fixed document times from two builds,
     and the refusal of an existing output without a stray temporary file
+  - Check the overview's title verified by agent on page images and the mark of four checks on mixed evidence
 
 Design principles:
   - The project folder is written by `write_record` from validated dictionaries, so the build reads what the store loads; the
@@ -182,9 +183,12 @@ def _write_project(folder: Path, language: str = "en", second_name: str = "Impl 
     return folder
 
 
-def _check(folder: Path, path: str) -> None:
-    """Record a check of Alpha's item at the path against the current binding of its PDF, replacing one of the same path."""
+def _check(folder: Path, path: str, *, images: bool = False) -> None:
+    """Record a check of Alpha's item at the path against the current binding of its PDF (or its page images), replacing one of the same path."""
+    binding: schema.EvidenceBinding | schema.ImageBinding
     binding = checks.binding(text.load_page_texts(folder / "pdfs" / f"{ALPHA}.pdf", folder.parent / "cache"))
+    if images:
+        binding = schema.ImageBinding(pdf_sha256=binding.pdf_sha256, pages=[1], images_sha256="b" * 64, render="png/1")
     work_path = folder / "works" / f"{ALPHA}.yaml"
     work = schema.Work.model_validate(store.read_yaml(work_path))
     data = {"field": path, "outcome": "confirmed", "digest": checks.item_digest(work, path, binding), "worker": "w", "checker": "c", "run": "run1"}
@@ -385,9 +389,9 @@ def test_the_overview_marks_a_title_unless_the_whole_bibliography_is_checked(tmp
     _edit_work(folder, BETA, lambda work: work.update(implementations=[]))  # no statement, still a title that shows its status
     missing, sheet = _overview(folder, "missing.xlsx")
     assert (_marked(sheet, "C3"), _marked(sheet, "C4"), sheet["M4"].value) == (True, True, 0)
-    paths = ", ".join(sorted(checks.BIBLIOGRAPHIC_PATHS))
+    paths = ", ".join(sorted(schema.BIBLIOGRAPHIC_PATHS))
     assert dict(missing.unchecked_bibliographies) == {ALPHA: f"missing or stale checks of {paths}", BETA: "no PDF declared"}
-    for path in sorted(checks.BIBLIOGRAPHIC_PATHS):
+    for path in sorted(schema.BIBLIOGRAPHIC_PATHS):
         _check(folder, path)
     current, sheet = _overview(folder, "current.xlsx")
     assert (sheet["C3"].value, _marked(sheet, "C3"), _marked(sheet, "C4")) == ("Title Alpha 2020", False, True)
@@ -396,6 +400,19 @@ def test_the_overview_marks_a_title_unless_the_whole_bibliography_is_checked(tmp
     stale, sheet = _overview(folder, "stale.xlsx")
     assert _marked(sheet, "C3")
     assert stale.unchecked_bibliographies[ALPHA] == "missing or stale checks of metadata.title"
+
+
+def test_the_overview_names_a_title_verified_by_agent_on_its_page_images(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, ALPHA, _with_bibliography)
+    for path in sorted(schema.BIBLIOGRAPHIC_PATHS):
+        _check(folder, path, images=True)
+    summary, sheet = _overview(folder, "agent.xlsx")
+    shown = (sheet["C3"].value, _marked(sheet, "C3"), ALPHA in summary.unchecked_bibliographies)
+    assert shown == ("Title Alpha 2020 [verified by agent]", False, False)
+    _check(folder, "metadata.title")  # one check on the page texts beside three on the images
+    mixed, sheet = _overview(folder, "mixed.xlsx")
+    assert (_marked(sheet, "C3"), mixed.unchecked_bibliographies[ALPHA]) == (True, checks.MIXED_EVIDENCE)
 
 
 def test_the_summary_names_why_each_pdf_has_no_current_binding(tmp_path: Path) -> None:

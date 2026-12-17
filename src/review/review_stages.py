@@ -7,9 +7,11 @@ Responsibilities:
     before them
   - Ingest each stage's answer: validate it strictly against the units and refs its task offers, gate every candidate
     with `review_gate.gate`, write `<stage>.gated.yaml` and last `<stage>.record.json`; check a prepared stage before
-    its call as its ingest first checks it (`verify_task`)
+    its call as its ingest first checks it, an image reader's own folder too (`verify_task`)
   - Decide every unit's next stage or terminal state with one table (`transition`), write `outcome.yaml` with its
     record (`finish`) and replay a whole chain against the project, the PDFs and the files (`verify_chain`)
+  - In the metadata pass, send each work whose code outcome is admitted (`admitted`) to two blind image readers and,
+    when they differ, a third (`prepare_image`, `ingest_image`), and decide its bibliography from two agreeing readings
 
 Design principles:
   - Fail closed before anything is written: a run folder inside the project, a group that is no real folder directly in
@@ -40,7 +42,8 @@ Notes:
   per work across the worker's and the checker's additions. Verdicts, replies and decisions name the work, the unit and
   a ref.
   Group files: `<key>.pages.txt` (works with items), `manifest.yaml`, `models.yaml`, per stage `<stage>.task.yaml`,
-  `<stage>.answer.yaml`, `<stage>.gated.yaml` and `<stage>.record.json`, finally `outcome.yaml` and `outcome.record.json`.
+  `<stage>.answer.yaml`, `<stage>.gated.yaml` and `<stage>.record.json`, finally `outcome.yaml` and `outcome.record.json`;
+  an image stage's task and answer lie in its reader's own folder `<stage>/` (`place`) with its page images.
   A stage with no unit to decide is skipped: its prepare returns None and writes nothing.
   Models: `prepare_worker` writes the given models to `models.yaml`, `ingest_worker` refuses a `models.yaml` that differs
   from the models it is given, and every later call reads them from the file the worker's record binds.
@@ -64,8 +67,9 @@ Notes:
   Records bind the project (folder name, `project.yaml`), each file under `taxonomy/` (the gate reads the block
   hierarchy, which the vocabulary does not show), every group file the stage read or wrote (the page files, manifests
   and models, every file of the stages done before it, whose records it verifies, and its own task, answer and gated
-  file, or its outcome), the owner records, every work record (relation targets), the page texts the stage used
-  (`project_checks.binding`), the vocabulary digest, the models and the upstream record. A YAML group file is parsed
+  file, an image stage's with the page images of its folder, or its outcome), the owner records, every work record
+  (relation targets), the page texts the stage used (`project_checks.binding`), the vocabulary digest, the models and
+  the upstream record. A YAML group file is parsed
   from the very bytes noted for it (`project_store.parse_yaml`); the store loads the project from its paths, so the
   project is loaded between two reads of its files.
   Transition table (`transition`; W the worker's position, C the checker's proposal, both gated or refused):
@@ -78,6 +82,52 @@ Notes:
   An out-of-scope work gives one `unresolved` outcome (item `work`); accepted identity proposals (`propose_identity`)
   are listed in `identity` of the outcome, not in `items`, while an accepted identity reject is an item whose first
   reason is `rejected: <its reason>`.
+  Image route (metadata pass, after the code stages, before the outcome; stages `image_worker`, `image_checker`,
+  `image_arbiter` on the worker's, checker's and arbiter's models):
+    Admission, a closed list: a refused bibliography whose every refusal code is one of `review_gate.IMAGE_ROUTE`, or
+    an identified work out of scope for `no_text` or `mismatch` alone (`review_manifest.IMAGE_SCOPES`); none when the
+    worker and checker run one model.
+    Files: each reader has its own folder in the group, `<stage>/` (`place`), which holds only its task, its page
+    images `<key>.page<n>.png` and later its answer, so a reader launched there sees no other reader's task or answer
+    and no group file; before each call `verify_task` requires a real folder that holds exactly its task and the page
+    images it binds, and wherever its answer is read, at ingest and on every replay alike (`_readings`), exactly these
+    and that answer, each a regular file (`_holds_only`), checked before the answer is parsed, so a file left there
+    refuses until it is removed. A reader's prepare and `verify_task` first remove the temporary files a killed write
+    of `common.files` left in its folder (`*.tmp`, regular files) and nothing else (`_tidy`), so a kill during a
+    preparation resumes. Every call that builds or replays an image task renders the first
+    `sources_identify.TEXT_PAGES` pages of the PDF bytes it checked against the record, once per work
+    (`evidence.ocr.render_pngs`, `_rendered`): the render, not the page texts, gives the pages, the image names and the
+    task's `project_schema.ImageBinding` (the PDF's sha256, the pages, the sha256 of their PNG digests joined by line
+    breaks, the render profile). A reader's prepare writes these images into its folder, and every call requires each
+    reader's folder to hold exactly them, byte for byte, so a changed, missing, further or substituted image refuses,
+    also under a task edited to bind it. Both readers get the same task; the third only the works the two leave to it.
+    Agreement (`_differ`): status, page, version, title and names cleaned as stored, year, year kind, DOI and byline
+    fit; the region cues and the printed byline do not count. Two agreeing readings decide. Readers that differ, or
+    exactly one `insufficient_evidence`, go to the third reader, accepted only when it agrees with a reader that read;
+    both insufficient, or the third reader on a reader's model, leave the work open with the reason.
+    Policy (`_agreed`): the names, title and year of each reading of the deciding pair pass the gate's bundle rule first
+    (`review_gate.cleaned`, so a line break the agreement cleans away still counts), whose reason leaves the work
+    open: a published title blank once cleaned, a year of other than four digits, a name part blank once cleaned or
+    holding a line break, a digit, a marker or a separator, an all-capitals copy; the values are the first reading's,
+    names and title in the gate's casing (one equal to the identified one but for case keeps the identified casing).
+    A published version needs a visible publication year (year kind `publication`) and takes the read title, names
+    and year; another version keeps the identified title and year, and the identified authors unless both say the
+    byline is `wrong` and the read names do not show the identified people in order by the gate's loose attestation
+    (`review_gate.shows_identified`: initials, a missing middle name): as read when the read names are the identified
+    ones but for case (the gate's rule for another version), else in their stored structured names
+    (`metadata.bibliography.names`), and for a record without them each split as the printed family of its position
+    shows it (`_split`: the fewest last words equal to it case and accents aside, in the identified spelling, else its
+    last word); another count of printed names, or an author that splits into no valid name (a blank one), leaves the
+    work open. The byline locator quotes the byline as the pair's first reading prints it (`printed_byline`), the
+    title locator the read title. A work out of scope needs a positive
+    identity on the reading (`_identified`): the DOI it shows equals the record's (another DOI refuses), or its title
+    reaches the identification's title threshold against the record's (`sources_identify.pdf_title_score`,
+    `PDF_TITLE_SIMILARITY`) and a family it read is an identified surname (the bibliography's families, else the last
+    word of each author; case and accents aside), so a surname only in the title does not count. The locators are
+    `unverified` with the PDF as source. The outcome is `accepted` with the value and the image binding; the deciding
+    pair's models are its worker and checker, the third model its arbiter. A work the readers read but leave open keeps
+    its code outcome with their image binding: a failed image recheck, which keeps a still current verification by
+    agent (`review_apply`).
 
 """
 
@@ -99,15 +149,19 @@ from src import common, evidence
 from src.extraction import extraction_inputs as inputs
 from src.project import project_candidates
 from src.project import project_checks as checks
+from src.project import project_keys as keys
+from src.project import project_schema as schema
 from src.project import project_store as store
 from src.sources import sources_identify as identify
+from src.sources import sources_typography as typography
 
 from . import review_gate, review_manifest
 from . import review_model as model
 
 PREPARING = ".prepare-"  # the hidden folder `prepare_worker` fills in the run folder before it renames it to its group
+IMAGE_STAGES: tuple[model.Stage, ...] = ("image_worker", "image_checker", "image_arbiter")  # the readers of the title-page images
 _MAX_WORKS = 4
-_STAGES: tuple[model.Stage, ...] = ("worker", "checker", "correction", "arbiter", "outcome")
+_STAGES: tuple[model.Stage, ...] = ("worker", "checker", "correction", "arbiter", *IMAGE_STAGES, "outcome")
 _RELATION_ROLES: Mapping[str, str] = MappingProxyType(
     {
         "cites": "lists the target work in its references; the quote is the reference-list entry",
@@ -336,11 +390,40 @@ _INSTRUCTIONS: Mapping[model.ItemMode, Mapping[model.Stage, Sequence[str]]] = Ma
     },
 )
 
+_IMAGES = (  # the one task of every image reader (module notes, image route)
+    "Read the title page of each work (works) from its page images alone (images: its first physical pages in order); "
+    "the code could not check it on the PDF's text. title, authors, year and doi are the record's, not necessarily what "
+    "the page prints.",
+    "Write the answer with readings: exactly one per work, {work, images, status, reason, page, version, title, names, "
+    "printed_byline, year, year_kind, doi, byline, discrepancy, regions}, images the work's binding.images_sha256; leave out "
+    "what does not apply.",
+    "status read with page (the physical page number of the title page), version, title, names, printed_byline and regions, "
+    "and year, year_kind, doi, byline and discrepancy where they apply; status insufficient_evidence with only a reason, "
+    "when the images show no legible title page.",
+    "version: published when the page shows the published version of the work (a journal volume or issue, a proceedings "
+    "volume), other for a preprint, a report, a thesis or an unclear version.",
+    "title: the whole printed title with its subtitle; names: every author in byline order, {family, given}, given null "
+    "when the byline prints none; both as printed (accents, initials, hyphens, particles), in conventional mixed case, "
+    "never in all capitals.",
+    "printed_byline: the byline as the page prints it, the names in printed order and form, without affiliations.",
+    "year: the year the page prints for this document, with year_kind: publication (for an article in a volume or issue "
+    "that volume's or issue's year, else the year this document was published), online_first, copyright, submission, "
+    "approval or defense; the publication year where the page prints one; year and year_kind null when none is visible.",
+    "doi: the DOI the pages print (without https://doi.org/), else null.",
+    "byline, for another version only: compatible when the byline names the record's authors in their order (spelling "
+    "variants, initials and missing middle names aside), wrong when it clearly shows other people or another order, with "
+    "the visible discrepancy in discrepancy, else uncertain.",
+    "regions: short cues where the page prints them, {title, byline, version, year}, year null without a year.",
+    _FORMAT[-1],
+)
+
 type _Unit = tuple[str, str]  # work key and unit
 type _Candidate = tuple[str, str, model.Candidate]  # work key, unit and the candidate answering it
 type _Texts = dict[str, evidence.text.PageTexts]
 type _Upstream = tuple[tuple[model.Stage, ...], str | None]  # the stages done before and the sha256 of the last one's record
 type _Answer = model.WorkerAnswer | model.CheckerAnswer | model.CorrectionAnswer | model.ArbiterAnswer
+type _Pair = tuple[model.Role, model.Role]  # the roles of two agreeing image readings
+type _Rendered = tuple[schema.ImageBinding, dict[str, bytes]]  # a work's image binding and its page images by name, as rendered
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -432,6 +515,8 @@ class _Group:
     models: model.Models
     read: _Reads
     items: model.ItemMode
+    readings: dict[str, dict[str, model.ImageReading]] = dataclasses.field(default_factory=dict)  # by image stage and work, as replayed
+    images: dict[str, _Rendered] = dataclasses.field(default_factory=dict)  # by work, rendered once per call (`_rendered`)
 
     @property
     def folder(self) -> Path:
@@ -439,6 +524,16 @@ class _Group:
 
 
 # ---------------------------------------------------------------- files and identity
+def place(folder: Path, stage: str) -> Path:
+    """Return the folder of a stage's task and answer in its group folder: an image reader's own folder `<stage>/`, else the group folder."""
+    return folder / stage if stage in IMAGE_STAGES else folder
+
+
+def _own(stage: model.Stage, suffix: str) -> str:
+    """Return the group path of a stage's task or answer file (`place`)."""
+    return place(Path(), stage).joinpath(f"{stage}.{suffix}").as_posix()
+
+
 def _digest(path: Path) -> str | None:
     """Return the sha256 hex of a file's bytes, None when it is missing."""
     try:
@@ -513,10 +608,13 @@ def _pages(group: _Group) -> dict[str, str]:
 
 
 def _stage_files(group: _Group, stage: model.Stage, before: Sequence[model.Stage]) -> list[str]:
-    """Return the group files a stage reads or writes (module notes, records)."""
+    """Return the group files a stage reads or writes (module notes, records); an image stage's own are its folder's page images too."""
 
     def own(name: model.Stage) -> list[str]:
-        return ["outcome.yaml"] if name == "outcome" else [f"{name}.{suffix}" for suffix in ("task.yaml", "answer.yaml", "gated.yaml")]
+        if name == "outcome":
+            return ["outcome.yaml"]
+        images = sorted(f"{name}/{path.name}" for path in place(group.folder, name).glob("*.png")) if name in IMAGE_STAGES else []
+        return [*images, _own(name, "task.yaml"), _own(name, "answer.yaml"), f"{name}.gated.yaml"]
 
     upstream = [file for done in before for file in (*own(done), f"{done}.record.json")]
     return [*_pages(group).values(), "manifest.yaml", "models.yaml", *upstream, *own(stage)]
@@ -709,7 +807,10 @@ def _facts(group: _Group, done: Collection[model.Stage]) -> list[Facts]:
                 msg = f"the {stage} answer of {group.folder} is refused on replay: {error}"
                 raise ValueError(msg) from error
             _same(group, f"{stage}.gated.yaml", store.dump_record(entries))
-            facts = _advance(group, facts, answer, entries)
+            if isinstance(answer, model.ImageAnswer):  # an image stage gates nothing: its readings go to the group
+                group.readings[stage] = {reading.work: reading for reading in answer.readings}
+            else:
+                facts = _advance(group, facts, answer, entries)
     return facts
 
 
@@ -785,8 +886,8 @@ def _pending(facts: Sequence[Facts], stage: model.Stage) -> list[tuple[Facts, Pe
     return waiting
 
 
-def _group_outcome(group: _Group, facts: Sequence[Facts]) -> model.GroupOutcome:
-    """Return the terminal outcome of every unit, an `unresolved` one per out-of-scope work; any unit still waiting refuses."""
+def _code_outcome(group: _Group, facts: Sequence[Facts]) -> model.GroupOutcome:
+    """Return the terminal outcome of every unit by the code's stages, an `unresolved` one per out-of-scope work; any unit still waiting refuses."""
     _pending(facts, "outcome")  # every stage lies before the outcome: a waiting unit refuses
     items: list[model.ItemOutcome] = []
     identity: list[model.ItemOutcome] = []
@@ -800,6 +901,287 @@ def _group_outcome(group: _Group, facts: Sequence[Facts]) -> model.GroupOutcome:
                 proposed = result.state == "accepted" and result.candidate is not None and result.candidate.action == "propose_identity"
                 (identity if proposed else items).append(result)
     return model.GroupOutcome(run=group.run.name, group=group.name, keys=list(group.manifests), items=items, identity=identity)
+
+
+# ---------------------------------------------------------------- image route
+def admitted(outcome: model.ItemOutcome) -> bool:
+    """Whether a work's terminal outcome by code in the metadata pass goes to the image readers (module notes, image route)."""
+    if outcome.item == "work":  # out of scope: only an identified work whose PDF shows no usable text or another title
+        return outcome.state == "unresolved" and len(outcome.reasons) == 1 and outcome.reasons[0] in review_manifest.IMAGE_SCOPES
+    codes = [reason.split(": ", 2)[1:2] for reason in outcome.reasons]  # `<role>: <code>: <detail>`
+    return (
+        outcome.state == "refused"
+        and outcome.item == review_manifest.BIBLIOGRAPHY
+        and bool(codes)
+        and all(code and code[0] in review_gate.IMAGE_ROUTE for code in codes)
+    )
+
+
+def _image_works(group: _Group, facts: Sequence[Facts], stage: model.Stage) -> list[str]:
+    """Return the works an image stage reads: every admitted one, the third reader's only those its readers leave to it."""
+    if group.items != "metadata" or group.models.worker.model == group.models.checker.model:
+        return []
+    works = [entry.work for entry in _code_outcome(group, facts).items if admitted(entry)]
+    return [work for work in works if _agreement(group, work) is None] if stage == "image_arbiter" else works
+
+
+def _png(key: str, page: int) -> str:
+    return f"{key}.page{page}.png"
+
+
+def _pdf(group: _Group, key: str) -> bytes:
+    """Return the bytes of the work's filed PDF, noted once; bytes of another sha256 than its record names refuse."""
+    pdf = group.loaded.works[key].metadata.pdf
+    data = group.read.data(group.project / "pdfs" / (pdf.name if pdf else ""))
+    if pdf is None or hashlib.sha256(data).hexdigest() != pdf.sha256:
+        msg = f"the PDF of {key} is not the one its record names"
+        raise ValueError(msg)
+    return data
+
+
+def _rendered(group: _Group, key: str) -> _Rendered:
+    """Return a work's image binding and page images by name, rendered once per call from the PDF bytes `_pdf` checked (module notes).
+
+    The render (`evidence.ocr.render_pngs`, the first `sources_identify.TEXT_PAGES` physical pages) gives the pages,
+    their names and the digests the binding holds, whatever pages the page texts list.
+    """
+    if key not in group.images:
+        data = _pdf(group, key)
+        pngs = {_png(key, page): image for page, image in enumerate(evidence.ocr.render_pngs(data, identify.TEXT_PAGES), start=1)}
+        images = hashlib.sha256("\n".join(hashlib.sha256(image).hexdigest() for image in pngs.values()).encode()).hexdigest()
+        pages = list(range(1, len(pngs) + 1))
+        binding = schema.ImageBinding(pdf_sha256=hashlib.sha256(data).hexdigest(), pages=pages, images_sha256=images, render=evidence.ocr.RENDER)
+        group.images[key] = (binding, pngs)
+    return group.images[key]
+
+
+def _tidy(folder: Path) -> None:
+    """Remove the temporary files (`*.tmp`, regular files) a killed write of `common.files` left in a reader's own folder, nothing else."""
+    for path in folder.glob("*.tmp"):
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+
+
+def _holds_only(folder: Path, task: model.ImageTask, *names: str) -> None:
+    """Refuse a reader's folder that is a link or holds any other entry than the named files and its task's page images, or one no regular file."""
+    wanted = {*names, *(image for entry in task.works for image in entry.images)}
+    entries = [] if folder.is_symlink() else list(folder.iterdir())  # a link: no entry, which never holds the task
+    if {path.name for path in entries} != wanted or any(path.is_symlink() or not path.is_file() for path in entries):
+        msg = f"{folder} must be a real folder that holds only {sorted(wanted)}, each a regular file"
+        raise ValueError(msg)
+
+
+def _render(group: _Group, works: Iterable[str], stage: model.Stage) -> None:
+    """Write each work's page images as its PDF renders them (`_rendered`) into the reader's own folder (`place`); one there must be the same.
+
+    A temporary file a killed write left there goes first (`_tidy`).
+    """
+    folder = place(group.folder, stage)
+    if folder.is_symlink():  # a reader's folder is its own (module notes, image route): a link could show it another's files
+        msg = f"{folder} is a symbolic link, no image reader's own folder"
+        raise ValueError(msg)
+    folder.mkdir(exist_ok=True)
+    _tidy(folder)
+    common.files.sync_folder(group.folder)
+    for key in works:
+        for name, image in _rendered(group, key)[1].items():
+            path = folder / name
+            if not path.exists():
+                common.files.write_new_bytes(path, image)
+            elif path.read_bytes() != image:
+                msg = f"{path} differs from the page image its PDF renders"
+                raise ValueError(msg)
+
+
+def _image_task(group: _Group, works: Sequence[str], stage: model.Stage) -> model.ImageTask:
+    """Return the image task of the works, each bound to its PDF and page images as rendered now (`_rendered`).
+
+    The reader's folder (`place`) must hold exactly those page images, byte for byte: a missing, changed or further one
+    refuses, also under a task edited to bind it.
+    """
+    folder, found = place(group.folder, stage), list[model.ImageWork]()
+    for key in works:
+        metadata, (binding, images) = group.loaded.works[key].metadata, _rendered(group, key)
+        if differ := [name for name, image in images.items() if group.read.digest(folder / name) != hashlib.sha256(image).hexdigest()]:
+            msg = f"{folder}: the page images {differ} of {key} are missing or not what its PDF renders"
+            raise ValueError(msg)
+        shown = {"title": metadata.title, "authors": list(metadata.authors), "year": metadata.year, "doi": metadata.doi}
+        found.append(model.ImageWork.model_validate({"work": key, **shown, "binding": binding, "images": list(images)}))
+    if stray := sorted({path.name for path in folder.glob("*.png")} - {name for entry in found for name in entry.images}):
+        msg = f"{folder}: the page images {stray} are no work's of its task"
+        raise ValueError(msg)
+    return model.ImageTask(instructions=list(_IMAGES), works=found)
+
+
+def _readings(group: _Group, stage: model.Stage) -> model.ImageAnswer:
+    """Read an image stage's answer in its reader's folder: one reading per work of its task, of that work's image set and one of its pages.
+
+    The folder must hold exactly its task, the task's page images and the answer (`_holds_only`), at ingest and on every
+    replay alike, checked before the answer is parsed: a further file refuses (a plain ValueError) until it is removed,
+    also beside an answer its content would refuse.
+    """
+    path, task = group.folder / _own(stage, "answer.yaml"), group.folder / _own(stage, "task.yaml")
+    offered = group.read.parsed(task, model.ImageTask.model_validate)
+    _holds_only(path.parent, offered, path.name, task.name)
+    answer = group.read.parsed(path, model.ImageAnswer.model_validate, AnswerRefusedError)
+    works = {entry.work: entry for entry in offered.works}
+    _match(path, "readings", [(work, "") for work in works], [(reading.work, "") for reading in answer.readings])
+    bound = [(reading, works[reading.work].binding) for reading in answer.readings]
+    problems = [f"{reading.work}: images {reading.images} is not its task's" for reading, found in bound if reading.images != found.images_sha256]
+    problems += [f"{reading.work}: page {reading.page} is none of its images" for reading, found in bound if (reading.page or 1) not in found.pages]
+    _refuse(path, problems)
+    return answer
+
+
+def _key(reading: model.ImageReading) -> Mapping[str, object]:
+    """Return what two readings must share to agree: cleaned as titles and names are stored, case, accents and initials kept."""
+    names = [(typography.clean_name(name.family), name.given and typography.clean_name(name.given)) for name in reading.names]
+    title, doi = reading.title and typography.clean_title(reading.title), reading.doi and schema.normalize_doi(reading.doi)
+    shown: dict[str, object] = {"status": reading.status, "page": reading.page, "version": reading.version, "title": title, "names": names}
+    return shown | {"year": reading.year, "year_kind": reading.year_kind, "doi": doi, "byline": reading.byline}
+
+
+def _differ(first: model.ImageReading, second: model.ImageReading) -> list[str]:
+    one, other = _key(first), _key(second)
+    return [field for field in one if one[field] != other[field]]
+
+
+def _agreement(group: _Group, work: str) -> _Pair | str | None:
+    """Return the roles of the two agreeing readings of the work, why it stays open, or None while it waits for the third reader (module notes)."""
+    found = {stage.removeprefix("image_"): readings[work] for stage, readings in group.readings.items() if work in readings}
+    first, second, models = found["worker"], found["checker"], group.models
+    if first.status == second.status == "insufficient_evidence":
+        return f"both readers insufficient_evidence: {first.reason}; {second.reason}"
+    if not (differ := ", ".join(_differ(first, second))):
+        return ("worker", "checker")
+    if models.arbiter.model in {models.worker.model, models.checker.model}:
+        return f"the readers differ in {differ}; the arbiter's model is a reader's, so no third reading"
+    if (third := found.get("arbiter")) is None:
+        return None
+    readers: tuple[tuple[model.Role, model.ImageReading], ...] = (("worker", first), ("checker", second))
+    pairs: list[_Pair] = [(role, "arbiter") for role, reading in readers if reading.status == "read" and not _differ(reading, third)]
+    return pairs[0] if pairs else f"the readers differ in {differ}; the third reading agrees with neither"
+
+
+def _folded(name: str) -> str:
+    """Return a name cleaned as stored, its accents and case folded: how a read family is compared with an identified surname."""
+    return typography.fold_accents(typography.clean_name(name)).casefold()
+
+
+def _identified(work: schema.Work, reading: model.ImageReading) -> str:
+    """Return why a reading of a PDF without usable or matching text shows no positive identity of the work, empty when it does (module notes)."""
+    metadata = work.metadata
+    doi, identified = reading.doi and schema.normalize_doi(reading.doi), metadata.doi and schema.normalize_doi(metadata.doi)
+    if doi and identified:
+        return "" if doi == identified else f"the page prints DOI {doi}, the record names {identified}"
+    bibliography = metadata.bibliography  # the identified surnames as `sources_identify.pdf_identity` takes them: families, else last words
+    named = [name.family for name in bibliography.names] if bibliography else [author.split()[-1] for author in metadata.authors if author.strip()]
+    titled = identify.pdf_title_score(metadata.title, [reading.title or ""]) >= identify.PDF_TITLE_SIMILARITY  # its title threshold
+    if titled and {_folded(surname) for surname in named} & {_folded(name.family) for name in reading.names}:
+        return ""
+    return "the reading shows neither the record's DOI nor its title with an identified surname among the families it read"
+
+
+def _agreed(work: schema.Work, pair: Sequence[model.ImageReading], *, unread: bool) -> dict[str, Any] | str:
+    """Return the work's metadata fields and bibliography from the deciding pair's readings (module notes, image route), or why they stay open.
+
+    Each reading of the pair must pass the gate's bundle rule; the values are the first one's.
+    """
+    metadata, reading = work.metadata, pair[0]
+    published, regions = reading.version == "published", reading.regions
+    if regions is None:  # an agreed reading reads, which gives its regions (`review_model.ImageReading`)
+        return "the reading gives no regions"
+    judged = [  # each as the gate judges a bundle by code: a line break the agreement cleans away still refuses
+        review_gate.cleaned([name.model_dump() for name in each.names], each.title, each.year, metadata.authors, metadata.title, published=published)
+        for each in pair
+    ]
+    names, title, equal, _ = judged[0]
+    if reasons := list(dict.fromkeys(reason for *_, found in judged for reason in found)):  # each reason once
+        return "; ".join(reasons)
+    if unread and (problem := _identified(work, reading)):
+        return problem
+    if published and reading.year_kind != "publication":
+        return "a published version whose issue, volume or publication year is not visible"
+    wrong = reading.byline == "wrong" and not review_gate.shows_identified(", ".join(name.display for name in reading.names), metadata.authors)
+    if not (published or wrong or equal == metadata.authors):  # another version keeps the identified authors, which a wrong byline lacks
+        kept = [name.model_dump() for name in metadata.bibliography.names] if metadata.bibliography else _split(metadata.authors, names)
+        if isinstance(kept, str):
+            return kept
+        names = kept
+    year = reading.year if published else metadata.year
+    source = {"artifact": "pdf", "ref": metadata.pdf.name if metadata.pdf else ""}
+
+    def locator(spot: str | None, quote: str | None) -> dict[str, Any]:
+        return {"page": reading.page, "place": spot, "quote": quote, "status": "unverified", "source": source}
+
+    bibliography = {"version": reading.version, "names": names} | {
+        "byline": locator(regions.byline, reading.printed_byline),
+        "title": locator(regions.title, reading.title) if published else None,
+        "year": locator(regions.year, str(year)) if published else None,
+    }
+    try:
+        label = keys.citation_label([name["family"] for name in names], year)
+        authors = [schema.AuthorName.model_validate(name).display for name in names]
+        fields = {"title": title, "authors": authors, "year": year, "citation_label": label, "bibliography": bibliography}
+        checked = schema.Metadata.model_validate(metadata.model_dump(mode="json") | fields)
+    except ValueError as error:  # a ValidationError is one
+        return f"the agreed reading gives no valid record: {error}"
+    return checked.model_dump(mode="json", include=set(fields))
+
+
+def _split(authors: Sequence[str], printed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]] | str:
+    """Return the identified display names, each split as the printed family of its position shows it (its last words), else at its last word.
+
+    Its last word, then its last two and so on are compared with the printed family case and accents aside (`_folded`,
+    which may join two words, as a spacing accent's `O¨ ttinger`); the first that matches is the family, in the
+    identified spelling. A count of printed names other than the identified authors', or an author that splits into no
+    valid name (a blank one), returns why the work stays open.
+    """
+    if len(printed) != len(authors):
+        return f"another version keeps the identified authors, and the reading prints {len(printed)} names for their {len(authors)}"
+    split: list[dict[str, Any]] = []
+    try:  # a ValidationError is a ValueError
+        for display, name in zip(authors, printed, strict=True):
+            words, family = display.split(), _folded(name["family"])
+            size = next((length for length in range(1, len(words) + 1) if _folded(" ".join(words[-length:])) == family), 1)
+            split.append(schema.AuthorName(family=" ".join(words[-size:]), given=" ".join(words[:-size]) or None).model_dump())
+    except ValueError:
+        return f"another version keeps the identified authors, and one of {list(authors)} splits into no valid name"
+    return split
+
+
+def _image_outcome(group: _Group, entry: model.ItemOutcome, binding: schema.ImageBinding | None) -> model.ItemOutcome:
+    """Return an admitted work's outcome: accepted with the bibliography two readers agreed on, else its code outcome with why it stays open.
+
+    A work the readers read but leave open carries their binding: a failed image recheck (module notes, image route).
+    """
+    models = group.models
+    pair = "the worker and checker run one model; two independent readers need two" if binding is None else _agreement(group, entry.work)
+    if pair is None:
+        msg = f"{group.folder}: {entry.work} waits for the image_arbiter stage, before the outcome stage"
+        raise ValueError(msg)
+    work, unread = group.loaded.works[entry.work], entry.item == "work"
+    value = pair if isinstance(pair, str) else _agreed(work, [group.readings[f"image_{role}"][entry.work] for role in pair], unread=unread)
+    if isinstance(value, str) or isinstance(pair, str):
+        return entry.model_copy(update={"reasons": [*entry.reasons, f"image readers: {value}"], "binding": binding})
+    decided = {"worker": getattr(models, pair[0]).model, "checker": getattr(models, pair[1]).model}
+    decided |= {"arbiter": models.arbiter.model} if entry.work in group.readings.get("image_arbiter", {}) else {}
+    unit = {"work": entry.work, "item": review_manifest.BIBLIOGRAPHY, "owner_kind": "work", "owner": entry.work, "path": review_manifest.BIBLIOGRAPHY}
+    reasons = ["verified by agent on the title-page images", *entry.reasons]
+    return model.ItemOutcome.model_validate(unit | {"state": "accepted", "value": value, "binding": binding, "decided": decided, "reasons": reasons})
+
+
+def _group_outcome(group: _Group, facts: Sequence[Facts]) -> model.GroupOutcome:
+    """Return the terminal outcome of every unit with each admitted work's image outcome; a work waiting for an image stage refuses."""
+    found = _code_outcome(group, facts)
+    reading = _image_works(group, facts, "image_worker")
+    if waiting := [stage for stage in IMAGE_STAGES[:2] if reading and stage not in group.readings]:
+        msg = f"{group.folder}: works {reading} wait for the {waiting[0]} stage, before the outcome stage"
+        raise ValueError(msg)
+    bindings = {entry.work: entry.binding for entry in _image_task(group, reading, "image_worker").works} if reading else {}
+    imaged = group.items == "metadata"
+    items = [_image_outcome(group, entry, bindings.get(entry.work)) if imaged and admitted(entry) else entry for entry in found.items]
+    return found.model_copy(update={"items": items})
 
 
 # ---------------------------------------------------------------- tasks
@@ -891,10 +1273,14 @@ def _task(group: _Group, stage: model.Stage, pending: Sequence[tuple[Facts, Pend
 def _prepared(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> tuple[list[tuple[Facts, Pending]], dict[str, str]]:
     """Return the units waiting for a stage and the texts of the files its prepare writes, none when no unit waits.
 
-    The worker's prepare writes the page files, the manifests, the models and its task; a later stage's only its task.
+    The worker's prepare writes the page files, the manifests, the models and its task; a later stage's only its task,
+    an image stage's in its reader's folder (`place`).
     """
     if stage == "worker":
         return [], _worker_files(group)
+    if stage in IMAGE_STAGES:  # the same task for every reader, built from the PDF and the page images in its folder now
+        works = _image_works(group, facts, stage)
+        return [], {_own(stage, "task.yaml"): store.dump_record(_image_task(group, works, stage))} if works else {}
     pending = _pending(facts, stage)
     task = _task(group, stage, pending)
     return pending, {} if task is None else {f"{stage}.task.yaml": store.dump_record(task)}
@@ -1064,13 +1450,16 @@ def _replay_task(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> l
     return pending
 
 
-def _answered(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> tuple[_Answer, list[model.Judged], _Texts]:
+def _answered(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> tuple[_Answer | model.ImageAnswer, list[model.Judged], _Texts]:
     """Return a stage's answer, the gate's entry of each of its candidates and the page texts they were gated on.
 
     Every file the stage's prepare wrote must be what it writes now (`_replay_task`, also the check before a call) and
-    the answer must fit the units its task offers. Ingest and the replay of a stage done share this one path.
+    the answer must fit the units its task offers. Ingest and the replay of a stage done share this one path. An image
+    stage gates nothing: its readings come with no entry.
     """
     pending = _replay_task(group, stage, facts)
+    if stage in IMAGE_STAGES:
+        return _readings(group, stage), [], dict(group.texts)
     answer, candidates = _validate(group, stage, pending)
     texts = _gate_texts(group, [candidate for *_, candidate in candidates])
     layouts = _layouts(group, texts)
@@ -1095,8 +1484,10 @@ def _publish(group: _Group, stage: model.Stage, upstream: _Upstream, facts: Sequ
 def _prepare(project: Path, run: Path, group: str, cache: Path, stage: model.Stage) -> Path | None:
     """Write the task of a stage for the units waiting for it; None when none waits (the stage is skipped)."""
     state, _, facts = _start(project, run, group, cache, stage)
-    path = state.folder / f"{stage}.task.yaml"
-    task = _prepared(state, stage, facts)[1].get(path.name)
+    if stage in IMAGE_STAGES and (works := _image_works(state, facts, stage)):  # the reader's page images first, which its task binds
+        _render(state, works, stage)
+    path = state.folder / _own(stage, "task.yaml")
+    task = _prepared(state, stage, facts)[1].get(_own(stage, "task.yaml"))
     if task is None:
         return None
     state.read.unchanged()  # the task binds what the replay read; the worker's files are compared by the next ingest
@@ -1286,6 +1677,37 @@ def ingest_arbiter(project: Path, run: Path, group: str, cache: Path) -> None:
     _ingest(project, run, group, cache, "arbiter")
 
 
+def prepare_image(project: Path, run: Path, group: str, cache: Path, stage: model.Stage) -> Path | None:
+    """Write the task of an image stage (`IMAGE_STAGES`) after the page images into its reader's folder (`place`); None when no work waits.
+
+    Raises
+    ------
+    ValueError
+        As `prepare_checker` does, and when a work's PDF is not the one its record names, a page image there differs
+        from what its PDF renders, or the reader's folder is a symbolic link.
+
+    """
+    return _prepare(project, run, group, cache, stage)
+
+
+def ingest_image(project: Path, run: Path, group: str, cache: Path, stage: model.Stage) -> None:
+    """Validate an image stage's answer and write its gated file (no candidates) and record.
+
+    Raises
+    ------
+    AnswerRefusedError
+        If the answer is no YAML of its schema, a reading misses, repeats or invents a work of the task, names another
+        image set than the task binds or a page that is none of its images; no record is written then.
+    ValueError
+        As `ingest_checker` does: the task or the PDF differs from its replay among them, or the reader's folder holds
+        page images other than those its PDF renders now, or any other entry than its task, those page images and its
+        answer, or one that is no regular file (as every replay of the stage refuses it), checked before the answer is
+        parsed.
+
+    """
+    _ingest(project, run, group, cache, stage)
+
+
 def finish(project: Path, run: Path, group: str, cache: Path) -> model.GroupOutcome:
     """Write `outcome.yaml` with every unit's terminal state and `outcome.record.json`; skipped stages need no record.
 
@@ -1309,12 +1731,15 @@ def verify_task(  # noqa: PLR0913 - as ingest_worker, with the stage
 ) -> None:
     """Refuse a prepared stage whose files differ from what its prepare writes now: the check its ingest applies first, run before its call.
 
+    An image reader's folder first loses the temporary files a killed write left there (`_tidy`), as in its prepare: a
+    kill after the task's publication, before its temporary file's removal, leaves both.
+
     Parameters
     ----------
     project, run, group, cache : Path, Path, str, Path
         As for `prepare_worker`.
     stage : model.Stage
-        The stage about to be called: `worker`, `checker`, `correction` or `arbiter`.
+        The stage about to be called: `worker`, `checker`, `correction`, `arbiter` or an image stage (`IMAGE_STAGES`).
     models, items : Mapping[str, model.ModelConfig], model.ItemMode
         The models and pass the worker's ingest is given (`ingest_worker`); a later stage reads both from the group's
         files, as its ingest does.
@@ -1324,8 +1749,10 @@ def verify_task(  # noqa: PLR0913 - as ingest_worker, with the stage
     ValueError
         If the group is no real folder directly in the run folder, its manifests differ from the current project, a
         record of the chain or a file of a stage done differs from its replay, a file the stage's prepare wrote (the
-        worker's page files, manifests, models and task; a later stage's task) differs from what it writes now, the
-        stage has nothing to decide, or a file used changed meanwhile.
+        worker's page files, manifests, models and task; a later stage's task; an image stage's task and page images,
+        which its PDF renders again) differs from what it writes now, the stage has nothing to decide, an image reader's
+        folder is a symbolic link or holds any other entry than its task and the page images it binds, or one that is
+        no regular file, or a file used changed meanwhile.
     FileExistsError
         If the stage is done.
 
@@ -1333,6 +1760,12 @@ def verify_task(  # noqa: PLR0913 - as ingest_worker, with the stage
     worker = stage == "worker"
     state = _open(project, run, group, cache, model.Models.model_validate(dict(models)) if worker else None, items if worker else None)
     _replay_task(state, stage, _facts(state, _chain(state, stage)[0]))
+    if stage in IMAGE_STAGES:  # its reader's own folder (module notes, image route): its task and bound page images alone
+        folder = place(state.folder, stage)
+        task = state.read.parsed(folder / f"{stage}.task.yaml", model.ImageTask.model_validate)
+        if not folder.is_symlink():
+            _tidy(folder)
+        _holds_only(folder, task, f"{stage}.task.yaml")
     state.read.unchanged()
 
 
@@ -1357,8 +1790,9 @@ def verify_chain(project: Path, run: Path, group: str, cache: Path) -> model.Gro
         from the current files, taxonomy, owner or target records, page texts, vocabulary, models, upstream record or
         (screening) the run's pinned selection, an answer its stage would refuse (no `AnswerRefusedError`: a recorded
         answer), a prepared, task, gated or outcome file that differs from its replay (every task rendered again, every
-        candidate gated again, the outcome rebuilt), or a file used that changed while the call ran (every file is
-        checked again right before the return).
+        candidate gated again, the outcome rebuilt), an image reader's folder that holds any other entry than its task,
+        page images and answer, or a file used that changed while the call ran (every file is checked again right before
+        the return).
 
     """
     try:

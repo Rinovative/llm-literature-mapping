@@ -1,8 +1,9 @@
 """One-time copy of a migrated project folder in which the works with a checked bibliography get their final key and PDF name (D6).
 
 Responsibilities:
-  - Admit a work to naming only when its four bibliographic fields (`project_checks.BIBLIOGRAPHIC_PATHS`) are checked
-    against the current binding of its declared PDF, read from the page-text cache; every other work keeps its key and
+  - Admit a work to naming only when its four bibliographic fields (`project_schema.BIBLIOGRAPHIC_PATHS`) are checked
+    against the current binding of its declared PDF, read from the page-text cache, on one evidence (evidenced by code
+    or verified by agent, `project_checks.bibliography_basis`); every other work keeps its key and
     PDF name as a reservation, with the status `UNCHECKED` (no declared, filed or readable PDF, or missing or stale
     checks) or `UNRESOLVED` (checked, but a key surname of `project_keys.citation_authors` has no transliteration); the
     one classification against a binding is `classify`, which the import of new PDFs applies too
@@ -365,7 +366,7 @@ def _verify(partial: Path, cache: Path, renames: _Renames, admitted: Mapping[str
     copied = store.load_project(partial)
     for old, (_, binding) in admitted.items():
         work = copied.works[renames.keys[old]]
-        if _binding(partial, work, cache) != binding or not all(checks.is_checked(work, path, binding) for path in checks.BIBLIOGRAPHIC_PATHS):
+        if _binding(partial, work, cache) != binding or not all(checks.is_checked(work, path, binding) for path in schema.BIBLIOGRAPHIC_PATHS):
             msg = f"work {old}: its copy {work.key} lost a bibliographic check against the copied PDF"
             raise ValueError(msg)
 
@@ -380,7 +381,7 @@ def _publish(partial: Path, target: Path) -> None:
 
 def _refuse_source(source: Path, project: store.Project) -> None:
     """Refuse checks beyond the four bibliographic ones of a work, and keys or PDF names that repeat without regard to case."""
-    foreign = [f"work {key}" for key, work in project.works.items() if any(check.field not in checks.BIBLIOGRAPHIC_PATHS for check in work.checks)]
+    foreign = [f"work {key}" for key, work in project.works.items() if any(check.field not in schema.BIBLIOGRAPHIC_PATHS for check in work.checks)]
     foreign += [f"resource {key}" for key, record in project.resources.items() if record.checks]
     if foreign:
         msg = f"{source}: {', '.join(foreign)} hold checks beyond the four bibliographic ones; the re-key runs before the statement review"
@@ -396,13 +397,15 @@ def _refuse_source(source: Path, project: store.Project) -> None:
 def classify(work: schema.Work, binding: schema.EvidenceBinding) -> keys.CitationAuthors | tuple[str, str]:
     """Return the key surnames of a work whose four bibliographic checks are current against the binding, else its status and reason.
 
-    The status is `UNCHECKED` with the paths of the missing or stale checks, or `UNRESOLVED` with the error that names
-    the key surname without transliteration (`project_keys.citation_authors`).
+    The checks count on one evidence, the page texts or the page images (`project_checks.bibliography_basis`), so a work
+    verified by agent on its title-page images is admitted also where its text layer is unusable. The status is
+    `UNCHECKED` with the paths of the missing or stale checks (or their mixed evidence), or `UNRESOLVED` with the error
+    that names the key surname without transliteration (`project_keys.citation_authors`).
     """
-    unchecked = sorted(path for path in checks.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
+    unchecked = sorted(path for path in schema.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
     bibliography = work.metadata.bibliography
-    if unchecked or bibliography is None:  # all four checked implies a bibliography
-        return UNCHECKED, f"missing or stale checks of {', '.join(unchecked)}"
+    if checks.bibliography_basis(work, binding) is None or bibliography is None:  # a basis implies a bibliography
+        return UNCHECKED, f"missing or stale checks of {', '.join(unchecked)}" if unchecked else checks.MIXED_EVIDENCE
     try:
         return keys.citation_authors([name.family for name in bibliography.names])
     except ValueError as error:  # the message names the surname

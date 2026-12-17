@@ -7,12 +7,15 @@ Responsibilities:
     one rule of the review's quote destinations
   - Decide whether the review checked an item against a given binding (`is_checked`), the one rule by which the outputs
     show a text unmarked (D2)
+  - Name the one evidence all four bibliographic checks of a work are current on (`bibliography_basis`): the page
+    texts (evidenced by code) or the page images (verified by agent), the one currentness rule of rekey, intake and the
+    outputs, which name four current checks on both evidences by `MIXED_EVIDENCE`
 
 Design principles:
   - One closed list of value treatments: a list of id-bearing items is the list of its ids (a completeness slot), a
     matrix cell is its code with label, locator and supporting quotes, a bibliographic field of a work
-    (`BIBLIOGRAPHIC_PATHS`) its value with the work's title-page bibliography, so a changed name part, locator or version
-    withdraws all four checks, any other path its resolved value in JSON mode
+    (`project_schema.BIBLIOGRAPHIC_PATHS`) its value with the work's title-page bibliography, so a changed name part,
+    locator or version withdraws all four checks, any other path its resolved value in JSON mode
   - The bibliography is digested without its locators' sources: the schema holds them to the declared PDF, whose bytes
     the binding holds, so the re-key's new PDF name keeps all four checks while the binding stays
   - The digest is the sha256 of canonical JSON (sorted keys, no spaces, UTF-8) of the field path, the value and the
@@ -21,6 +24,11 @@ Design principles:
   - A malformed path or one that does not resolve is refused by `project_schema.resolve_field`, never digested as null
   - An item is checked only by a check whose binding equals the given one and whose digest recomputes with it, so a
     changed PDF, page text, extractor or value withdraws it without a write
+  - A check bound to page images (`project_schema.ImageBinding`) is current while its PDF sha256 is the given binding's
+    and its digest recomputes with its own binding, so new page texts (a text recovery), a renamed PDF or a removed run
+    folder keep it; its locators stay `unverified` and need no verified quote, the image binding being the provenance;
+    the schema admits such a check only at the four bibliographic fields of a work with a bibliography
+  - The four bibliographic checks count only together and on one evidence: a mix of text and image checks is none
 
 This module does NOT:
   - Compute the current binding of a PDF (the caller reads the page texts), write checks or audit entries, or verify
@@ -57,9 +65,8 @@ _SLOTS: Mapping[str, str] = MappingProxyType({"implementations": "legacy_id", "r
 _CELL_PREFIX = "matrix.cells."
 _VERIFIED = frozenset({"verified", "verified_normalized"})  # primary locator statuses a quote-required item needs
 NO_EVIDENCE_CODES = frozenset({"?", chr(0x2013)})  # "no reliable evidence" and "not applicable" (en dash): checked without a quote
-# The bibliographic fields of a work, digested with its title-page bibliography; title and year of another version stay as identified
-BIBLIOGRAPHIC_PATHS = frozenset({"metadata.title", "metadata.authors", "metadata.year", "metadata.citation_label"})
-_IDENTIFIED_PATHS = frozenset({"metadata.title", "metadata.year"})
+MIXED_EVIDENCE = "its four bibliographic checks rest on mixed evidence"  # why current checks on text and on images count as none
+_IDENTIFIED_PATHS = frozenset({"metadata.title", "metadata.year"})  # the bibliographic fields another version keeps as identified
 
 
 def binding(texts: evidence.text.PageTexts) -> schema.EvidenceBinding:
@@ -67,7 +74,7 @@ def binding(texts: evidence.text.PageTexts) -> schema.EvidenceBinding:
     return schema.EvidenceBinding(pdf_sha256=texts.sha256, pages_sha256=texts.pages_sha256, extractor=texts.extractor)
 
 
-def item_digest(record: schema.Work | schema.Resource, path: str, evidence: schema.EvidenceBinding) -> str:
+def item_digest(record: schema.Work | schema.Resource, path: str, evidence: schema.EvidenceBinding | schema.ImageBinding) -> str:
     """Return the sha256 hex of the canonical JSON of the item at the path, the path and the evidence binding.
 
     Parameters
@@ -76,8 +83,8 @@ def item_digest(record: schema.Work | schema.Resource, path: str, evidence: sche
         The record that holds the item.
     path : str
         Field path of the item (`project_schema.resolve_field`).
-    evidence : schema.EvidenceBinding
-        The PDF text the item was checked against.
+    evidence : schema.EvidenceBinding | schema.ImageBinding
+        The PDF text, or the page images, the item was checked against.
 
     Returns
     -------
@@ -85,8 +92,8 @@ def item_digest(record: schema.Work | schema.Resource, path: str, evidence: sche
         The digest of `{"path": path, "value": <value>, "evidence": <binding>}`. The value of `implementations`,
         `relations`, `application_evidence` or `work_links` is the list of the items' ids in order (`legacy_id` for
         implementations); of `matrix.cells.<column>` the cell's code, label, locator and supporting quotes; of a path in
-        `BIBLIOGRAPHIC_PATHS` on a work `{"value": <value>, "bibliography": <metadata.bibliography without the source of
-        each locator, or null>}`; of any other path the resolved value in JSON mode.
+        `project_schema.BIBLIOGRAPHIC_PATHS` on a work `{"value": <value>, "bibliography": <metadata.bibliography without
+        the source of each locator, or null>}`; of any other path the resolved value in JSON mode.
 
     Raises
     ------
@@ -106,7 +113,7 @@ def item_digest(record: schema.Work | schema.Resource, path: str, evidence: sche
             "locator": matrix.locators.get(column),
             "supporting": matrix.supporting.get(column, []),
         }
-    elif path in BIBLIOGRAPHIC_PATHS and isinstance(record, schema.Work):
+    elif path in schema.BIBLIOGRAPHIC_PATHS and isinstance(record, schema.Work):
         bibliography = record.metadata.bibliography  # its locators' sources name the declared PDF (schema): a rename keeps the digest
         sources = {name: {"source"} for name in ("title", "byline", "year")}
         value = {"value": resolved, "bibliography": None if bibliography is None else bibliography.model_dump(mode="json", exclude=sources)}
@@ -138,7 +145,7 @@ def _destinations(owner: schema.Work | schema.Resource, path: str) -> tuple[bool
         return True, [owner.matrix.locators[column]] if column in owner.matrix.locators else []
     if path in _SLOTS:
         return False, []
-    if path in BIBLIOGRAPHIC_PATHS and isinstance(owner, schema.Work):
+    if path in schema.BIBLIOGRAPHIC_PATHS and isinstance(owner, schema.Work):
         return _bibliographic(owner.metadata.bibliography, path)
     value = schema.resolve_field(owner, path)
     if isinstance(value, schema.Implementation):
@@ -196,7 +203,8 @@ def is_checked(owner: schema.Work | schema.Resource, path: str, binding: schema.
     bool
         True exactly when the binding is given, `owner.checks` holds a check of the path with that binding whose digest
         equals `item_digest(owner, path, binding)`, and, for a quote-required item, the item has a primary locator and
-        every primary locator is `verified` or `verified_normalized`.
+        every primary locator is `verified` or `verified_normalized`; or holds a check of the path bound to page images
+        of the binding's PDF (`pdf_sha256`) whose digest recomputes with its own binding (module design principles).
 
     Raises
     ------
@@ -207,8 +215,24 @@ def is_checked(owner: schema.Work | schema.Resource, path: str, binding: schema.
     schema.resolve_field(owner, path)
     if binding is None:
         return False
+    found = next((check for check in owner.checks if check.field == path), None)  # the schema holds one check per path
+    if found is not None and isinstance(found.evidence, schema.ImageBinding):
+        return found.evidence.pdf_sha256 == binding.pdf_sha256 and found.digest == item_digest(owner, path, found.evidence)
     digest = item_digest(owner, path, binding)
     if not any(check.field == path and check.evidence == binding and check.digest == digest for check in owner.checks):
         return False
     required, locators = _destinations(owner, path)
     return not required or (bool(locators) and all(locator.status in _VERIFIED for locator in locators))
+
+
+def bibliography_basis(work: schema.Work, binding: schema.EvidenceBinding | None) -> schema.EvidenceBinding | schema.ImageBinding | None:
+    """Return the one evidence all four bibliographic checks of the work are current on against the PDF's binding, else None.
+
+    The page texts' binding is the bibliography evidenced by code, an `ImageBinding` the one verified by agent; checks
+    on two evidences (some on the text, some on the images) give None, as does any missing or stale check.
+    """
+    paths = schema.BIBLIOGRAPHIC_PATHS
+    evidences = [check.evidence for check in work.checks if check.field in paths]  # a list: an ImageBinding holds a list
+    if not evidences or evidences.count(evidences[0]) != len(evidences) or not all(is_checked(work, path, binding) for path in paths):
+        return None
+    return evidences[0]

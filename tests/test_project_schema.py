@@ -7,7 +7,10 @@ Responsibilities:
     and supporting quotes of a work, edge-type weights, the schema version (version 1 refused with its message) and the
     claim slots of the settings (Claims field names, the default, repetitions refused)
   - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
-    per path, outcome vocabulary, digest and binding patterns) and that audit entries need not resolve
+    per path, outcome vocabulary, digest and binding patterns, a binding to page images of one or two ascending pages,
+    only for a bibliographic field of a work with a bibliography, a binding of both kinds' fields refused, and a work
+    checked on page texts, as the store wrote it before page images were evidence, written back through the store
+    byte for byte) and that audit entries need not resolve
   - Check that no model coerces types, accepts unknown fields or holds a non-finite number
   - Check the title-page bibliography: author names (display, the label grammar's characters and blanks refused), a
     consistent published version and another version without title and year locators, and the refusal of authors in
@@ -23,12 +26,14 @@ This module does NOT:
 """
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, get_args
 
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from src.project import project_schema as schema
+from src.project import project_store as store
 
 WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
 KEY = "2020_Alpha_Network"
@@ -453,6 +458,161 @@ def test_checks_must_resolve_and_name_each_path_once() -> None:
 def test_a_check_needs_a_known_outcome_lowercase_sha256_digests_and_an_extractor(path: tuple[str, ...], bad: str) -> None:
     with pytest.raises(ValidationError):
         schema.Check.model_validate(with_value(lambda: check_data("relations"), path, bad))
+
+
+IMAGES = {"pdf_sha256": "a" * 64, "pages": [1, 2], "images_sha256": "d" * 64, "render": "png/1 test"}
+
+
+@pytest.mark.parametrize(
+    ("pages", "valid"),
+    [([1], True), ([1, 2], True), ([], False), ([0], False), ([2, 1], False), ([1, 1], False), ([1, 2, 3], False)],
+)
+def test_a_check_on_page_images_binds_one_or_two_ascending_distinct_pages(pages: list[int], *, valid: bool) -> None:
+    data = check_data("relations") | {"evidence": IMAGES | {"pages": pages}}
+    if valid:
+        assert isinstance(schema.Check.model_validate(data).evidence, schema.ImageBinding)
+        return
+    with pytest.raises(ValidationError):
+        schema.Check.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("kind", "make", "field", "valid"),
+    [
+        (schema.Work, checked_work_data, "metadata.title", True),  # a bibliographic field of a work with its bibliography
+        (schema.Work, checked_work_data, "relations[r1]", False),  # another path of that work
+        (schema.Work, work_data, "metadata.title", False),  # a work without bibliography
+        (schema.Resource, resource_data, "description", False),  # any path of a resource
+    ],
+)
+def test_page_images_are_evidence_only_for_the_bibliographic_fields_of_a_work_with_its_bibliography(
+    kind: type[schema.Work | schema.Resource], make: Callable[[], dict[str, Any]], field: str, *, valid: bool
+) -> None:
+    data = make() | {"checks": [check_data(field) | {"evidence": IMAGES}]}
+    if valid:
+        assert isinstance(kind.model_validate(data).checks[0].evidence, schema.ImageBinding)
+        return
+    with pytest.raises(ValidationError, match=r"checks\.0\.evidence") as caught:
+        kind.model_validate(data)
+    assert repr(field) in str(caught.value)  # the path named
+
+
+CHECKED_BY_CODE = """\
+key: 2020_Alpha_Network
+legacy_id: W1
+metadata:
+  title: T
+  citation_label: Alpha (2020)
+  authors:
+    - Ada Alpha
+  year: 2020
+  publication_date: null
+  doi: null
+  openalex_id: null
+  url: null
+  open_access: null
+  pdf:
+    name: 2020_Alpha_Network.pdf
+    sha256: null
+  identified_from: null
+  bibliography:
+    version: published
+    names:
+      - family: Alpha
+        given: Ada
+    title:
+      page: 1
+      place: Title page
+      quote: T
+      status: verified
+      source:
+        artifact: pdf
+        ref: 2020_Alpha_Network.pdf
+    byline:
+      page: 1
+      place: Title page
+      quote: Ada Alpha
+      status: verified
+      source:
+        artifact: pdf
+        ref: 2020_Alpha_Network.pdf
+    year:
+      page: 1
+      place: Title page
+      quote: '2020'
+      status: verified
+      source:
+        artifact: pdf
+        ref: 2020_Alpha_Network.pdf
+classification:
+  tier: null
+  core: true
+  area: null
+  method: null
+  method_short: null
+  method_tags: []
+  cluster: null
+  also_clusters: []
+display:
+  title: T
+  description: null
+  keywords: []
+  specific_terms: []
+  display_keywords: []
+  date_rank: null
+  deck_slide: null
+  detail_slide: null
+claims:
+  result: null
+  limit: null
+  use: null
+  setup: null
+  hardware: null
+  release: null
+  role: null
+  takeaway: null
+  deck_use: null
+links:
+  code: []
+  weights: []
+  access: []
+  code_status: null
+  weights_status: null
+  note: null
+matrix:
+  scope: null
+  cells:
+    mass: null
+  labels: {}
+  locators: {}
+  supporting: {}
+implementations: []
+relations: []
+application_evidence: []
+alternatives: []
+checks:
+  - field: metadata.title
+    outcome: confirmed
+    digest: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    evidence:
+      pdf_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      pages_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      extractor: text-range/1
+    worker: w
+    checker: c
+    arbiter: a
+    run: run1
+audit: []
+"""  # a work whose bibliography a check on page texts binds, as the store wrote it before a check could bind page images
+
+
+def test_a_work_checked_on_page_texts_is_written_back_byte_for_byte(tmp_path: Path) -> None:
+    work = schema.Work.model_validate(store.parse_yaml(CHECKED_BY_CODE))
+    assert isinstance(work.checks[0].evidence, schema.EvidenceBinding)
+    store.write_record(tmp_path / "work.yaml", work)
+    assert (tmp_path / "work.yaml").read_bytes() == CHECKED_BY_CODE.encode()
+    with pytest.raises(ValidationError):  # a binding of both kinds' fields is neither
+        schema.Check.model_validate(check_data("relations") | {"evidence": check_data("relations")["evidence"] | {"pages": [1]}})
 
 
 def test_audit_entries_are_history_that_need_not_resolve() -> None:

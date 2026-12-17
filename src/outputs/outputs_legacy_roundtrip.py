@@ -8,7 +8,7 @@ Responsibilities:
     order of the tables the renderer walks in array order
   - Explain every difference by one named rule resolved against the record behind the field, count the explained ones
     per rule and payload key and list the rest
-  - List a paper title that both sides hold alike but that lacks exactly the marker its unchecked bibliography needs
+  - List a paper title that both sides hold alike but that lacks exactly the marker its bibliography's state needs
     (notes), as equal values give no difference a rule could judge
   - Render the result as Markdown
 
@@ -30,8 +30,9 @@ This module does NOT:
 Notes:
   The template value behind a difference is its reference value, behind an access entry (`publicationAccess/<id>`,
   `paperWebAccess/<id>`) the union by URL of both template tables, as the migration reads `links.access`. A record
-  value counts as the projection writes it (`canonical`): a shown text marked unless its item is checked, an empty
-  value as the field's default, a link list (`links.code`, `.weights`, `.access`) as `link_row` rows.
+  value counts as the projection writes it (`canonical`): a shown text marked unless its item is checked, a paper
+  title with the marker of its bibliography's state (`outputs_legacy_dataset.title_marker`), an empty value as the
+  field's default, a link list (`links.code`, `.weights`, `.access`) as `link_row` rows.
   The rules, in the order they are tried:
     - normalisation: '' and null, or absent and [], at a leaf; no other values are equal
     - empty_anchor: `edges[].sourceAnchor` without page and label in the template, absent in the projection, of a
@@ -43,11 +44,12 @@ Notes:
       projection's rule), the template holds the record text and the projection it with the marker of the project
       language; the shown texts are the statements, relation texts, resource texts (`resources[].workReason`,
       `resources[].connections[].reason`), the description of a work's only application evidence the projection
-      marks (a note joined from several evidences is not explained) and a paper title, marked while the work's
-      bibliography is not checked; `canonical_merge` and `migration_rule` compare a title with that marker too. A
-      paper title both sides hold alike is unexplained where the work's bibliography is not checked and the title is
-      the record's title bare or followed by the marker of another language of `MARKERS`; any other equal title, one
-      that merely starts with the record's title included, is not compared
+      marks (a note joined from several evidences is not explained) and a paper title, marked by its bibliography's
+      state (`title_marker`: the D2 marker while unverified, the agent's marker when verified by agent);
+      `canonical_merge` and `migration_rule` compare a title with that marker too. A paper title both sides hold alike
+      is unexplained where its bibliography's state needs a marker and the title is the record's title bare or followed
+      by another marker of `MARKERS` or `outputs_checks.AGENT_MARKERS`; any other equal title, one that merely starts
+      with the record's title included, is not compared
     - pdf_target: `papers[].pdf` is `pdf_base` plus the filed PDF's name; an idea's target is exactly the derived PDF
       target and the template's is a PDF target or absent
     - access_union: the projection's access entry holds its template value, the union of both template tables
@@ -87,6 +89,7 @@ from .outputs_legacy_dataset import (
     legacy_relations,
     link_row,
     row_key,
+    title_marker,
 )
 
 
@@ -105,7 +108,7 @@ _LINK_LISTS = ("links.code", "links.weights", "links.access")  # the record fiel
 _EMPTY_ANCHOR = {"pg": None, "label": ""}  # the template's source anchor of an edge without cited locator
 _SHOWN_RELATION_TEXT = {"edges": "d", "additionalPaperRoles": "d", "inheritance": "detail", "componentUses": "how"}
 # (payload key, row field) -> (path of the item whose check decides, path of the statement) behind a shown text, `{row}` the row's id;
-# a paper title is decided by its bibliography (`outputs_checks.checked`) and resolved through `_MERGED`
+# a paper title is marked by its bibliography's state (`title_marker`) and resolved through `_MERGED`
 _STATEMENTS: Mapping[tuple[str, ...], tuple[str, str]] = {
     ("papers", "title"): ("metadata.title", "metadata.title"),
     ("ideas", "how"): ("implementations[{row}]", "implementations[{row}].how"),
@@ -221,7 +224,8 @@ class _Rules:
         pdf_base: str,
         bindings: Mapping[str, schema.EvidenceBinding],
     ) -> None:
-        self.reference, self.marker, self.pdf_base, self.bindings = reference, MARKERS[project.settings.language], pdf_base, bindings
+        self.reference, self.pdf_base, self.bindings, self.language = reference, pdf_base, bindings, project.settings.language
+        self.marker = MARKERS[self.language]
         self.columns = dict(graph_columns)  # page conservation key -> matrix column
         self.works = {work.legacy_id: work for work in project.works.values()}
         self.resources = {resource.legacy_id or resource.key: resource for resource in project.resources.values()}
@@ -268,19 +272,21 @@ class _Rules:
         links = resource.work_links if resource is not None else []
         return (resource, links[int(path[3])]) if resource is not None and int(path[3]) < len(links) else None
 
-    def checked(self, owner: schema.Work | schema.Resource, path: str) -> bool:
-        """Return whether the item at the path is checked against the current PDF, the projection's D2 rule."""
-        return checks.checked(self.bindings, owner, path)
+    def marked(self, owner: _Owner, item: str, text: str) -> str:
+        """Return a shown text as the projection marks it: a paper title by its bibliography's state (`title_marker`), another unless checked."""
+        if item == "metadata.title" and isinstance(owner, schema.Work):
+            return text + title_marker(self.bindings, owner, self.language)
+        return text if checks.checked(self.bindings, owner, item) else text + self.marker
 
     def canonical(self, owner: _Owner, field: str, default: object, item: str | None) -> object:
         """Return what the projection writes for the record value at a field path.
 
-        A shown text (`item` names the item whose check decides) is marked unless its item is checked; an empty or
-        absent value becomes the field's default where it has one; a link list holds `link_row` rows.
+        A shown text (`item` names the item whose check decides) is marked as the projection marks it (`marked`); an
+        empty or absent value becomes the field's default where it has one; a link list holds `link_row` rows.
         """
         value = _resolve(owner, field)
         if item is not None and isinstance(value, str):
-            return value if self.checked(owner, item) else value + self.marker
+            return self.marked(owner, item, value)
         return default if default is not None and (value is _ABSENT or not value) else _page(field, value)
 
     def template(self, difference: Difference) -> object:
@@ -346,9 +352,9 @@ class _Rules:
             return False
         owner, field, _, item = found
         text = _resolve(owner, field)
-        if item is None or not isinstance(text, str) or self.checked(owner, item):
+        if item is None or not isinstance(text, str) or (marked := self.marked(owner, item, text)) == text:
             return False
-        return _same(difference.reference, text) and _same(difference.projected, text + self.marker)
+        return _same(difference.reference, text) and _same(difference.projected, marked)
 
     def pdf_target(self, difference: Difference) -> bool:
         path, work = difference.path, self.work(difference.path)
@@ -399,15 +405,15 @@ class _Rules:
         return next((name for name, rule in self.rules if rule(difference)), None)
 
     def unmarked_titles(self) -> list[Difference]:
-        """Return each paper title both sides hold alike that is its unchecked work's title bare or with another language's marker (module notes)."""
+        """Return each paper title both sides hold alike that is its work's title bare or with another marker than its state needs (module notes)."""
         found: list[Difference] = []
         for legacy, title in self.titles[1].items():
             work = self.works.get(legacy)
             if work is None or not isinstance(title, str) or not _same(self.titles[0].get(legacy, _ABSENT), title):
                 continue  # no work, or the walk found the titles differ and the rules judge them
-            bare = work.metadata.title
-            wrong = {bare + marker for marker in ("", *MARKERS.values()) if marker != self.marker}  # the marker missing or another language's
-            if title in wrong and not self.checked(work, "metadata.title"):
+            bare, needed = work.metadata.title, title_marker(self.bindings, work, self.language)
+            wrong = {bare + marker for marker in ("", *MARKERS.values(), *checks.AGENT_MARKERS.values()) if marker != needed}  # missing or another
+            if needed and title in wrong:
                 found.append(Difference(("papers", legacy, "title"), title, title))
         return found
 

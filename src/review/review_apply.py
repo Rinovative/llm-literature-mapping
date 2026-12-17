@@ -76,7 +76,8 @@ Notes:
   Paths: every target, staged file, the journal and the marker is reached by `lstat` per component without a symbolic
   link and is a regular file; a target is spelled canonically (`works/` or `resources/` and one `.yaml` name), named
   once and never a lock file's inode; apply checks every project and group file it hashes the same way before
-  reading it, and the whole inventory of a group folder before its `verify_chain` opens any of it.
+  reading it, and the whole inventory of a group folder (its image readers' folders with their files) before its
+  `verify_chain` opens any of it.
   Durable order: staged payloads and report (each fsynced with its folder), the staging folders with their parents up
   to the run folder's own entry, the journal, the marker; `recover` fsyncs the project folder before any write, for an
   apply that died before syncing its marker. Then each replacement (the run's leftover temporary file removed, the
@@ -90,10 +91,18 @@ Notes:
   withdraws the check of its path (audit `check_withdrawn`). Audit entries name `<role>:<model>` of the role that
   decided: the arbiter if it decided, else the checker.
   Metadata pass (the pass of the plan and of every stage record, one per run): an accepted `metadata.bibliography`
-  unit writes the four checks of `project_checks.BIBLIOGRAPHIC_PATHS`, each `confirmed` when its exact JSON value stayed
+  unit writes the four checks of `project_schema.BIBLIOGRAPHIC_PATHS`, each `confirmed` when its exact JSON value stayed
   and `corrected` otherwise, all with the unit's binding; a declined or refused unit and a work out of scope (decided by
-  `gate`) withdraw the existing checks of those four paths, one `check_withdrawn` each. The report gives each work's
-  version: the accepted bundle's, else `unresolved`.
+  `gate`) withdraw the existing checks of those four paths, one `check_withdrawn` each, checks on page images alike,
+  but after a failed image recheck (the outcome bound to the readers' page images) checks on page images still current
+  against the work's PDF stay, which keeps a bibliography verified by agent. A work the image
+  readers agreed on (`review_stages`, image route; its outcome bound to the page images, no candidate, also a work out
+  of its manifest's scope) gets the outcome's verified value as its metadata fields and bibliography, one `corrected`
+  audit entry per changed field and the four checks on the image binding; a later accepted bundle replaces them and
+  audits the bibliography it replaces. The report gives each work's version and the state its composed record has
+  (`project_checks.bibliography_basis` against the binding of the page texts the chains used: evidenced by code,
+  verified by agent, else unverified), so a failed image recheck that kept a current reading states it verified by agent
+  after the attempt's reasons.
   Not reviewed: the run's manifests' `not_reviewed` lines, a resource proposal naming no work of the project, and
   every other alternative of a resource that names no work and lies under no item path of a project work.
   Screening pass (its plan required, `review_model.ScreeningPlan`; a plan that selected no candidate applies as a
@@ -150,7 +159,7 @@ REPORT = "apply_report.md"
 TEMPORARY = ".review.{}.tmp"  # the temporary file of a record replacement in the target's folder, by run and target
 _RECORDS: Mapping[str, type[schema.Work] | type[schema.Resource]] = MappingProxyType({"works": schema.Work, "resources": schema.Resource})
 _OUTCOMES: Mapping[str, str] = MappingProxyType({"keep": "confirmed", "correct": "corrected", "add": "added"})
-_BIBLIOGRAPHIC = tuple(sorted(checks.BIBLIOGRAPHIC_PATHS))  # the checks a metadata unit writes or withdraws
+_BIBLIOGRAPHIC = tuple(sorted(schema.BIBLIOGRAPHIC_PATHS))  # the checks a metadata unit writes or withdraws
 _IN_PROCESS = threading.Lock()
 _MANIFESTS = TypeAdapter(list[model.Manifest])
 _CANDIDATE_FILE = re.compile(r"W[0-9]+\.yaml")  # a screening journal's one target name: `candidates/<OpenAlex id>.yaml`
@@ -266,15 +275,19 @@ class _Run:
 class _Composition:
     """The run composed so far: the owner records by (kind, key), their new audit entries, their pending checks and the report lines.
 
-    `layouts` are the page layouts a metadata unit's byline reads (review_gate, Layout view).
+    `layouts` are the page layouts a metadata unit's byline reads (review_gate, Layout view); `bindings` the binding of
+    each work's page texts the chains bound, against which a failed image recheck keeps a current reading (`_withdraw`).
     """
 
     loaded: store.Project
     run: str
     layouts: _Layouts
+    bindings: Mapping[str, schema.EvidenceBinding]
     records: dict[tuple[str, str], _Owner] = dataclasses.field(default_factory=dict)
     audit: dict[tuple[str, str], list[schema.AuditEntry]] = dataclasses.field(default_factory=dict)
-    checks: dict[tuple[str, str], dict[str, tuple[str, schema.EvidenceBinding, model.ItemOutcome, str]]] = dataclasses.field(default_factory=dict)
+    checks: dict[tuple[str, str], dict[str, tuple[str, schema.EvidenceBinding | schema.ImageBinding, model.ItemOutcome, str]]] = dataclasses.field(
+        default_factory=dict
+    )
 
     def record(self, owner: tuple[str, str]) -> _Owner:
         if owner not in self.records:
@@ -358,9 +371,16 @@ def _snapshot(project: Path, locks: _Locks, items: model.ItemMode) -> dict[str, 
 
 
 def _group_files(run: Path, group: str, locks: _Locks) -> dict[str, bytes]:
-    """Return the bytes of every file of a group folder by name, the whole inventory checked by `_file` before any is opened."""
-    paths = [_file(run, f"{group}/{path.name}", locks) for path in sorted((run / group).iterdir())]
-    return {path.name: path.read_bytes() for path in paths}
+    """Return the bytes of every file of a group folder by group path, the whole inventory checked by `_file` before any is opened.
+
+    An image reader's folder (`review_stages.place`), a real directory of the group named by its stage, adds its files;
+    any other entry must be a regular file, so a link or another folder refuses.
+    """
+    folder = run / group
+    entries = [(entry, entry.name in review_stages.IMAGE_STAGES and entry.is_dir() and not entry.is_symlink()) for entry in folder.iterdir()]
+    names = sorted(path.relative_to(folder).as_posix() for entry, reader in entries for path in (entry.iterdir() if reader else [entry]))
+    paths = [_file(run, f"{group}/{name}", locks) for name in names]
+    return {name: path.read_bytes() for name, path in zip(names, paths, strict=True)}
 
 
 def _unchanged(project: Path, run: Path, locks: _Locks, state: _Run) -> None:
@@ -499,6 +519,13 @@ def _unit_item(manifest: model.WorkManifest, unit: str) -> model.Item:
     return item
 
 
+def _item_of(loaded: store.Project, manifest: model.WorkManifest, entry: model.ItemOutcome) -> model.Item:
+    """Return a unit's manifest item; a work read on its page images, also one out of its manifest's scope, has its bibliography item."""
+    if isinstance(entry.binding, schema.ImageBinding):
+        return review_manifest.bibliography_item(loaded.works[entry.work])
+    return _unit_item(manifest, entry.item)
+
+
 def _decider(outcome: model.ItemOutcome) -> str:
     """Return `<role>:<model>` of the role that decided the unit: the arbiter if it decided, else the checker."""
     role: model.Role = "arbiter" if "arbiter" in outcome.decided else "checker"
@@ -521,9 +548,41 @@ def _plain(value: object, *, addition: bool) -> str:
     return model.canonical_json(data)
 
 
+def _bibliographic(
+    composition: _Composition, group: str, new: _Owner, outcome: model.ItemOutcome, binding: schema.EvidenceBinding | schema.ImageBinding
+) -> None:
+    """Note the four bibliographic checks of an accepted unit on its binding, each confirmed when its exact JSON value stayed, else corrected."""
+    owner = ("work", outcome.work)
+    record = composition.records[owner]
+    for path in _BIBLIOGRAPHIC:
+        same = model.canonical_json(schema.resolve_field(record, path)) == model.canonical_json(schema.resolve_field(new, path))
+        composition.checks[owner][path] = ("confirmed" if same else "corrected", binding, outcome, group)
+
+
+def _accept_reading(composition: _Composition, group: str, owner: tuple[str, str], outcome: model.ItemOutcome, binding: schema.ImageBinding) -> None:
+    """Write the bibliography two image readers agreed on, the verified outcome's value, auditing each changed field, and note its checks."""
+    record = composition.record(owner)
+    data = record.model_dump(mode="json")
+    if not isinstance(outcome.value, dict):
+        msg = f"{group} {outcome.work}: an accepted reading without its bibliography"
+        raise ValueError(msg)  # noqa: TRY004 - a verified outcome of another shape is a contract violation, not a type error
+    before = dict(data["metadata"])
+    data["metadata"] |= outcome.value
+    new = type(record).model_validate(data)
+    reason = f"corrected by the agents' reading of {data['metadata']['pdf']['name']} pages {binding.pages}"
+    for name in review_gate.corrected(before, new.model_dump(mode="json")["metadata"]):  # the gate's rule: a first bibliography is none
+        entry = {"run": composition.run, "field": f"metadata.{name}", "action": "corrected", "previous": before[name], "reason": reason}
+        composition.audit[owner].append(schema.AuditEntry.model_validate(entry | {"decided_by": _decider(outcome)}))
+    _bibliographic(composition, group, new, outcome, binding)
+    composition.records[owner] = new
+
+
 def _accept(composition: _Composition, group: str, item: model.Item, outcome: model.ItemOutcome, texts: _Texts) -> None:
     """Apply an accepted unit to its owner's copy, which must give the value of its verified outcome, and note its check."""
     owner = (item.owner_kind, item.owner)
+    if isinstance(outcome.binding, schema.ImageBinding):  # read on the page images: no candidate, its value verified by the replay
+        _accept_reading(composition, group, owner, outcome, outcome.binding)
+        return
     candidate = outcome.candidate
     if candidate is None or outcome.binding is None:
         msg = f"{group} {outcome.work} {outcome.item}: an accepted unit without candidate or binding"
@@ -550,24 +609,30 @@ def _accept(composition: _Composition, group: str, item: model.Item, outcome: mo
     if _plain(applied, addition=addition) != _plain(outcome.value, addition=addition):
         msg = f"{group} {outcome.work} {outcome.item}: the value applied to {_owner_path(*owner)} differs from the verified outcome's"
         raise ValueError(msg)
-    composition.records[owner] = new
     composition.audit[owner] += entries
     if item.kind == "metadata":  # the four fields, each confirmed when its exact JSON value stayed, else corrected
-        for path in _BIBLIOGRAPHIC:
-            same = model.canonical_json(schema.resolve_field(record, path)) == model.canonical_json(schema.resolve_field(new, path))
-            composition.checks[owner][path] = ("confirmed" if same else "corrected", outcome.binding, outcome, group)
+        _bibliographic(composition, group, new, outcome, outcome.binding)
     elif candidate.action in _OUTCOMES:
         composition.checks[owner][f"{item.path}[{new_id}]" if new_id else item.path] = (_OUTCOMES[candidate.action], outcome.binding, outcome, group)
+    composition.records[owner] = new
 
 
 def _withdraw(composition: _Composition, owner: tuple[str, str], paths: Collection[str], outcome: model.ItemOutcome, decided_by: str) -> list[str]:
-    """Withdraw the checks of the paths of a declined, refused or unresolved unit, each with a `check_withdrawn` entry; return their report lines."""
+    """Withdraw the checks of the paths of a declined, refused or unresolved unit, each with a `check_withdrawn` entry; return their report lines.
+
+    After a failed image recheck (the outcome bound to page images) a check on page images still current against the
+    binding of the work's PDF stays, which keeps the bibliography verified by agent (module notes, metadata pass).
+    """
     record = composition.record(owner)
-    removed = [check for check in record.checks if check.field in paths]
+    binding = composition.bindings.get(outcome.work) if isinstance(outcome.binding, schema.ImageBinding) else None  # else none stays
+    kept = {
+        check.field for check in record.checks if isinstance(check.evidence, schema.ImageBinding) and checks.is_checked(record, check.field, binding)
+    }
+    removed = [check for check in record.checks if check.field in paths and check.field not in kept]
     if not removed:
         return []
     data = record.model_dump(mode="json")
-    data["checks"] = [entry for entry in data["checks"] if entry["field"] not in paths]
+    data["checks"] = [entry for entry in data["checks"] if entry["field"] not in paths or entry["field"] in kept]
     composition.records[owner] = type(record).model_validate(data)
     reason = f"{outcome.state} by the review of {outcome.item}" + "".join(f"; {entry}" for entry in outcome.reasons)
     for check in removed:
@@ -632,16 +697,30 @@ def _not_reviewed(loaded: store.Project, manifests: Sequence[model.WorkManifest]
     return list(dict.fromkeys(lines))
 
 
-def _version(entry: model.ItemOutcome, items: model.ItemMode) -> list[str]:
-    """Return the version line of a work's unit in the metadata pass (none for another unit or pass)."""
-    return [f"version {version(entry)}"] if items == "metadata" and entry.path in {review_manifest.BIBLIOGRAPHY, ""} else []
+def _state(evidence: schema.EvidenceBinding | schema.ImageBinding | None) -> str:
+    """Return the state of a bibliography checked on this evidence: verified by agent on page images, else evidenced by code."""
+    return "verified by agent" if isinstance(evidence, schema.ImageBinding) else "evidenced by code"
 
 
-def _group_report(group: str, outcome: model.GroupOutcome, composition: _Composition, withdrawn: Sequence[str], items: model.ItemMode) -> GroupReport:
+def _stated(work: schema.Work, binding: schema.EvidenceBinding | None) -> str:
+    """Return a work's PDF version and the state its record has (`bibliography_basis`): `<version>, <state>`, else `unverified`."""
+    basis, bibliography = checks.bibliography_basis(work, binding), work.metadata.bibliography
+    return "unverified" if basis is None or bibliography is None else f"{bibliography.version}, {_state(basis)}"
+
+
+def _version(entry: model.ItemOutcome, versions: Mapping[str, str] | None) -> list[str]:
+    """Return the version line of a work's unit in the metadata pass, its composed record's (none for another unit or pass)."""
+    return [f"version {versions[entry.work]}"] if versions is not None and entry.path in {review_manifest.BIBLIOGRAPHY, ""} else []
+
+
+def _group_report(
+    group: str, outcome: model.GroupOutcome, composition: _Composition, withdrawn: Sequence[str], versions: Mapping[str, str] | None
+) -> GroupReport:
     noted = [(owner, field, entry) for owner, found in composition.checks.items() for field, entry in found.items()]
     written = [f"{_owner_path(*owner)}: {field} ({entry[0]})" for owner, field, entry in noted if entry[3] == group]
     units = [
-        UnitReport(work=entry.work, item=entry.item, state=entry.state, reasons=[*entry.reasons, *_version(entry, items)]) for entry in outcome.items
+        UnitReport(work=entry.work, item=entry.item, state=entry.state, reasons=[*entry.reasons, *_version(entry, versions)])
+        for entry in outcome.items
     ]
     identity = "identity proposal; apply writes no record"
     units += [UnitReport(work=entry.work, item=entry.item, state="accepted", reasons=[identity]) for entry in outcome.identity]
@@ -664,7 +743,7 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
         for group, found in state.outcomes.items()
     }
     units = [
-        (group, _unit_item(manifests[group][entry.work], entry.item), entry)
+        (group, _item_of(loaded, manifests[group][entry.work], entry), entry)
         for group, outcome in state.outcomes.items()
         for entry in outcome.items
         if entry.state != "unresolved"
@@ -673,7 +752,8 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
     if twice := sorted(f"{_owner_path(kind, owner)}: {name}" for (kind, owner, name), count in decided.items() if count > 1):
         msg = f"the run decides {'; '.join(twice)} more than once; a run decides each owner path once"
         raise ValueError(msg)
-    composition = _Composition(loaded, run.name, _layouts(project, loaded, texts, state.items))
+    bindings = {key: checks.binding(found) for key, found in texts.items()}  # what keeps a current reading on page images
+    composition = _Composition(loaded, run.name, _layouts(project, loaded, texts, state.items), bindings)
     withdrawn: dict[str, list[str]] = {group: [] for group in state.outcomes}
     for group, item, entry in units:
         if entry.state == "accepted":
@@ -691,7 +771,10 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
         path, text = _owner_path(*owner), store.dump_record(final)
         if _digest(text.encode("utf-8")) != state.snapshot[path]:
             files[path] = (state.snapshot[path], text)
-    reports = [_group_report(group, outcome, composition, withdrawn[group], state.items) for group, outcome in state.outcomes.items()]
+    versions: dict[str, str] | None = None
+    if state.items == "metadata":  # each unit composed its work's record, whose state its version line states (module notes)
+        versions = {key: _stated(final, bindings.get(key)) for (_, key), final in finals.items() if isinstance(final, schema.Work)}
+    reports = [_group_report(group, outcome, composition, withdrawn[group], versions) for group, outcome in state.outcomes.items()]
     not_reviewed = _not_reviewed(loaded, [manifest for found in manifests.values() for manifest in found.values()])
     return state, files, ApplyReport(run=run.name, groups=reports, replaced=sorted(files), not_reviewed=not_reviewed)
 
@@ -950,10 +1033,14 @@ def unplanned(run: Path, plan: model.RunPlan, names: Sequence[str], read: Callab
 
 
 def version(entry: model.ItemOutcome) -> str:
-    """Return the PDF version a unit of the metadata pass decided: the accepted bundle's `published` or `other`, else `unresolved`."""
-    if entry.state == "accepted" and entry.candidate is not None:
-        return model.BibliographyValue.model_validate(entry.candidate.value).version
-    return "unresolved"
+    """Return the PDF version and state a unit of the metadata pass decided: `<version>, <state>` when accepted, else `unverified`.
+
+    The state is `evidenced by code` for an accepted bundle, `verified by agent` for the page images' agreed reading.
+    The runner's report states it; apply's report states the state of the composed record instead (module notes).
+    """
+    if entry.state != "accepted" or not isinstance(entry.value, dict) or not isinstance(found := entry.value.get("bibliography"), dict):
+        return "unverified"
+    return f"{found['version']}, {_state(entry.binding)}"
 
 
 @contextlib.contextmanager

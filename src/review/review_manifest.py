@@ -46,8 +46,10 @@ Notes:
   so an alternative of a work or of a resource naming it is listed by the same manifests whatever their scope.
   Metadata pass (`items="metadata"`): the same scope rule; an in-scope work has the one item `metadata.bibliography`
   (kind `metadata`, quote-required for its byline) whose value is the record's title, display authors, year and citation
-  label; an out-of-scope work has only the identity item as above, and only when text stands on the first
-  `sources_identify.TEXT_PAGES` pages, the pages its task shows; no manifest lists alternatives as not reviewed.
+  label (`bibliography_item`, which the image route's outcome also names); an out-of-scope work has only the identity
+  item as above, and only when text stands on the first `sources_identify.TEXT_PAGES` pages, the pages its task shows;
+  no manifest lists alternatives as not reviewed. Of the scope reasons, `IMAGE_SCOPES` (`no_text`, `mismatch`, both of
+  an identified work) leave the title page to the image readers.
   Identity item: offered only for text on usable pages (`evidence.text.usable_pages`), never for a blank or garbled
   text layer.
   Screening pass: a candidate's manifest holds its id, title, abstract (unchanged) with the sha256 of its UTF-8 bytes,
@@ -74,6 +76,7 @@ PROPOSAL_LISTS = ("relations", "application_evidence", "work_links")
 SLOTS = ("implementations", "relations", "application_evidence")
 IDENTITY = "identity"  # id and path of the identity item
 BIBLIOGRAPHY = "metadata.bibliography"  # id and path of the metadata item of the metadata pass
+IMAGE_SCOPES = frozenset({"no_text", "mismatch"})  # the scope reasons of an identified work the image readers take (`review_stages`)
 SCREENING = "screening.decision"  # id and path of a candidate's one item in the screening pass
 CELL_PREFIX = "matrix.cells."
 
@@ -203,7 +206,7 @@ def _has_text(pages: Sequence[str]) -> bool:
     return any(page.strip() for page in pages)
 
 
-def _bibliography(work: schema.Work) -> model.Item:
+def bibliography_item(work: schema.Work) -> model.Item:
     """Return the metadata item of a work: its four bibliographic fields, decided as one bundle with a byline quote."""
     value = to_jsonable_python({name: getattr(work.metadata, name) for name in ("title", "authors", "year", "citation_label")})
     return model.Item(
@@ -251,7 +254,7 @@ def build_manifest(
     shown = usable[: identify.TEXT_PAGES] if items == "metadata" else usable  # the pages its task shows
     identity = [_item(work, IDENTITY, "identity", key)] if reason == "not identified" and _has_text(shown) else []
     if items == "metadata":
-        return model.WorkManifest(key=key, in_scope=reason is None, reason=reason, items=[_bibliography(work)] if reason is None else identity)
+        return model.WorkManifest(key=key, in_scope=reason is None, reason=reason, items=[bibliography_item(work)] if reason is None else identity)
     resources = project.resources.values()
     linked = [_item(resource, path, kind, key) for resource in resources for path, kind in _paths(resource, work)]
     proposed = [item for resource in resources for item in _proposals(resource, key, own=False)]

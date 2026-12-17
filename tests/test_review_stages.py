@@ -28,10 +28,30 @@ Responsibilities:
     taxonomy file, a changed PDF binding, a missing record, a file changed after the replay, and a task or gated file
     that differs from its replay (a task rewritten, a gated entry replaced under its ref, repeated, its binding or value
     replaced, a refusal turned into a gated result) even when every digest after them is updated
+  - Check the image route: the closed admission list (its five codes spelt out and equal to the gate's), the page
+    images bound to the PDF in the first reader's own folder, every rendered page bound also where the page texts list
+    fewer, the blind identical tasks, agreement per compared field (not the region cues or the printed byline), the
+    third reader and the open cases (bound to the readers' page images), the identity rule of a PDF without text (a
+    surname in the title alone leaves it open), the gate's bundle rule on an agreed reading (a year of other than four
+    digits, a title or a family blank once cleaned, a family with a digit or a separator leaving the work open with the
+    gate's reason) and on both readings of the deciding pair (a line break in either reader's given name leaving it
+    open), another version read as the identified authors but for case keeping the read names as the gate does
+    (`Yaxin LI` read `Yaxin Li`), keeping the stored names of the identified authors, and without them splitting each
+    at the printed family of its position, also one printed in another case or one into which accent folding joins
+    two identified words (`O¨ ttinger` read `Öttinger`; another count of names, or a blank author, leaving it open),
+    a `wrong` byline whose names still show the identified people keeping them (`K. Kappa`
+    for `Karl Kappa`), the byline locator quoting the byline as the pair's first reading prints it (`Wang Wei`), the
+    gate's casing of an agreed byline and title (all-capitals names stored as identified, a title alike but for case
+    as the gate decides it), and the refusal of a changed or missing page image, the first reader's or a second
+    reader's, before launch, at ingest, on resume and on replay, of a missing or replaced PDF before launch, at ingest
+    and on resume, and of a page image substituted under a task edited to match, at ingest and by `verify_chain` over
+    a chain forged alike; and the refusal of a further file in a reader's folder (the other reader's answer) at ingest
+    and on replay, which removing it ends, also ahead of a malformed answer beside it (no `AnswerRefusedError`, the
+    answer left in place), whose own refusal follows once the file is removed
 
 Design principles:
   - The in-memory project of test_review_manifest written to a project folder, each PDF a few fake bytes whose page
-    texts are served from a hand-written cache file, so no PDF is parsed
+    texts are served from a hand-written cache file, so no PDF is parsed; the PNG encoding is stubbed in every test
   - The chains are built once per module and copied at each stage boundary, so a test runs only the stages it checks
   - The answers are built from the tasks the stages wrote, so the refs are the ones a model would copy
 
@@ -52,7 +72,7 @@ import pytest
 import yaml
 from pydantic import BaseModel, TypeAdapter
 from test_review_gate import PUBLISHED, TITLE_PAGE, correct
-from test_review_manifest import ALPHA, BETA, DELTA, EPSILON, GAMMA, KAPPA, PAGES, PROJECT
+from test_review_manifest import ALPHA, BETA, DELTA, EPSILON, GAMMA, KAPPA, PAGES, PROJECT, ZETA
 
 from src import common, evidence
 from src.evidence import evidence_text as text
@@ -289,14 +309,15 @@ class Chain:
             self.call(getattr(stages, f"ingest_{stage}"))
 
     def task(self, stage: str) -> dict[str, Any]:
-        """Return the task a stage's prepare wrote."""
-        found = store.read_yaml(self.folder / f"{stage}.task.yaml")
+        """Return the task a stage's prepare wrote, an image stage's in its reader's folder."""
+        found = store.read_yaml(stages.place(self.folder, stage) / f"{stage}.task.yaml")
         assert isinstance(found, dict)
         return found
 
     def answer(self, stage: str, data: Mapping[str, Any]) -> None:
-        """Write a stage's answer as a model would."""
-        (self.folder / f"{stage}.answer.yaml").write_text(yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False), encoding="utf-8")
+        """Write a stage's answer as a model would, an image stage's in its reader's folder."""
+        text = yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False)
+        (stages.place(self.folder, stage) / f"{stage}.answer.yaml").write_text(text, encoding="utf-8")
 
     def written(self, stage: str) -> list[bool]:
         """Whether the stage's gated file and record exist."""
@@ -725,8 +746,10 @@ def test_verify_chain_refuses_a_file_changed_after_the_replay(at: Callable[[str]
 def _rehash(chain: Chain) -> None:
     """Rewrite every record's file digests and upstream digest from the current files, as a forger of the whole chain would."""
     upstream = None
-    for stage in ("worker", "checker", "correction", "arbiter", "outcome"):
+    for stage in stages._STAGES:
         path = chain.folder / f"{stage}.record.json"
+        if not path.exists():  # a skipped stage
+            continue
         record = json.loads(path.read_text(encoding="utf-8"))
         record["files"] = {name: _sha256(chain.folder / name) for name in record["files"]}
         record["upstream_sha256"] = upstream
@@ -926,3 +949,559 @@ def test_the_arbiter_selects_an_offered_bundle_or_declines(bibliographic: Mappin
     accepted = chain.call(stages.finish).items[0]
     assert accepted.state == ("accepted" if choice == "worker" else "declined")
     assert accepted.candidate == (model.Candidate.model_validate(correct(INCOMPLETE)) if choice == "worker" else None)
+
+
+# ---------------------------------------------------------------- the image route
+def _outcome(item: str, state: str, *reasons: str) -> model.ItemOutcome:
+    unit = {"work": KAPPA, "item": item, "owner_kind": "work", "owner": KAPPA, "path": item}
+    return model.ItemOutcome.model_validate(unit | {"state": state, "reasons": list(reasons)})
+
+
+ADMITTED = ("quote_not_verified", "title_not_attested", "byline_not_attested", "year_not_attested", "insufficient_evidence")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        *((_outcome(manifest.BIBLIOGRAPHY, "refused", f"worker: {code}: d"), True) for code in ADMITTED),
+        (_outcome(manifest.BIBLIOGRAPHY, "refused", "worker: title_not_attested: d", "checker: year_not_attested: d"), True),
+        *(
+            (_outcome(manifest.BIBLIOGRAPHY, "refused", f"worker: {code}: d"), False)
+            for code in ("invalid_bundle", "invalid_evidence_page", "other_changes_publication", "invalid_citation_label", "invalid_record")
+        ),
+        (_outcome(manifest.BIBLIOGRAPHY, "refused", "worker: title_not_attested: d", "checker: invalid_bundle: d"), False),  # a mix
+        (_outcome(manifest.BIBLIOGRAPHY, "refused"), False),
+        (_outcome(manifest.BIBLIOGRAPHY, "declined", "worker: title_not_attested: d"), False),
+        (_outcome("claims.result", "refused", "worker: quote_not_verified: d"), False),  # only the bibliography
+        *((_outcome("work", "unresolved", scope), True) for scope in ("no_text", "mismatch")),
+        *((_outcome("work", "unresolved", scope), False) for scope in ("not identified", "no PDF", "PDF not filed")),
+    ],
+)
+def test_only_the_admitted_code_refusals_and_scopes_go_to_the_image_readers(outcome: model.ItemOutcome, *, expected: bool) -> None:
+    assert frozenset(ADMITTED) == review_gate.IMAGE_ROUTE  # the closed list, spelt out
+    assert stages.admitted(outcome) is expected
+
+
+REGIONS = {"title": "centre, large type", "byline": "under the title", "version": "journal header"}
+KAPPA_READ = {
+    "status": "read",
+    "page": 1,
+    "version": "published",
+    "title": "Lattice Models of Granular Flow: A Review",
+    "names": [{"family": "Kappa", "given": "Karl"}, {"family": "Lambda", "given": "Lena"}, {"family": "Mu", "given": "Mia"}],
+    "printed_byline": "Karl Kappa1, Lena Lambda2 and Mia Mu*",
+    "year": 2004,
+    "year_kind": "publication",
+    "regions": REGIONS | {"year": "journal header"},
+}
+ZETA_READ = {"status": "read", "page": 1, "version": "other", "title": "Zeta scan", "names": [{"family": "Zeta", "given": "Zoe"}]}
+ZETA_READ |= {"printed_byline": "Zoe Zeta", "byline": "compatible", "regions": REGIONS}
+INSUFFICIENT = {"status": "insufficient_evidence", "reason": "the page shows no title"}
+SHARED = MODELS | {"arbiter": MODELS["worker"]}  # the third reader would run a reader's model
+
+
+def _fake_pngs(data: bytes, pages: int) -> tuple[bytes, ...]:
+    return tuple(b"PNG " + data + f" page {page}".encode() for page in range(1, pages + 1))
+
+
+@pytest.fixture(autouse=True)
+def stubbed_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the PNG encoding in every test: every call that builds or replays an image task renders the PDF again."""
+    monkeypatch.setattr(evidence.ocr, "render_pngs", _fake_pngs)
+
+
+def _imaging(root: Path, models: Mapping[str, model.ModelConfig], kappa: tuple[str, ...] = PAGES[KAPPA]) -> Chain:
+    """Build a metadata group of KAPPA (refused: the worker rejects), ZETA (no text) and GAMMA (no PDF) up to the first reader's task.
+
+    `kappa` are the page texts KAPPA's cache entry lists.
+    """
+    chain = Chain(root)
+    chain.cache.mkdir(parents=True)
+    _write_project(chain.root, chain.cache)
+    _cache(chain.cache, _sha256(chain.project / "pdfs" / f"{KAPPA}.pdf"), kappa)
+    stages.prepare_worker(chain.project, [KAPPA, ZETA, GAMMA], chain.run, GROUP, chain.cache, models, items="metadata")
+    chain.answer("worker", {"candidates": {KAPPA: [{"item": manifest.BIBLIOGRAPHY, "action": "reject", "reason": "no year legible"}]}})
+    stages.ingest_worker(chain.project, chain.run, GROUP, chain.cache, models, items="metadata")
+    chain.call(stages.prepare_checker)
+    (position,) = chain.task("checker")["positions"]
+    objection = {"work": KAPPA, "item": position["item"], "ref": position["ref"], "verdict": "objection", "reason": "unread"}
+    chain.answer("checker", {"verdicts": [objection], "completeness": []})
+    chain.ingest("checker")
+    assert (chain.call(stages.prepare_correction), chain.call(stages.prepare_arbiter)) == (None, None)
+    task = stages.prepare_image(chain.project, chain.run, GROUP, chain.cache, "image_worker")
+    assert task == chain.folder / "image_worker" / "image_worker.task.yaml"  # in the first reader's own folder
+    return chain
+
+
+@pytest.fixture(scope="module")
+def imaging(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Build the image route once with distinct models and once with the arbiter on the worker's model, PNG encoding stubbed."""
+    base = tmp_path_factory.mktemp("imaging")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(evidence.ocr, "render_pngs", _fake_pngs)
+        return {name: _imaging(base / name, models).root for name, models in (("distinct", MODELS), ("shared", SHARED))}
+
+
+def _image(chain: Chain, stage: str) -> Path | None:
+    return stages.prepare_image(chain.project, chain.run, GROUP, chain.cache, stage)
+
+
+def _read(chain: Chain, stage: str, readings: Mapping[str, Mapping[str, Any]]) -> None:
+    """Answer an image stage with a reading per work, each of the image set its task binds, and ingest it."""
+    bound = {entry["work"]: entry["binding"]["images_sha256"] for entry in chain.task(stage)["works"]}
+    chain.answer(stage, {"readings": [{"work": key, "images": bound[key], **reading} for key, reading in readings.items()]})
+    stages.ingest_image(chain.project, chain.run, GROUP, chain.cache, stage)
+
+
+def _readers(chain: Chain, first: Mapping[str, Any], second: Mapping[str, Any], third: Mapping[str, Any] | None) -> model.ItemOutcome:
+    """Run the readers on KAPPA (ZETA read alike by both) and return KAPPA's outcome, the chain replayed equal."""
+    _read(chain, "image_worker", {KAPPA: first, ZETA: ZETA_READ})
+    _image(chain, "image_checker")
+    _read(chain, "image_checker", {KAPPA: second, ZETA: ZETA_READ})
+    assert (_image(chain, "image_arbiter") is not None) == (third is not None)
+    if third is not None:
+        assert [entry["work"] for entry in chain.task("image_arbiter")["works"]] == [KAPPA]
+        _read(chain, "image_arbiter", {KAPPA: third})
+    outcome = chain.call(stages.finish)
+    assert chain.call(stages.verify_chain) == outcome
+    return next(entry for entry in outcome.items if entry.work == KAPPA)
+
+
+def test_the_first_reader_gets_the_page_images_of_each_admitted_work_bound_to_its_pdf(imaging: Mapping[str, Path]) -> None:
+    chain = Chain(imaging["distinct"])  # read only
+    works, folder = {entry["work"]: entry for entry in chain.task("image_worker")["works"]}, chain.folder / "image_worker"
+    assert {key: entry["images"] for key, entry in works.items()} == {key: [f"{key}.page1.png", f"{key}.page2.png"] for key in (KAPPA, ZETA)}
+    pdf = (chain.project / "pdfs" / f"{KAPPA}.pdf").read_bytes()
+    digests = "\n".join(_sha256(folder / name) for name in works[KAPPA]["images"])
+    binding = schema.ImageBinding.model_validate(works[KAPPA]["binding"])
+    assert (folder / f"{KAPPA}.page2.png").read_bytes() == _fake_pngs(pdf, 2)[1]
+    assert binding == schema.ImageBinding(
+        pdf_sha256=hashlib.sha256(pdf).hexdigest(),
+        pages=[1, 2],
+        images_sha256=hashlib.sha256(digests.encode()).hexdigest(),
+        render=evidence.ocr.RENDER,
+    )
+
+
+def test_a_text_cache_of_fewer_pages_than_the_render_binds_every_rendered_page(tmp_path: Path) -> None:
+    chain = _imaging(tmp_path / "chain", MODELS, PAGES[KAPPA][:1])  # the page texts list one page, the PDF renders two
+    kappa = next(entry for entry in chain.task("image_worker")["works"] if entry["work"] == KAPPA)
+    assert (kappa["images"], kappa["binding"]["pages"]) == ([f"{KAPPA}.page1.png", f"{KAPPA}.page2.png"], [1, 2])
+
+
+YEAR_2003 = KAPPA_READ | {"year": 2003}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "third", "expected"),
+    [
+        (KAPPA_READ, KAPPA_READ, None, ("worker", "checker")),
+        (YEAR_2003, KAPPA_READ, KAPPA_READ, ("checker", "arbiter")),
+        (KAPPA_READ, YEAR_2003, KAPPA_READ, ("worker", "arbiter")),
+        (YEAR_2003, KAPPA_READ, KAPPA_READ | {"year": 2005}, "the third reading agrees with neither"),
+        (INSUFFICIENT, KAPPA_READ, KAPPA_READ, ("checker", "arbiter")),  # exactly one insufficient: the third decides
+        (INSUFFICIENT, KAPPA_READ, INSUFFICIENT, "the third reading agrees with neither"),
+        (INSUFFICIENT, INSUFFICIENT, None, "both readers insufficient_evidence"),
+    ],
+)
+def test_two_agreeing_readings_decide_and_a_third_reads_only_when_the_two_differ(  # noqa: PLR0913 - the fixtures and one case
+    imaging: Mapping[str, Path],
+    tmp_path: Path,
+    first: Mapping[str, Any],
+    second: Mapping[str, Any],
+    third: Mapping[str, Any] | None,
+    expected: tuple[str, str] | str,
+) -> None:
+    kappa = _readers(Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain")), first, second, third)
+    if isinstance(expected, str):  # open: a failed image recheck, bound to the readers' page images
+        assert (kappa.state, isinstance(kappa.binding, schema.ImageBinding), expected in kappa.reasons[-1]) == ("refused", True, True)
+        return
+    decided = {"worker": f"{expected[0]}-model", "checker": f"{expected[1]}-model"} | ({"arbiter": "arbiter-model"} if third else {})
+    shown = (kappa.state, kappa.item, kappa.decided, kappa.reasons[0])
+    assert shown == ("accepted", manifest.BIBLIOGRAPHY, decided, "verified by agent on the title-page images")
+    assert isinstance(kappa.binding, schema.ImageBinding)
+    assert isinstance(kappa.value, dict)
+    assert (kappa.value["authors"], kappa.value["year"], kappa.value["title"]) == (
+        ["Karl Kappa", "Lena Lambda", "Mia Mu"],
+        2004,
+        "Lattice Models of Granular Flow: A Review",
+    )
+
+
+def test_readers_that_differ_get_no_third_reading_on_a_reader_s_model(imaging: Mapping[str, Path], tmp_path: Path) -> None:
+    kappa = _readers(Chain(shutil.copytree(imaging["shared"], tmp_path / "chain")), YEAR_2003, KAPPA_READ, None)
+    assert (kappa.state, "the arbiter's model is a reader's" in kappa.reasons[-1]) == ("refused", True)
+
+
+@pytest.mark.parametrize("broken", ["worker", "checker"])
+def test_a_pair_agreeing_once_cleaned_stays_open_when_either_reading_breaks_the_gate_s_bundle_rule(
+    imaging: Mapping[str, Path], tmp_path: Path, broken: str
+) -> None:
+    plain, wrapped = ([{"family": "Kappa", "given": given}, *KAPPA_READ["names"][1:]] for given in ("Karl Heinz", "Karl\nHeinz"))
+    first, second = (KAPPA_READ | {"names": names} for names in ((wrapped, plain) if broken == "worker" else (plain, wrapped)))
+    kappa = _readers(Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain")), first, second, None)  # cleaned alike: they agree
+    assert (kappa.state, "holds a line break" in kappa.reasons[-1]) == ("refused", True)
+
+
+def test_a_work_without_text_read_alike_keeps_its_identified_title_and_authors(imaging: Mapping[str, Path], tmp_path: Path) -> None:
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    _readers(chain, KAPPA_READ, KAPPA_READ, None)
+    tasks = [(stages.place(chain.folder, stage) / f"{stage}.task.yaml").read_bytes() for stage in ("image_worker", "image_checker")]
+    assert tasks[0] == tasks[1]  # blind: the second reader's task holds nothing of the first reading, its copies the same images
+    outcome = model.GroupOutcome.model_validate(store.read_yaml(chain.folder / "outcome.yaml"))
+    zeta, gamma = (next(entry for entry in outcome.items if entry.work == key) for key in (ZETA, GAMMA))
+    assert (zeta.state, zeta.item, gamma.state, gamma.reasons) == ("accepted", manifest.BIBLIOGRAPHY, "unresolved", ["no PDF"])
+    assert isinstance(zeta.value, dict)
+    assert (zeta.value["title"], zeta.value["authors"], zeta.value["bibliography"]["version"]) == ("Zeta scan", ["Zoe Zeta"], "other")
+
+
+def _reading(**fields: object) -> model.ImageReading:
+    return model.ImageReading.model_validate({"work": KAPPA, "images": "a" * 64, **KAPPA_READ, **fields})
+
+
+@pytest.mark.parametrize(
+    ("changed", "fields"),
+    [
+        ({}, []),
+        ({"regions": REGIONS | {"year": "footer"}}, []),  # where a reader saw it does not count
+        ({"printed_byline": "Karl Kappa, Lena Lambda, Mia Mu"}, []),  # nor how a reader transcribed the byline
+        ({"page": 2}, ["page"]),
+        ({"version": "other"}, ["version"]),
+        ({"title": "Lattice Models of Granular Flows: A Review"}, ["title"]),
+        ({"names": [schema.AuthorName(family=family, given="K.") for family in ("Kappa", "Lambda", "Mu")]}, ["names"]),
+        ({"year": 2003}, ["year"]),
+        ({"year_kind": "online_first"}, ["year_kind"]),
+        ({"doi": "10.1/kappa"}, ["doi"]),
+        ({"byline": "compatible"}, ["byline"]),
+    ],
+)
+def test_two_readings_agree_only_in_every_compared_field(changed: Mapping[str, object], fields: list[str]) -> None:
+    base = _reading()
+    assert stages._differ(base, base.model_copy(update=dict(changed))) == fields
+
+
+ZOE = [{"family": "Zeta", "given": "Zoe"}]  # ZETA's identified author
+
+
+@pytest.mark.parametrize(
+    ("record", "printed", "title", "names", "problem"),
+    [
+        ("10.1/zeta", "10.1/zeta", "Unrelated words entirely", ZOE, ""),  # the DOI both read identifies it
+        ("10.1/zeta", "10.1/other", "Zeta scan", ZOE, "the page prints DOI 10.1/other"),  # a conflicting DOI refuses
+        (None, None, "Zeta scan", ZOE, ""),  # the title with an identified surname in the byline
+        (None, None, "Another paper on something else", ZOE, "neither the record's DOI nor its title"),
+        (None, None, "Zeta scan", [{"family": "Smith", "given": "John"}], "neither the record's DOI nor its title"),  # the surname in the title alone
+    ],
+)
+def test_a_pdf_without_usable_text_needs_a_positive_identity_from_the_reading(
+    record: str | None, printed: str | None, title: str, names: list[dict[str, str]], problem: str
+) -> None:
+    work = PROJECT.works[ZETA]
+    work = work.model_copy(update={"metadata": work.metadata.model_copy(update={"doi": record})})
+    reading = {"work": ZETA, "images": "a" * 64, **ZETA_READ, "title": title, "doi": printed, "names": names}
+    found = stages._agreed(work, [model.ImageReading.model_validate(reading)] * 2, unread=True)  # out of scope: open with the reason
+    assert (isinstance(found, str), problem in (found if isinstance(found, str) else "")) == (bool(problem), True)
+
+
+def _identified_as(**fields: object) -> schema.Work:
+    """Return KAPPA with its identified metadata fields replaced."""
+    work = PROJECT.works[KAPPA]
+    return work.model_copy(update={"metadata": work.metadata.model_copy(update=fields)})
+
+
+def test_a_byline_read_in_capitals_is_stored_in_the_identified_casing() -> None:
+    identified = ["Karl Kappa", "Lena Lambda", "Mia Mu"]
+    shouted = [{"family": family.upper(), "given": given.upper()} for given, family in (name.split() for name in identified)]
+    value = stages._agreed(_identified_as(authors=identified), [_reading(names=shouted)] * 2, unread=False)
+    assert isinstance(value, dict)
+    assert (value["authors"], value["bibliography"]["names"][0]) == (identified, {"family": "Kappa", "given": "Karl"})
+
+
+@pytest.mark.parametrize(
+    ("printed", "identified", "stored"),
+    [
+        ("LATTICE MODELS OF GRANULAR FLOW", "Lattice models of granular flow", "Lattice models of granular flow"),  # the identified casing
+        ("Lattice Models of Granular Flow", "LATTICE MODELS OF GRANULAR FLOW", None),  # the gate refuses the identified capitals: open
+    ],
+)
+def test_a_title_read_alike_but_for_case_is_handled_as_the_gate_handles_it(printed: str, identified: str, stored: str | None) -> None:
+    value = stages._agreed(_identified_as(title=identified), [_reading(title=printed)] * 2, unread=False)
+    assert (value["title"] if isinstance(value, dict) else None, isinstance(value, str) and "all-capitals" in value) == (stored, stored is None)
+
+
+def test_the_byline_locator_quotes_the_byline_as_the_first_reading_of_the_pair_prints_it() -> None:
+    first = _reading(names=[{"family": "Wang", "given": "Wei"}], printed_byline="Wang Wei")  # the family printed first
+    value = stages._agreed(_identified_as(), [first, first.model_copy(update={"printed_byline": "WANG Wei"})], unread=False)
+    assert isinstance(value, dict)
+    assert (value["authors"], value["bibliography"]["byline"]["quote"]) == (["Wei Wang"], "Wang Wei")
+
+
+def test_two_readers_agreeing_on_a_year_of_other_than_four_digits_leave_the_work_open() -> None:
+    value = stages._agreed(_identified_as(), [_reading(year=24)] * 2, unread=False)
+    assert isinstance(value, str)
+    assert "four-digit" in value
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        pytest.param({"title": "&nbsp;"}, "a published version needs its title", id="title-blank-once-cleaned"),
+        pytest.param({"names": [{"family": "&nbsp;", "given": "Karl"}]}, "a name part is blank", id="family-blank-once-cleaned"),
+        pytest.param({"names": [{"family": "Kappa1", "given": "Karl"}]}, "a name part is blank", id="family-with-a-digit"),
+        pytest.param({"names": [{"family": "Kappa; Lambda", "given": "Karl"}]}, "a name part is blank", id="family-with-a-separator"),
+    ],
+)
+def test_an_agreed_reading_the_gate_s_bundle_rule_refuses_leaves_the_work_open_with_its_reason(fields: Mapping[str, object], reason: str) -> None:
+    value = stages._agreed(_identified_as(), [_reading(**fields)] * 2, unread=False)
+    assert isinstance(value, str)
+    assert f"invalid_bundle: {reason}" in value
+
+
+def _other(work: schema.Work, names: list[dict[str, str]], **fields: object) -> dict[str, Any] | str:
+    """Return the agreed outcome of another version read with the names on the work's title page, its byline compatible unless given."""
+    reading = model.ImageReading.model_validate({"work": KAPPA, "images": "a" * 64, **ZETA_READ, "names": names, **fields})
+    return stages._agreed(work, [reading] * 2, unread=False)
+
+
+def test_another_version_read_as_the_identified_authors_but_for_case_keeps_the_read_names_as_the_gate_does() -> None:
+    value = _other(_identified_as(authors=["Yaxin LI"]), [{"family": "Li", "given": "Yaxin"}])  # the identified casing is all capitals
+    assert isinstance(value, dict)
+    assert (value["authors"], value["bibliography"]["names"]) == (["Yaxin Li"], [{"family": "Li", "given": "Yaxin"}])
+
+
+CRUZ = ["Ana Cruz", "Maria de la Cruz"]
+OTTINGER = "O\N{DIAERESIS} ttinger"  # a spacing accent of legacy data: two words that fold into the one printed
+
+
+@pytest.mark.parametrize(
+    ("identified", "printed", "expected"),
+    [
+        (CRUZ, [{"family": "Cruz", "given": "A."}, {"family": "de la Cruz", "given": "M."}], ["Cruz", "de la Cruz"]),
+        (CRUZ, [{"family": "Cruz", "given": "A."}, {"family": "De la Cruz", "given": "M."}], ["Cruz", "de la Cruz"]),  # case aside, as identified
+        ([f"Maria {OTTINGER}"], [{"family": "\N{LATIN CAPITAL LETTER O WITH DIAERESIS}ttinger", "given": "M."}], [OTTINGER]),  # accents aside
+        (CRUZ, [{"family": "Cruz", "given": "A."}], "the reading prints 1 names for their 2"),
+    ],
+)
+def test_another_version_without_stored_names_splits_each_identified_author_at_the_printed_family_of_its_position(
+    identified: list[str], printed: list[dict[str, str]], expected: list[str] | str
+) -> None:
+    value = _other(_identified_as(authors=identified), printed)
+    if isinstance(expected, str):  # another count of names: no position to split at
+        assert isinstance(value, str)
+        assert expected in value
+        return
+    assert isinstance(value, dict)
+    assert ([name["family"] for name in value["bibliography"]["names"]], value["authors"]) == (expected, identified)  # given: the rest of each
+
+
+def test_another_version_keeps_the_stored_names_of_the_identified_authors() -> None:
+    names = [{"family": "de la Cruz", "given": "Maria"}]
+    byline = {"status": "unverified", "source": {"artifact": "pdf", "ref": f"{KAPPA}.pdf"}}
+    bibliography = schema.BibliographicEvidence.model_validate({"version": "other", "names": names, "byline": byline})
+    work = _identified_as(authors=["Maria de la Cruz"], citation_label="de la Cruz (2003)", bibliography=bibliography)
+    value = _other(work, [{"family": "Cruz", "given": "M. de la"}])  # a compatible byline whose split and initial differ
+    assert isinstance(value, dict)
+    assert (value["bibliography"]["names"], value["citation_label"]) == (names, "de la Cruz (2003)")
+
+
+def test_a_wrong_byline_whose_names_still_show_the_identified_people_keeps_the_identified_authors() -> None:
+    value = _other(_identified_as(), [{"family": "Kappa", "given": "K."}], byline="wrong", discrepancy="only an initial is printed")
+    assert isinstance(value, dict)
+    assert (value["authors"], value["bibliography"]["names"]) == (["Karl Kappa"], [{"family": "Kappa", "given": "Karl"}])
+
+
+BLANK = schema.Work.model_validate(_identified_as(authors=["Karl Kappa", ""]).model_dump(mode="json"))  # the schema admits a blank author
+
+
+def test_a_published_reading_takes_the_printed_names_beside_a_blank_identified_author() -> None:
+    value = stages._agreed(BLANK, [_reading()] * 2, unread=False)
+    assert isinstance(value, dict)
+    assert value["authors"] == ["Karl Kappa", "Lena Lambda", "Mia Mu"]
+
+
+def test_another_version_keeping_a_blank_identified_author_stays_open_with_the_reason() -> None:
+    value = _other(BLANK, [{"family": "Kappa", "given": "Karl"}, {"family": "Lambda", "given": "Lena"}])  # one printed name per author
+    assert isinstance(value, str)
+    assert "splits into no valid name" in value
+
+
+def _swap_png(chain: Chain, stage: str) -> None:
+    (stages.place(chain.folder, stage) / f"{KAPPA}.page1.png").write_bytes(b"PNG another")
+
+
+def _drop_png(chain: Chain, stage: str) -> None:
+    (stages.place(chain.folder, stage) / f"{KAPPA}.page2.png").unlink()
+
+
+def _drop_pdf(project: Path, _cache: Path) -> None:
+    (project / "pdfs" / f"{KAPPA}.pdf").unlink()
+
+
+def _swap_pdf(project: Path, cache: Path) -> None:
+    """Replace KAPPA's filed PDF by another whose page texts load (cached as KAPPA's), so only its bytes differ from what its record names."""
+    pdf = project / "pdfs" / f"{KAPPA}.pdf"
+    pdf.write_bytes(b"%PDF fake replacement")
+    _cache(cache, _sha256(pdf), PAGES[KAPPA])
+
+
+# KAPPA's filed PDF lost or replaced, and the refusal each meets: its manifest rebuilt without page texts, or their sha256
+PDF_TAMPERS = pytest.mark.parametrize(
+    ("tamper", "refusal"),
+    [(_drop_pdf, "differs from the manifests of the current project"), (_swap_pdf, "the record names")],
+    ids=["missing", "replaced"],
+)
+
+
+def _prepared(chain: Chain, stage: str) -> Chain:
+    """Return the chain with the image stage prepared: the second reader's, with its page images, after the first reader's reading."""
+    if stage == "image_checker":
+        _read(chain, "image_worker", {KAPPA: KAPPA_READ, ZETA: ZETA_READ})
+        _image(chain, "image_checker")
+    return chain
+
+
+def _substitute(chain: Chain) -> str:
+    """Replace the first reader's first page image of KAPPA and edit its task to bind it, as a forger would; return the new image digest."""
+    folder = stages.place(chain.folder, "image_worker")
+    (folder / f"{KAPPA}.page1.png").write_bytes(b"PNG substituted")
+    images = hashlib.sha256("\n".join(_sha256(folder / f"{KAPPA}.page{page}.png") for page in (1, 2)).encode()).hexdigest()
+    path = folder / "image_worker.task.yaml"
+    task = store.read_yaml(path)
+    next(entry for entry in task["works"] if entry["work"] == KAPPA)["binding"]["images_sha256"] = images
+    path.write_text(store.dump_record(model.ImageTask.model_validate(task)), encoding="utf-8")  # as its prepare would write it
+    return images
+
+
+def test_a_page_image_substituted_under_a_task_edited_to_match_is_refused_at_ingest(imaging: Mapping[str, Path], tmp_path: Path) -> None:
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    _substitute(chain)
+    with pytest.raises(ValueError, match="not what its PDF renders"):
+        _read(chain, "image_worker", {KAPPA: KAPPA_READ, ZETA: ZETA_READ})  # the answer names the edited task's digest
+    assert chain.written("image_worker") == [False, False]
+
+
+def test_a_finished_chain_with_a_page_image_substituted_alike_is_refused_by_verify_chain(imaging: Mapping[str, Path], tmp_path: Path) -> None:
+    """The image, the task, the answer and the outcome edited alike and every record rehashed, as a forger of the whole chain would."""
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    _readers(chain, KAPPA_READ, KAPPA_READ, None)
+    images = _substitute(chain)
+    _edit("image_worker/image_worker.answer.yaml", lambda answer: answer["readings"][0].update(images=images))(chain)  # KAPPA's reading
+    outcome = store.read_yaml(chain.folder / "outcome.yaml")
+    next(entry for entry in outcome["items"] if entry["work"] == KAPPA)["binding"]["images_sha256"] = images
+    (chain.folder / "outcome.yaml").write_text(store.dump_record(model.GroupOutcome.model_validate(outcome)), encoding="utf-8")
+    _rehash(chain)
+    with pytest.raises(ValueError, match="not what its PDF renders"):
+        chain.call(stages.verify_chain)
+
+
+READERS = pytest.mark.parametrize("stage", ["image_worker", "image_checker"])  # the first reader's page images and the second reader's
+
+
+@READERS
+@pytest.mark.parametrize("tamper", [_swap_png, _drop_png])
+def test_a_changed_or_missing_page_image_is_refused_before_launch_and_at_ingest(
+    imaging: Mapping[str, Path], tmp_path: Path, tamper: Callable[[Chain, str], None], stage: str
+) -> None:
+    chain = _prepared(Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain")), stage)
+    readings = {KAPPA: KAPPA_READ, ZETA: ZETA_READ}
+    bound = {entry["work"]: entry["binding"]["images_sha256"] for entry in chain.task(stage)["works"]}
+    chain.answer(stage, {"readings": [{"work": key, "images": bound[key], **reading} for key, reading in readings.items()]})
+    tamper(chain, stage)
+    with pytest.raises(ValueError, match=re.escape(str(chain.folder))):
+        stages.verify_task(chain.project, chain.run, GROUP, chain.cache, stage, MODELS, items="metadata")
+    with pytest.raises(ValueError, match=re.escape(str(chain.folder))):
+        stages.ingest_image(chain.project, chain.run, GROUP, chain.cache, stage)
+    assert chain.written(stage) == [False, False]
+
+
+@READERS
+def test_a_resumed_reader_refuses_a_page_image_other_than_its_pdf_renders(imaging: Mapping[str, Path], tmp_path: Path, stage: str) -> None:
+    chain = _prepared(Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain")), stage)
+    task = stages.place(chain.folder, stage) / f"{stage}.task.yaml"
+    task.unlink()  # a preparation interrupted after the images
+    assert _image(chain, stage) == task  # the same images are kept
+    _swap_png(chain, stage)
+    task.unlink()
+    with pytest.raises(ValueError, match="differs from the page image its PDF renders"):
+        _image(chain, stage)
+
+
+@PDF_TAMPERS
+def test_a_missing_or_replaced_pdf_is_refused_before_launch_and_at_ingest(
+    imaging: Mapping[str, Path], tmp_path: Path, tamper: Callable[[Path, Path], None], refusal: str
+) -> None:
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    bound = {entry["work"]: entry["binding"]["images_sha256"] for entry in chain.task("image_worker")["works"]}
+    readings = {KAPPA: KAPPA_READ, ZETA: ZETA_READ}
+    chain.answer("image_worker", {"readings": [{"work": key, "images": bound[key], **reading} for key, reading in readings.items()]})
+    tamper(chain.project, chain.cache)
+    with pytest.raises(ValueError, match=refusal):
+        stages.verify_task(chain.project, chain.run, GROUP, chain.cache, "image_worker", MODELS, items="metadata")
+    with pytest.raises(ValueError, match=refusal):
+        stages.ingest_image(chain.project, chain.run, GROUP, chain.cache, "image_worker")
+    assert chain.written("image_worker") == [False, False]
+
+
+@PDF_TAMPERS
+def test_a_resumed_reader_refuses_a_missing_or_replaced_pdf(
+    imaging: Mapping[str, Path], tmp_path: Path, tamper: Callable[[Path, Path], None], refusal: str
+) -> None:
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    task = stages.place(chain.folder, "image_worker") / "image_worker.task.yaml"
+    task.unlink()  # a preparation interrupted after the images
+    tamper(chain.project, chain.cache)
+    with pytest.raises(ValueError, match=refusal):
+        _image(chain, "image_worker")
+    assert not task.exists()
+
+
+@READERS
+def test_a_finished_image_route_refuses_a_page_image_changed_afterwards(imaging: Mapping[str, Path], tmp_path: Path, stage: str) -> None:
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    _readers(chain, KAPPA_READ, KAPPA_READ, None)
+    _swap_png(chain, stage)
+    with pytest.raises(ValueError, match=r"page1\.png|image_\w+\.task\.yaml"):
+        chain.call(stages.verify_chain)
+
+
+@pytest.mark.parametrize("when", ["ingest", "replay"])
+def test_a_further_file_in_a_reader_folder_refuses_the_answer_at_ingest_and_on_replay_until_it_is_removed(
+    imaging: Mapping[str, Path], tmp_path: Path, when: str
+) -> None:
+    chain = Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain"))
+    if when == "replay":  # a finished chain
+        _readers(chain, KAPPA_READ, KAPPA_READ, None)
+    else:  # the second reader's answer published, not ingested yet
+        _prepared(chain, "image_checker")
+        readings = {KAPPA: KAPPA_READ, ZETA: ZETA_READ}
+        bound = {entry["work"]: entry["binding"]["images_sha256"] for entry in chain.task("image_checker")["works"]}
+        chain.answer("image_checker", {"readings": [{"work": key, "images": bound[key], **reading} for key, reading in readings.items()]})
+    stray = stages.place(chain.folder, "image_checker") / "image_worker.answer.yaml"
+    shutil.copy(stages.place(chain.folder, "image_worker") / "image_worker.answer.yaml", stray)  # the first reader's answer beside the second's
+
+    def read() -> object:  # ingest and the replay of a stage done read its answer on one path
+        if when == "replay":
+            return chain.call(stages.verify_chain)
+        return stages.ingest_image(chain.project, chain.run, GROUP, chain.cache, "image_checker")
+
+    with pytest.raises(ValueError, match="must be a real folder that holds only"):
+        read()
+    assert chain.written("image_checker") == [when == "replay"] * 2  # nothing published at ingest
+    stray.unlink()  # the recovery: no record edited
+    read()
+
+
+def test_a_further_file_in_a_reader_folder_refuses_before_a_malformed_answer_beside_it_is_parsed(imaging: Mapping[str, Path], tmp_path: Path) -> None:
+    """The folder's refusal is no answer refusal, which the runner would move aside at an attempt's cost: the answer stays in place."""
+    chain = _prepared(Chain(shutil.copytree(imaging["distinct"], tmp_path / "chain")), "image_checker")
+    chain.answer("image_checker", {"readings": [{"work": KAPPA, "status": "read"}]})  # no `ImageAnswer`: no image set, nothing read
+    folder = stages.place(chain.folder, "image_checker")
+    answer, stray = folder / "image_checker.answer.yaml", folder / "notes.txt"
+    stray.write_text("left beside the answer", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a real folder that holds only") as refused:
+        stages.ingest_image(chain.project, chain.run, GROUP, chain.cache, "image_checker")
+    assert not isinstance(refused.value, stages.AnswerRefusedError)
+    assert answer.is_file()
+    stray.unlink()  # the recovery: the answer's own refusal follows
+    with pytest.raises(stages.AnswerRefusedError):
+        stages.ingest_image(chain.project, chain.run, GROUP, chain.cache, "image_checker")

@@ -7,7 +7,8 @@ Responsibilities:
     alternative's title, a checked bibliography's title is explained without it, and a marker on a checked bibliography
     or a missing marker on an unchecked one stays unexplained, also where both sides hold the record's title alike
     bare or with another language's marker; an equal title that is not the record's stays clean, also one that merely
-    starts with it
+    starts with it; a title verified by agent on page images is explained with the agent's marker, and stays
+    unexplained where both sides hold it bare
   - Check that a difference no rule explains fails the round trip: a projected value that is not the record's at the
     exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on the text of an item
     checked against the current binding (an implementation, a work link), a table type change, a changed row order of
@@ -60,10 +61,10 @@ def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: st
     return schema.Relation(id=f"r{number}", role=role, target=_KEY, detail=detail, citing=_OPEN, legacy=schema.RelationLegacy(kind=kind, index=0))
 
 
-def _checked[R: (schema.Work, schema.Resource)](owner: R, path: str) -> R:
-    """Return the owner with a check of the path against the binding of the one work."""
-    digest = checks.item_digest(owner, path, _BINDING)
-    check = schema.Check(field=path, outcome="confirmed", digest=digest, evidence=_BINDING, worker="w", checker="c", run="run1")
+def _checked[R: (schema.Work, schema.Resource)](owner: R, path: str, evidence: schema.EvidenceBinding | schema.ImageBinding = _BINDING) -> R:
+    """Return the owner with a check of the path against the binding of the one work, or against page images of its PDF."""
+    digest = checks.item_digest(owner, path, evidence)
+    check = schema.Check(field=path, outcome="confirmed", digest=digest, evidence=evidence, worker="w", checker="c", run="run1")
     return owner.model_copy(update={"checks": [check]})
 
 
@@ -284,13 +285,13 @@ def test_compare_does_not_explain_a_note_joined_from_several_evidences(descripti
     assert [difference.path for difference in report.unexplained] == [("drumEvidence", "P1", "description")]
 
 
-def _bibliography_checked(work: schema.Work) -> schema.Work:
-    """Return the work with a title-page bibliography its label and authors agree with and its four checks against the binding."""
+def _bibliography_checked(work: schema.Work, evidence: schema.EvidenceBinding | schema.ImageBinding = _BINDING) -> schema.Work:
+    """Return the work with a title-page bibliography its label and authors agree with and its four checks on the evidence."""
     byline = _CHECKED.model_copy(update={"source": schema.SourceRef(artifact="pdf", ref=f"{_KEY}.pdf")})
     bibliography = {"version": "other", "names": [{"family": "Alpha"}], "byline": byline.model_dump(mode="json")}
     data = work.metadata.model_dump(mode="json") | {"year": 2020, "authors": ["Alpha"], "bibliography": bibliography}
     work = work.model_copy(update={"metadata": schema.Metadata.model_validate(data)})
-    stamps = [_checked(work, path).checks[0] for path in sorted(checks.BIBLIOGRAPHIC_PATHS)]
+    stamps = [_checked(work, path, evidence).checks[0] for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
     return work.model_copy(update={"checks": [*work.checks, *stamps]})
 
 
@@ -328,6 +329,24 @@ def test_compare_explains_a_paper_title_only_with_the_marker_of_its_bibliography
 ) -> None:
     project = _with(_bibliography_checked(_project().works[_KEY])) if checked else _project()
     reference = _change("papers", lambda rows: rows[0].update(title=template))
+    report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
+    assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
+
+
+@pytest.mark.parametrize(
+    ("projected", "counts", "unexplained"),
+    [
+        ("Canonical [vom Agenten geprüft]", {("d2_marker", "papers"): 1}, []),  # the template holds the record's title
+        ("Canonical", {}, [("papers", "P1", "title")]),  # the agent's marker missing on both sides alike
+    ],
+    ids=["agent-marker", "agent-marker-missing-alike"],
+)
+def test_compare_explains_a_title_verified_by_agent_with_the_agent_s_marker(
+    projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]]
+) -> None:
+    images = schema.ImageBinding(pdf_sha256=_BINDING.pdf_sha256, pages=[1], images_sha256="c" * 64, render="png/1")
+    project = _with(_bibliography_checked(_project().works[_KEY], images))
+    reference = _change("papers", lambda rows: rows[0].update(title="Canonical"))
     report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
     assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
 

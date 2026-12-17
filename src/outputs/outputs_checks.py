@@ -6,7 +6,9 @@ Responsibilities:
   - Decide whether an item of a work or resource is checked against the current binding of the work it cites
     (`checked`), the one rule by which an output shows a text unmarked (D2)
   - Decide whether a work's bibliography is checked and name why not (`bibliography_problem`, `bibliography_problems`),
-    the one rule by which an output shows a work's title unmarked and lists it in its build summary
+    the one rule by which an output shows a work's title unmarked and lists it in its build summary, and how it is
+    verified (`bibliography_state`: by agent on the page images, by code on the page texts, or not), the three states an
+    output shows, a title verified by agent with the one wording of every output (`AGENT_MARKERS`)
 
 Design principles:
   - The page texts are read through the one route `extraction_inputs.pdf_pages`, so the binding belongs to the filed
@@ -16,8 +18,9 @@ Design principles:
     the concrete reason, which the build summaries show; a missing cache folder is refused
   - The cited work of an item: a work's own items its own key, a resource's `described_by` the work it names, a
     resource's `work_links[<id>]` that link's work; any other resource item has no binding
-  - The bibliography is one status: a bibliographic field of a work (`project_checks.BIBLIOGRAPHIC_PATHS`) counts as
-    checked only while all four are checked against the work's current binding
+  - The bibliography is one status: a bibliographic field of a work (`project_schema.BIBLIOGRAPHIC_PATHS`) counts as
+    checked only while all four are checked against the work's current binding on one evidence
+    (`project_checks.bibliography_basis`)
 
 This module does NOT:
   - Write checks, verify quotes or render an output
@@ -27,6 +30,7 @@ This module does NOT:
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
 
@@ -35,6 +39,7 @@ from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 
+AGENT_MARKERS: Mapping[str, str] = MappingProxyType({"de": " [vom Agenten geprüft]", "en": " [verified by agent]"})  # after a title verified by agent
 _WORK_LINK = "work_links["
 
 
@@ -84,6 +89,12 @@ def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> 
     return MappingProxyType(bindings), MappingProxyType(unbound)
 
 
+def bibliography_state(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work) -> Literal["agent", "code"] | None:
+    """Return how the work's bibliography is verified against the current binding of its PDF: by agent, by code, or None (unverified)."""
+    basis = checks.bibliography_basis(work, bindings.get(work.key))
+    return None if basis is None else "agent" if isinstance(basis, schema.ImageBinding) else "code"
+
+
 def bibliography_problem(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work) -> str | None:
     """Return why the work's bibliography is not checked against the current binding of its PDF, None when all four fields are.
 
@@ -92,8 +103,10 @@ def bibliography_problem(bindings: Mapping[str, schema.EvidenceBinding], work: s
     binding = bindings.get(work.key)
     if binding is None:
         return "no current binding of its PDF"
-    unchecked = sorted(path for path in checks.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
-    return f"missing or stale checks of {', '.join(unchecked)}" if unchecked else None
+    if bibliography_state(bindings, work) is not None:
+        return None
+    unchecked = sorted(path for path in schema.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
+    return f"missing or stale checks of {', '.join(unchecked)}" if unchecked else checks.MIXED_EVIDENCE
 
 
 def bibliography_problems(bindings: Mapping[str, schema.EvidenceBinding], unbound: Mapping[str, str], project: store.Project) -> Mapping[str, str]:
@@ -117,7 +130,7 @@ def checked(bindings: Mapping[str, schema.EvidenceBinding], owner: schema.Work |
         If the path is no field path or names nothing on the record (`project_checks.is_checked`).
 
     """
-    if isinstance(owner, schema.Work) and path in checks.BIBLIOGRAPHIC_PATHS:
+    if isinstance(owner, schema.Work) and path in schema.BIBLIOGRAPHIC_PATHS:
         return bibliography_problem(bindings, owner) is None
     work: str | None = None
     if isinstance(owner, schema.Work):

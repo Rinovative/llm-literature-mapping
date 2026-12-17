@@ -37,6 +37,11 @@ Responsibilities:
     another project, a target outside the project or aliasing the lock file (symbolic or hard link), a staged path
     outside `<run>/apply/` or a staging reached through a symbolic link, and a staged payload that no longer matches
     its journaled sha256, is no UTF-8, is no record or is the record of another key
+  - Check the apply of an agreed image reading: four checks on the page images per version policy (a published
+    version without visible issue year stays open), a later code check superseding them, a failed recheck keeping
+    them, its report stating the bibliography verified by agent with the attempt's reasons, while a work the gate
+    excludes (no longer identified) loses them as it would checks by code, and the refusal of a page image, a second
+    reader's, changed after the readers, and of a filed PDF missing or replaced after them
 
 Design principles:
   - The project and page cache of test_review_stages (fake PDFs, hand-written page texts), with a claim to correct, a
@@ -66,7 +71,7 @@ from test_common_locks import held
 from test_evidence_layout import _pdf
 from test_review_gate import OTHER, PREPRINT, PUBLISHED, correct
 from test_review_manifest import ALPHA, BETA, BINDING, GAMMA, GRAPH, KAPPA, MU, UNVERIFIED
-from test_review_stages import ADDITION, CONTACT, MODELS, SEARCH, _write_project
+from test_review_stages import ADDITION, CONTACT, MODELS, PDF_TAMPERS, SEARCH, _write_project
 
 from src.common import common_files, common_locks
 from src.evidence import evidence_ocr as ocr
@@ -835,7 +840,7 @@ def test_recover_refuses_a_journal_or_payload_that_is_not_the_marked_one(
 
 
 # ---------------------------------------------------------------- the metadata pass
-BIBLIOGRAPHIC = sorted(checks.BIBLIOGRAPHIC_PATHS)
+BIBLIOGRAPHIC = sorted(schema.BIBLIOGRAPHIC_PATHS)
 FIELDS = ("title", "authors", "year", "citation_label")
 FINAL = {
     "title": PUBLISHED["title"],
@@ -866,15 +871,16 @@ def bibliographic(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _task(root: Root, stage: str) -> dict[str, Any]:
-    """Return the task of a stage of the metadata group m1."""
-    task = store.read_yaml(root.run / "m1" / f"{stage}.task.yaml")
+    """Return the task of a stage of the metadata group m1, an image stage's in its reader's folder."""
+    task = store.read_yaml(stages.place(root.run / "m1", stage) / f"{stage}.task.yaml")
     assert isinstance(task, dict)
     return task
 
 
 def _answer(root: Root, stage: str, data: Mapping[str, Any]) -> None:
-    """Write a stage's answer into the metadata group m1."""
-    (root.run / "m1" / f"{stage}.answer.yaml").write_text(yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False), encoding="utf-8")
+    """Write a stage's answer into the metadata group m1, an image stage's into its reader's folder."""
+    text = yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False)
+    (stages.place(root.run / "m1", stage) / f"{stage}.answer.yaml").write_text(text, encoding="utf-8")
 
 
 def _metadata_verdicts(root: Root, objected: Mapping[str, str]) -> dict[str, Any]:
@@ -890,14 +896,14 @@ def _metadata_verdicts(root: Root, objected: Mapping[str, str]) -> dict[str, Any
 def _metadata_run(base: Path, tmp_path: Path, bundle: dict[str, Any], kappa: Mapping[str, Any]) -> Root:
     """Copy the project with KAPPA's metadata fields replaced and finish the metadata group m1.
 
-    KAPPA's bundle is accepted by the checker, BETA's worker rejects (refused, the checker objects without proposal) and
-    GAMMA has no PDF (unresolved).
+    KAPPA's bundle is accepted by the checker, BETA's worker gives a bundle without byline quote (refused as invalid, so
+    no image reader takes it; the checker objects without proposal) and GAMMA has no PDF (unresolved).
     """
     root = Root(shutil.copytree(base, tmp_path / "root"))
     _rewrite(root.project, KAPPA, lambda work: work["metadata"].update(kappa))
     stages.prepare_worker(root.project, [KAPPA, BETA, GAMMA], root.run, "m1", root.cache, MODELS, items="metadata")
-    rejected = {"item": manifest.BIBLIOGRAPHY, "action": "reject", "reason": "the byline is too short to quote"}
-    _answer(root, "worker", {"candidates": {KAPPA: [correct(bundle)], BETA: [rejected]}})
+    invalid = {"version": "other", "names": [{"family": "Beta", "given": "Bea"}], "title": "Learned contact models", "year": None}
+    _answer(root, "worker", {"candidates": {KAPPA: [correct(bundle)], BETA: [correct(invalid)]}})
     stages.ingest_worker(root.project, root.run, "m1", root.cache, MODELS, items="metadata")
     stages.prepare_checker(root.project, root.run, "m1", root.cache)
     _answer(root, "checker", _metadata_verdicts(root, {BETA: "the byline is too short to decide"}))
@@ -946,9 +952,9 @@ def test_a_metadata_apply_writes_each_bundle_with_four_checks_and_withdraws_the_
         assert (project.works[key].checks, audit) == ([], [(check["field"], "check_withdrawn", decided) for check in EARLIER])
     (group,) = report.groups
     assert {unit.work: unit.reasons[-1] for unit in group.units} == {
-        KAPPA: f"version {version}",
-        BETA: "version unresolved",
-        GAMMA: "version unresolved",
+        KAPPA: f"version {version}, evidenced by code",
+        BETA: "version unverified",
+        GAMMA: "version unverified",
     }
 
 
@@ -1111,3 +1117,153 @@ def test_a_byline_apart_at_gutters_alone_is_refused_without_layout(bibliographic
     (position,) = _task(root, "checker")["positions"]
     assert position["state"] == "refused"
     assert [reason.partition(":")[0] for reason in position["reasons"]] == ["byline_not_attested"]
+
+
+# ---------------------------------------------------------------- the image route of the metadata pass
+REGIONS = {"title": "centre", "byline": "under the title", "version": "journal header"}
+READ_PUBLISHED = {
+    "status": "read",
+    "page": 1,
+    "version": "published",
+    "title": PUBLISHED["title"],
+    "names": PUBLISHED["names"],
+    "printed_byline": PUBLISHED["byline_quote"]["quote"],
+    "year": 2004,
+    "year_kind": "publication",
+    "regions": REGIONS | {"year": "journal header"},
+}
+READ_OTHER = {"status": "read", "page": 1, "version": "other", "title": "Lattice models", "names": PUBLISHED["names"], "regions": REGIONS}
+READ_OTHER |= {"printed_byline": READ_PUBLISHED["printed_byline"]}
+INSUFFICIENT = {"status": "insufficient_evidence", "reason": "the page is blank"}
+IDENTIFIED = {"title": "Lattice models of granular flow", "authors": ["Karl Kappa"], "year": 2003, "citation_label": "Kappa (2003)"}
+
+
+def _fake_pngs(data: bytes, pages: int) -> tuple[bytes, ...]:
+    return tuple(b"PNG " + data + f" page {page}".encode() for page in range(1, pages + 1))
+
+
+def _image_run(root: Root, monkeypatch: pytest.MonkeyPatch, reading: Mapping[str, Any], bundle: dict[str, Any] | None = None) -> Root:
+    """Finish the metadata group m1 of KAPPA: the worker's bundle accepted, or rejected and read alike by both image readers."""
+    monkeypatch.setattr(ocr, "render_pngs", _fake_pngs)
+    places = (root.project, root.run, "m1", root.cache)
+    stages.prepare_worker(root.project, [KAPPA], root.run, "m1", root.cache, MODELS, items="metadata")
+    rejected = {"item": manifest.BIBLIOGRAPHY, "action": "reject", "reason": "no year legible"}
+    _answer(root, "worker", {"candidates": {KAPPA: [correct(bundle) if bundle else rejected]}})
+    stages.ingest_worker(*places, MODELS, items="metadata")
+    stages.prepare_checker(*places)
+    _answer(root, "checker", _metadata_verdicts(root, {} if bundle else {KAPPA: "unread"}))
+    stages.ingest_checker(*places)
+    for stage in ("image_worker", "image_checker") if bundle is None else ():
+        stages.prepare_image(*places, stage)
+        images = _task(root, stage)["works"][0]["binding"]["images_sha256"]
+        _answer(root, stage, {"readings": [{"work": KAPPA, "images": images, **reading}]})
+        stages.ingest_image(*places, stage)
+    stages.finish(*places)
+    return root
+
+
+def _pdf_binding(root: Root) -> schema.EvidenceBinding:
+    return checks.binding(text.load_page_texts(root.project / "pdfs" / f"{KAPPA}.pdf", root.cache))
+
+
+@pytest.mark.parametrize(
+    ("reading", "fields", "version"),
+    [
+        pytest.param(READ_PUBLISHED, FINAL, "published", id="published-with-its-publication-year"),
+        pytest.param(  # one printed name per identified author, here with an initial
+            READ_OTHER | {"byline": "compatible", "names": [{"family": "Kappa", "given": "K."}]},
+            IDENTIFIED,
+            "other",
+            id="other-keeps-the-identified-authors",
+        ),
+        pytest.param(
+            READ_OTHER | {"byline": "wrong", "discrepancy": "two authors missing"},
+            IDENTIFIED | {"authors": FINAL["authors"], "citation_label": "Kappa, Lambda et al. (2003)"},
+            "other",
+            id="other-corrects-wrong-authors",
+        ),
+        pytest.param(READ_PUBLISHED | {"year_kind": "online_first"}, None, "unverified", id="published-without-a-visible-issue-year"),
+    ],
+)
+def test_an_agreed_reading_is_applied_with_four_checks_on_the_page_images(  # noqa: PLR0913 - the fixtures and one case
+    bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reading: dict[str, Any], fields: dict[str, Any] | None, version: str
+) -> None:
+    root = _image_run(Root(shutil.copytree(bibliographic, tmp_path / "root")), monkeypatch, reading)
+    report = root.apply()
+    work = store.load_project(root.project).works[KAPPA]
+    (unit,) = report.groups[0].units
+    if fields is None:  # it stays open: no check, the record as it was
+        assert (work.checks, work.metadata.bibliography, unit.reasons[-1]) == ([], None, "version unverified")
+        return
+    assert {name: getattr(work.metadata, name) for name in FIELDS} == fields
+    assert unit.reasons[-1] == f"version {version}, verified by agent"
+    evidence = work.checks[0].evidence
+    assert isinstance(evidence, schema.ImageBinding)
+    assert all(check.evidence == evidence for check in work.checks)
+    assert (sorted(check.field for check in work.checks), evidence.pages) == (BIBLIOGRAPHIC, [1, 2])
+    assert checks.bibliography_basis(work, _pdf_binding(root)) == evidence
+    assert work.metadata.bibliography is not None
+    assert (work.metadata.bibliography.version, work.metadata.bibliography.byline.status) == (version, "unverified")
+    assert {(entry.decided_by, "agents' reading" in entry.reason) for entry in work.audit} <= {("checker:checker-model", True)}  # changed fields only
+
+
+@pytest.mark.parametrize(("bundle", "reading", "basis"), [(PUBLISHED, {}, "text"), (None, INSUFFICIENT, "images")])
+def test_a_later_code_check_supersedes_the_image_checks_and_a_failed_recheck_keeps_them(  # noqa: PLR0913 - the fixtures and one case
+    bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle: dict[str, Any] | None, reading: dict[str, Any], basis: str
+) -> None:
+    root = _image_run(Root(shutil.copytree(bibliographic, tmp_path / "root")), monkeypatch, READ_PUBLISHED)
+    root.apply()
+    later = Root(root.root)
+    later.run = root.root / "runs" / "run-2"
+    _image_run(later, monkeypatch, reading, bundle)
+    (unit,) = later.apply().groups[0].units
+    work = store.load_project(root.project).works[KAPPA]
+    found = checks.bibliography_basis(work, _pdf_binding(root))
+    assert isinstance(found, schema.EvidenceBinding if basis == "text" else schema.ImageBinding)
+    assert {check.run for check in work.checks} == {"run-2" if basis == "text" else RUN}
+    state = "evidenced by code" if basis == "text" else "verified by agent"  # the state the composed record has, the attempt's reasons kept
+    kept = any(reason.startswith("image readers: ") for reason in unit.reasons)
+    assert (unit.reasons[-1], kept) == (f"version published, {state}", basis == "images")
+
+
+def test_a_work_the_gate_excludes_loses_its_current_image_checks_as_it_would_its_code_checks(
+    bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _image_run(Root(shutil.copytree(bibliographic, tmp_path / "root")), monkeypatch, READ_PUBLISHED)
+    root.apply()
+    _rewrite(root.project, KAPPA, lambda work: work["metadata"].update(identified_from=None))  # no longer identified: out of scope
+    later = Root(root.root)
+    later.run = root.root / "runs" / "run-2"
+    places = (later.project, later.run, "m1", later.cache)
+    stages.prepare_worker(later.project, [KAPPA], later.run, "m1", later.cache, MODELS, items="metadata")
+    _answer(later, "worker", {"candidates": {KAPPA: [{"item": manifest.IDENTITY, "action": "reject", "reason": "no DOI printed"}]}})
+    stages.ingest_worker(*places, MODELS, items="metadata")
+    stages.prepare_checker(*places)
+    _answer(later, "checker", _metadata_verdicts(later, {}))
+    stages.ingest_checker(*places)
+    stages.finish(*places)
+    later.apply()
+    work = store.load_project(root.project).works[KAPPA]
+    withdrawn = [(entry.field, entry.action, entry.decided_by) for entry in work.audit if entry.run == "run-2"]
+    assert (work.checks, withdrawn) == ([], [(path, "check_withdrawn", "gate") for path in BIBLIOGRAPHIC])
+
+
+def test_a_page_image_changed_after_the_readers_refuses_the_apply(bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _image_run(Root(shutil.copytree(bibliographic, tmp_path / "root")), monkeypatch, READ_PUBLISHED)
+    (stages.place(root.run / "m1", "image_checker") / f"{KAPPA}.page2.png").write_bytes(b"PNG another")  # the second reader's copy
+    records = (root.project / "works" / f"{KAPPA}.yaml").read_bytes()
+    with pytest.raises(ValueError, match=r"page2\.png|image_\w+\.task\.yaml"):
+        root.apply()
+    assert (root.project / "works" / f"{KAPPA}.yaml").read_bytes() == records
+
+
+@PDF_TAMPERS
+def test_a_filed_pdf_missing_or_replaced_after_the_readers_refuses_the_apply(
+    bibliographic: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: Callable[[Path, Path], None], refusal: str
+) -> None:
+    root = _image_run(Root(shutil.copytree(bibliographic, tmp_path / "root")), monkeypatch, READ_PUBLISHED)
+    tamper(root.project, root.cache)
+    records = (root.project / "works" / f"{KAPPA}.yaml").read_bytes()
+    with pytest.raises(ValueError, match=refusal):
+        root.apply()
+    assert (root.project / "works" / f"{KAPPA}.yaml").read_bytes() == records

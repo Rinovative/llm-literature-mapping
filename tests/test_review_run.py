@@ -57,6 +57,13 @@ Responsibilities:
     plan whose criteria digest or policy was edited after its stages were recorded, and changed criteria in a run
     without group; a crash after the marker, between replacements or between a temporary file and its rename
     recovered from the journal alone; recover refusing a journal target or payload outside the candidate files
+  - Check that a metadata run sends a work without text to two blind image readers, Claude told to open the page
+    images and Codex given them with `-i`, and that the report notes two readers of one model family, two Codex models
+    without claiming that no Codex ran; that each reader,
+    the third on a disagreement included, is launched in its own folder of the group holding only its task and its
+    page images; that a resumed reader whose folder is a link or holds another reader's answer is refused before
+    its launch; and that a temporary file a kill left in a reader's folder, in place of its task or beside it, is
+    removed and the resumed run completes
 
 Design principles:
   - The launcher runs a small Python fake that prints canned claude JSON or codex events and writes the final message;
@@ -92,10 +99,11 @@ from typing import IO, Any
 import pytest
 import yaml
 from test_common_locks import held
-from test_review_manifest import BETA, EPSILON, GAMMA
+from test_review_manifest import BETA, EPSILON, GAMMA, ZETA
 from test_review_stages import IDENTITY, WORKER, _retitle, _write_project
 
 from src.common import common_files, common_locks
+from src.evidence import evidence_ocr
 from src.project import project_candidates as candidates
 from src.project import project_schema as schema
 from src.project import project_store as store
@@ -197,6 +205,7 @@ class Fake:
     change: Callable[[str, str, int], Mapping[str, Any]] = lambda _group, _stage, _index: {}
     calls: list[tuple[str, str, list[str], str]] = dataclasses.field(default_factory=list)
     outs: list[str] = dataclasses.field(default_factory=list)  # the file name of each call's stdout
+    places: list[tuple[Path, list[str]]] = dataclasses.field(default_factory=list)  # each call's working folder and its files at the launch
 
     def __call__(self, argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
         """Record the call, write its spec and start the fake with the CLI's argv in a new session."""
@@ -208,10 +217,12 @@ class Fake:
         found = re.search(r"(\w+)\.task\.yaml", prompt)
         assert found is not None
         stage = found[1]
-        index = sum(1 for group, done, *_ in self.calls if (group, done) == (cwd.name, stage))
-        self.calls.append((cwd.name, stage, list(argv), prompt))
+        group = cwd.parent.name if cwd.name in stages.IMAGE_STAGES else cwd.name  # an image reader runs in its own folder of the group
+        index = sum(1 for done, called, *_ in self.calls if (done, called) == (group, stage))
+        self.calls.append((group, stage, list(argv), prompt))
         self.outs.append(Path(stdout.name).name if isinstance(stdout.name, str) else "")
-        changed = dict(self.change(cwd.name, stage, index))
+        self.places.append((cwd, sorted(path.name for path in cwd.iterdir())))
+        changed = dict(self.change(group, stage, index))
         message = changed["message"] if "message" in changed else yaml.safe_dump(ANSWERS[stage](cwd), sort_keys=False)
         spec = {"message": message, "sleep": 0, "exit": 0, "claude": CLAUDE_REPORT, "folder": False} | changed
         path = self.folder / f"call-{len(self.calls)}.json"
@@ -433,13 +444,13 @@ def test_an_identity_reject_the_checker_confirms_gives_no_proposal_and_both_repo
     assert store.read_yaml(result.proposals) == {"run": "run-1", "proposals": []}
     report = result.report.read_text(encoding="utf-8")
     assert "| total | 1 | 0 | 0 | 1 | 0 |" in report  # the reject counts as accepted, not as an identity proposal
-    versions = f"\n## Bibliographic versions\n\n- {EPSILON}: unresolved; not identified\n" if items == "metadata" else ""  # the work's line only
+    versions = f"\n## Bibliographic versions\n\n- {EPSILON}: unverified; not identified\n" if items == "metadata" else ""  # the work's line only
     assert report.endswith(f"## Accepted identity rejects (no proposal)\n\n- g001 {EPSILON}: rejected: {reason}\n{versions}")
     restarted = fresh.fake()
     resumed = fresh.start(restarted, works=[EPSILON], items=items)
     assert (resumed.stopped, restarted.calls, result.report.read_text(encoding="utf-8")) == ({}, [], report)
     applied = review_apply.apply(fresh.project, fresh.run, fresh.cache)
-    version = ["version unresolved"] if items == "metadata" else []  # apply names the work's version in the metadata pass
+    version = ["version unverified"] if items == "metadata" else []  # apply names the work's version in the metadata pass
     reported = [("work", "unresolved", ["not identified", *version]), units[1]]
     assert [(unit.item, unit.state, unit.reasons) for group in applied.groups for unit in group.units] == reported
     assert (applied.replaced, [group.checks_written for group in applied.groups]) == ([], [[]])  # no record replaced, no check written
@@ -1029,7 +1040,7 @@ def test_a_metadata_group_without_items_finishes_without_a_call_and_an_identity_
     outcome = model.GroupOutcome.model_validate(store.read_yaml(root.run / "g002" / "outcome.yaml"))
     assert [(entry.work, entry.state, entry.reasons) for entry in outcome.items] == [(EPSILON, "unresolved", ["not identified"])]
     report = result.report.read_text(encoding="utf-8")
-    assert f"## Bibliographic versions\n\n- {GAMMA}: unresolved; no PDF\n- {EPSILON}: unresolved; not identified\n" in report
+    assert f"## Bibliographic versions\n\n- {GAMMA}: unverified; no PDF\n- {EPSILON}: unverified; not identified\n" in report
 
 
 def test_a_work_identified_after_its_proposal_is_admitted_by_a_fresh_metadata_run(metadata_run: Root) -> None:
@@ -1061,7 +1072,116 @@ def test_a_metadata_run_resumes_unchanged_and_refuses_another_pass_or_a_changed_
 def test_an_apply_of_a_metadata_run_takes_its_pass_from_the_plan(metadata_run: Root) -> None:
     report = review_apply.apply(metadata_run.project, metadata_run.run, metadata_run.cache)
     units = [(unit.work, unit.reasons[-1]) for group in report.groups for unit in group.units]
-    assert units == [(GAMMA, "version unresolved"), (EPSILON, "version unresolved"), (EPSILON, "identity proposal; apply writes no record")]
+    assert units == [(GAMMA, "version unverified"), (EPSILON, "version unverified"), (EPSILON, "identity proposal; apply writes no record")]
+
+
+ZETA_READ = {"status": "read", "page": 1, "version": "other", "title": "Zeta scan", "names": [{"family": "Zeta", "given": "Zoe"}]}
+ZETA_READ |= {"printed_byline": "Zoe Zeta", "byline": "compatible"}
+ZETA_READ |= {"regions": {"title": "centre", "byline": "under the title", "version": "no journal header"}}
+
+
+def _image_reader(stage: str) -> Callable[[Path], dict[str, Any]]:
+    def answer(folder: Path) -> dict[str, Any]:
+        works = _yaml(folder / f"{stage}.task.yaml")["works"]
+        return {"readings": [{"work": entry["work"], "images": entry["binding"]["images_sha256"], **ZETA_READ} for entry in works]}
+
+    return answer
+
+
+ANSWERS |= {stage: _image_reader(stage) for stage in stages.IMAGE_STAGES}
+
+
+@pytest.mark.parametrize("checker", [MODELS["checker"], OTHER], ids=["codex-checker", "claude-checker"])
+def test_a_work_without_text_goes_to_two_blind_image_readers_in_the_same_run(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch, checker: model.ModelConfig
+) -> None:
+    monkeypatch.setattr(evidence_ocr, "render_pngs", lambda data, pages: tuple(b"PNG " + data + bytes([page]) for page in range(pages)))
+    fake = fresh.fake()
+    result = fresh.start(fake, works=[ZETA], group_size=1, items="metadata", models=MODELS | {"checker": checker})
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "image_worker"), ("g001", "image_checker")])  # no code stage: ZETA has no item
+    folder = fresh.run / "g001"
+    images = [str(stages.place(folder, "image_checker") / f"{ZETA}.page{page}.png") for page in (1, 2)]  # the checker's own copies
+    (_, _, claude, prompt), (_, _, second, blind) = fake.calls
+    assert (claude[: len(CLAUDE)], f"Open each page image with Read: {ZETA}.page1.png, {ZETA}.page2.png." in prompt) == (CLAUDE, True)
+    assert "image_worker.answer" not in blind  # the second reader is told nothing of the first answer
+    if checker == OTHER:
+        assert second[: len(CLAUDE)] == CLAUDE
+    else:
+        assert second[: second.index("-m")][-4:] == ["-i", images[0], "-i", images[1]]
+        assert "are attached in this order" in blind
+    outcome = model.GroupOutcome.model_validate(_yaml(folder / "outcome.yaml"))
+    assert [(entry.work, entry.state, entry.decided) for entry in outcome.items] == [
+        (ZETA, "accepted", {"worker": "claude-test-worker", "checker": checker.model})
+    ]
+    note = "Image readers of one model family: claude-test-worker, claude-other."
+    assert (note in result.report.read_text(encoding="utf-8")) is (checker == OTHER)
+
+
+def test_two_codex_image_readers_get_the_same_family_note_without_a_no_codex_claim(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(evidence_ocr, "render_pngs", lambda data, pages: tuple(b"PNG " + data + bytes([page]) for page in range(pages)))
+    result = fresh.start(fresh.fake(), works=[ZETA], group_size=1, items="metadata", models=CODEX_WORKER)  # two distinct gpt- models
+    report = result.report.read_text(encoding="utf-8")
+    assert ("Image readers of one model family: gpt-test-worker, gpt-test-checker." in report, "no Codex" in report) == (True, False)
+
+
+def test_each_image_reader_runs_in_its_own_folder_holding_only_its_task_and_page_images(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(evidence_ocr, "render_pngs", lambda data, pages: tuple(b"PNG " + data + bytes([page]) for page in range(pages)))
+
+    def differ(group: str, stage: str, _index: int) -> dict[str, Any]:  # the checker reads another title, so the third reader reads too
+        if stage != "image_checker":
+            return {}
+        (task,) = (fresh.run / group).rglob(f"{stage}.task.yaml")
+        answer = _image_reader(stage)(task.parent)
+        answer["readings"][0]["title"] = "Zeta scan, revised"
+        return {"message": yaml.safe_dump(answer, sort_keys=False)}
+
+    fake = fresh.fake(differ)
+    result = fresh.start(fake, works=[ZETA], group_size=1, items="metadata")
+    assert (result.stopped, [stage for _, stage in fake.stages()]) == ({}, list(stages.IMAGE_STAGES))
+    folder = fresh.run.resolve() / "g001"
+    places = [place for place, _ in fake.places]
+    assert (len(set(places)), folder in places, {place.parent for place in places}) == (3, False, {folder})
+    for (_, files), stage in zip(fake.places, stages.IMAGE_STAGES, strict=True):  # no other reader's task or answer, no group file
+        assert files == sorted([f"{stage}.task.yaml", f"{ZETA}.page1.png", f"{ZETA}.page2.png"])
+
+
+@pytest.mark.parametrize("tamper", ["link", "extra"])
+def test_a_resumed_image_launch_refuses_a_reader_folder_that_is_a_link_or_holds_another_file(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch, tamper: str
+) -> None:
+    monkeypatch.setattr(evidence_ocr, "render_pngs", lambda data, pages: tuple(b"PNG " + data + bytes([page]) for page in range(pages)))
+    failing = fresh.fake(lambda _group, stage, _index: {"exit": 1} if stage == "image_checker" else {})
+    assert list(fresh.start(failing, works=[ZETA], group_size=1, items="metadata", attempts=1).stopped) == ["g001"]  # its task prepared
+    group = fresh.run / "g001"
+    own = stages.place(group, "image_checker")
+    if tamper == "link":  # the folder moved elsewhere and replaced by a link to it, its task and page images kept
+        elsewhere = fresh.path / "elsewhere"
+        own.rename(elsewhere)
+        own.symlink_to(elsewhere, target_is_directory=True)
+    shutil.copy(stages.place(group, "image_worker") / "image_worker.answer.yaml", own)  # the first reader's answer beside the task
+    fake = fresh.fake()
+    with pytest.raises(ValueError, match="must be a real folder"):
+        fresh.start(fake, works=[ZETA], group_size=1, items="metadata")
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("task", ["unwritten", "linked"])
+def test_a_temporary_file_a_kill_left_in_a_reader_folder_is_removed_and_the_resumed_run_completes(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch, task: str
+) -> None:
+    monkeypatch.setattr(evidence_ocr, "render_pngs", lambda data, pages: tuple(b"PNG " + data + bytes([page]) for page in range(pages)))
+    failing = fresh.fake(lambda _group, stage, _index: {"exit": 1} if stage == "image_checker" else {})
+    assert list(fresh.start(failing, works=[ZETA], group_size=1, items="metadata", attempts=1).stopped) == ["g001"]  # its task prepared
+    own = stages.place(fresh.run / "g001", "image_checker")
+    prepared, leftover = own / "image_checker.task.yaml", own / "tmpkilled.tmp"
+    if task == "unwritten":  # killed while the task was written: part of it in the temporary file, no task
+        leftover.write_bytes(prepared.read_bytes()[:10])
+        prepared.unlink()
+    else:  # killed after the task was linked, before its temporary file was removed: two names of one file
+        os.link(prepared, leftover)
+    fake = fresh.fake()
+    assert (fresh.start(fake, works=[ZETA], group_size=1, items="metadata").stopped, fake.stages()) == ({}, [("g001", "image_checker")])
+    assert {path.name for path in own.iterdir()} == {"image_checker.answer.yaml", "image_checker.task.yaml", f"{ZETA}.page1.png", f"{ZETA}.page2.png"}
 
 
 # ---------------------------------------------------------------- the screening pass

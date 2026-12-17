@@ -6,7 +6,8 @@ Responsibilities:
   - Map matrix cells back to the page's conservation keys through the inverted `graph_columns` of the migration config
   - Mark every shown statement, relation and resource text whose item the review has not checked against the current PDF
     (`outputs_checks.checked`), and the paper title of every work whose bibliography is not checked, with the marker of
-    the project language (D2)
+    the project language (D2); a title verified by agent on its page images carries the agent's marker instead, one
+    evidenced by code none (`title_marker`, the one title rule of the projection and the round trip)
   - Derive the matrix legend (`derive_legend`) and the relations of each relation table in legacy order
     (`legacy_relations`), name the tables the renderer walks in array order with their row identity (`row_key`) and
     write a link as the page does (`link_row`)
@@ -38,8 +39,9 @@ Notes:
   `relations[<id>]`: `edges[].d`, `additionalPaperRoles[].d` (evidence of a paper pair), `inheritance[].detail` (a
   transfer record) and `componentUses[].how` (evidence and work views). Resource texts by the resource's item,
   `resources[].workReason` by `described_by` and `resources[].connections[].reason` by `work_links[<id>]` of its link.
-  `papers[].title` by `metadata.title`, which `outputs_checks.checked` decides by the whole bibliography (all four
-  bibliographic fields); `papers[].id`, `cite`, `year` and the ordering fields stay data.
+  `papers[].title` by the whole bibliography (all four bibliographic fields, `outputs_checks.bibliography_state`): bare
+  when evidenced by code, `outputs_checks.AGENT_MARKERS` when verified by agent, the D2 marker when unverified
+  (`title_marker`); `papers[].id`, `cite`, `year` and the ordering fields stay data.
   `componentHierarchy[].d` stays unmarked: a taxonomy description without locator, not a statement about a paper.
   Relation rows keep the legacy order by `legacy.index`; only `edges` rows write it back as `idx`. A relation keeps
   its legacy kind and position only where the kind fits its role: `component_use` for role `uses_block` (a block
@@ -190,7 +192,7 @@ class _Projector:
         return {
             "id": work.legacy_id,
             "cite": metadata.citation_label,
-            "title": self.mark(metadata.title, work, "metadata.title"),  # the bibliography's status; id, cite and year stay data
+            "title": metadata.title + title_marker(self.bindings, work, self.project.settings.language),  # id, cite and year stay data
             "year": metadata.year,
             "method": classification.method,
             "area": classification.area or "",
@@ -375,6 +377,12 @@ class _Projector:
         clusters = self.project.taxonomy.topic_clusters
         groups = {item.key: {"key": item.key, "label": item.label, "short": item.short, "size": sizes[item.key]} for item in clusters}
         return {"groups": groups, "of": cluster_of, "also": also}
+
+
+def title_marker(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work, language: str) -> str:
+    """Return the marker after a paper title by its bibliography's state (module notes): none by code, the agent's by agent, else D2's."""
+    state = checks.bibliography_state(bindings, work)
+    return "" if state == "code" else (checks.AGENT_MARKERS if state else MARKERS)[language]
 
 
 def link_row(link: schema.Link) -> dict[str, Any]:

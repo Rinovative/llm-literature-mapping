@@ -9,7 +9,12 @@ Responsibilities:
   - Judge and apply the bibliographic bundle of a metadata item (module notes): the quotes on one of the first two
     pages (a published version's on the first that prints its title), the attestation of title, byline and year (a
     byline the page's text refuses judged again on its layout view, module notes), the citation label, and one audit
-    entry per changed field
+    entry per changed field (`corrected`, a first bibliography no correction), the one rule the apply of an agreed
+    image reading uses too
+  - Clean and judge a bundle's names, title and year and give them the casing a bibliography is stored in (`cleaned`),
+    the one bundle rule of the gate and of the image readers' agreed reading (`review_stages`)
+  - Judge whether a byline shows the identified people in order, attested loosely (`shows_identified`), the one rule
+    of `other_changes_publication` and of an image reading's agreed `wrong` byline
   - Give an item's value after a candidate (`result`): the value a gated candidate carries and the apply compares its
     applied value with
   - Judge a screening candidate against its candidate's frozen abstract and criteria (module notes, screening), the
@@ -62,9 +67,10 @@ Notes:
   `invalid_bundle` (a published version without a title that is not blank once cleaned and folded, a four-digit year
   and title and year quotes, another version with one; a name part blank once cleaned or holding a line break, a digit,
   a marker symbol or a separator, a middle dot between two letters being none (`Marcel·lí`); an all-capitals name or
-  title), `other_changes_publication` (another version with a
-  title or year other than the record's) and `invalid_evidence_page` (the quotes not on one page among the first
-  `sources_identify.TEXT_PAGES`); `quote_not_verified` (each quote checked on that page alone, `verified` or
+  title; all but the quotes judged by `cleaned`, which the image readers' agreed reading takes too),
+  `other_changes_publication` (another version with a title or year other than the record's) and
+  `invalid_evidence_page` (the quotes not on one page among the first `sources_identify.TEXT_PAGES`);
+  `quote_not_verified` (each quote checked on that page alone, `verified` or
   `verified_normalized` only, its locator restored to the physical page; the byline quote without the minimum length
   `evidence.quotes.MIN_QUOTE_CHARS`, since its every occurrence must be all the names), `title_not_attested` (a
   published title not this work's identified title, or the title span a byline is anchored to after a reference
@@ -81,7 +87,7 @@ Notes:
   no whole unsigned number of the text: after no word character, `.`, `,`, `+` or `-`, before no word character and no
   `.` or `,` with a digit),
   `invalid_citation_label` (`project_keys.citation_label` of the families and the effective year); `invalid_record`
-  (the schema).
+  (the schema). Of these, `IMAGE_ROUTE` names the ones whose refusal alone admits the work to the image readers.
   Attestation reads the page's text at each quote: every bounded occurrence of the verified quote on its page, also
   one overlapping another (`Li Li` in `Li Li` above `Li`), the page's physical line breaks kept and its in-page wraps
   joined by the verifier's rule (`evidence.quotes.join_wraps`; a wrap the quote keeps as a hyphen and a space is found
@@ -197,7 +203,8 @@ Notes:
   Xing`, `John P. Zaniewski` for `John P Zaniewski`) refuses. A leading `By` may open the text below a title span
   (Title block).
   Only another version keeping the identified display names (its names the record's author list as above) is attested
-  loosely, and the identified names it would replace are looked for loosely (`other_changes_publication`): the family
+  loosely, and the identified names it would replace are looked for loosely (`other_changes_publication`,
+  `shows_identified`, which also keeps the identified names under an image reading's agreed `wrong` byline): the family
   exact (accents folded) and the given part printed as the given words (each part of a given word, apart at a hyphen
   or after a period, also as its initial, and an initial for any whole word it starts) or in a wider form: the first
   given word so read followed only by initials (single letters, a period or not, also joined by a hyphen), so that
@@ -415,6 +422,11 @@ _SMALLER, _BOLDER, _GUTTER, _BIMODAL, _BASELINE = 0.5, 1.3, 1.0, 3.0, 0.5
 _ENVELOPE_FONTS = frozenset({"MarVoSym"})  # the symbol fonts whose `B` is the corresponding author's envelope (module notes, Layout view)
 _ENVELOPE = "✉"  # the marker symbol the layout view writes for that envelope
 _FIELDS = ("title", "authors", "year", "citation_label")  # the bibliographic fields a metadata item decides together
+# The reasons of a metadata refusal that leave the title page to the image readers (`review_stages`, image route): the
+# text could not attest a bundle, or the reader found no valid quote; every other reason names a fault of the answer
+IMAGE_ROUTE = frozenset({"quote_not_verified", "title_not_attested", "byline_not_attested", "year_not_attested", "insufficient_evidence"})
+_YEARS = range(1000, 10000)  # the four-digit years a published version takes
+_PUBLISHED = "invalid_bundle: a published version needs its title (not blank once cleaned and folded), a four-digit year and both quotes"
 _FILLED = frozenset({"keep", "correct", "add", "remove"})
 _EXISTING = frozenset({"keep", "correct", "remove"})
 _ACTIONS: Mapping[str, frozenset[str]] = {
@@ -1288,12 +1300,12 @@ def _byline(  # noqa: PLR0913 - the occurrences and what the byline is judged ag
     letters: frozenset[str],
     kept: bool,
     listed: bool,
-    identified: Sequence[Sequence[tuple[str, str | None]]] | None,
+    identified: bool,
     authors: Sequence[str],
 ) -> list[str]:
     """Return the byline's reasons at the occurrences of the title and byline quotes (module notes).
 
-    `identified` are the record's names whose loose attestation refuses replacing them, None where that does not apply;
+    `identified` says whether the record's names refuse being replaced where the byline shows them (`shows_identified`);
     `authors` are the record's display names, which no line of a name wrap is on its own (`_wrapped`).
     """
     bylines, titles = _counted(seen)  # titles None for another version, which takes no title quote (or an unverified one)
@@ -1302,7 +1314,7 @@ def _byline(  # noqa: PLR0913 - the occurrences and what the byline is judged ag
     attested = functools.partial(_attested, letters=letters, authors=authors)
     if not _each(bylines, lambda occurrence: attested(people, occurrence[0], loose=kept, spaced=listed)):
         return ["byline_not_attested: the page's text at the byline quote is not exactly these names in order, with separators and markers"]
-    if identified is not None and any(attested(identified, occurrence[0], loose=True, spaced=True) for occurrence in bylines):
+    if identified and any(shows_identified(occurrence[0], authors, letters=letters) for occurrence in bylines):
         return ["other_changes_publication: the byline shows the identified people in order; another version keeps their names"]
     return []
 
@@ -1311,6 +1323,15 @@ def _splits(display: str) -> list[tuple[str, str | None]]:
     """Return every split of a display name into family (its last words) and given names."""
     words = display.split()
     return [(" ".join(words[index:]), " ".join(words[:index]) or None) for index in range(len(words))]
+
+
+def shows_identified(text: str, authors: Sequence[str], *, letters: frozenset[str] = frozenset()) -> bool:
+    """Whether a byline text shows the identified people in order, attested loosely (module notes): another version keeps their names.
+
+    The one rule of `other_changes_publication` and of an agreed `wrong` byline of the image readers (`review_stages`);
+    `authors` are the identified display names, `letters` the page's affiliation letters (none for names read off images).
+    """
+    return _attested([_splits(name) for name in authors], text, loose=True, letters=letters, spaced=True, authors=authors)
 
 
 def _shouting(text: str | None) -> bool:
@@ -1339,6 +1360,56 @@ def _cased(names: list[_Data], identified: Sequence[str]) -> list[str]:
     return equal
 
 
+def cleaned(  # noqa: PLR0913 - a bundle's names, title and year, the identified authors and title, and its version
+    names: Sequence[Mapping[str, Any]], title: str | None, year: int | None, authors: Sequence[str], identified: str, *, published: bool
+) -> tuple[list[_Data], str, list[str], list[str]]:
+    """Return a bundle's names and title as a bibliography stores them, with why they refuse: the one bundle rule of the gate and the image readers.
+
+    Parameters
+    ----------
+    names, title, year : Sequence[Mapping[str, Any]], str | None, int | None
+        The names (`family` and `given`, None or text), title and year as given, by a code bundle or an agreed reading.
+    authors, identified : Sequence[str], str
+        The identified authors' display names and the identified title.
+    published : bool
+        Whether the version is the published one; another version keeps the identified title.
+
+    Returns
+    -------
+    tuple[list[dict[str, Any]], str, list[str], list[str]]
+        The names cleaned (`typography.clean_name`), each equal to an identified author but for case in that author's
+        casing unless it is an all-capitals copy; the title cleaned (`typography.clean_title`), the identified one when
+        equal once folded (`_fold`); per name the identified display name it so equals, else its own (`_cased`); and
+        the `invalid_bundle` reasons, empty when none: a published version's title blank once cleaned and folded or its
+        year of other than four digits, a name part blank once cleaned or holding a line break, a digit, a marker or a
+        separator, a name or a published version's title still an all-capitals copy.
+
+    """
+    clean = typography.clean_name
+    stored = [{"family": clean(entry["family"]), "given": entry["given"] and clean(entry["given"])} for entry in names]
+    equal = _cased(stored, authors)
+    title = typography.clean_title(title or "") if published else identified
+    title = identified if _fold(title, title=True) == _fold(identified, title=True) else title
+    parts = [(entry[part], name[part]) for entry, name in zip(names, stored, strict=True) for part in ("family", "given") if entry[part]]
+    reasons: list[str] = []
+    if published and not (_fold(title, title=True, accents=True).strip() and year in _YEARS):
+        reasons.append(_PUBLISHED)
+    if any(raw.splitlines() != [raw] or not part or _UNNAMED.search(part) for raw, part in parts):
+        reasons.append("invalid_bundle: a name part is blank once cleaned or holds a line break, a digit, a marker or a separator")
+    if (published and _shouting(title)) or any(_shouting(name["family"]) or _shouting(name["given"]) for name in stored):
+        reasons.append("invalid_bundle: names and title take their conventional casing, never an all-capitals copy")
+    return stored, title, equal, reasons
+
+
+def corrected(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    """Return the metadata fields a bibliographic decision corrects: each of the four fields that changed and a changed bibliography.
+
+    A first bibliography is no correction; `before` and `after` are the work's metadata in JSON mode.
+    """
+    changed = (name for name in (*_FIELDS, "bibliography") if model.canonical_json(before[name]) != model.canonical_json(after[name]))
+    return [name for name in changed if name in _FIELDS or before[name] is not None]
+
+
 def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, value: _Data, quotes: _Quotes) -> tuple[_Data, str]:
     """Write the bibliographic decision into the work data; return the metadata before it and the provenance (module notes)."""
     if candidate.quotes or candidate.cited or candidate.premise or candidate.search:
@@ -1350,24 +1421,12 @@ def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, val
         raise _RefusalError([f"item_out_of_scope: {filed}"])
     (texts, pdf), metadata = filed, data["metadata"]
     published, given = value["version"] == "published", {name: value[f"{name}_quote"] for name in ("title", "byline", "year")}
-    names = [
-        {"family": typography.clean_name(entry["family"]), "given": entry["given"] and typography.clean_name(entry["given"])}
-        for entry in value["names"]
-    ]
-    equal = _cased(names, metadata["authors"])
-    title = typography.clean_title(value["title"] or "") if published else metadata["title"]
-    title = metadata["title"] if _fold(title, title=True) == _fold(metadata["title"], title=True) else title
-    folded = _fold(title, title=True, accents=True)
-    parts = [(entry[part], name[part]) for entry, name in zip(value["names"], names, strict=True) for part in ("family", "given") if entry[part]]
-    reasons: list[str] = []
-    if published and not (folded.strip() and value["year"] in range(1000, 10000) and given["title"] and given["year"]):
-        reasons.append("invalid_bundle: a published version needs its title (not blank once cleaned and folded), a four-digit year and both quotes")
+    names, title, equal, reasons = cleaned(value["names"], value["title"], value["year"], metadata["authors"], metadata["title"], published=published)
+    if published and not (given["title"] and given["year"]) and _PUBLISHED not in reasons:  # the reason names both quotes as well
+        reasons.insert(0, _PUBLISHED)
     if not published and (given["title"] or given["year"]):
-        reasons.append("invalid_bundle: another version takes no title or year quote")
-    if any(raw.splitlines() != [raw] or not cleaned or _UNNAMED.search(cleaned) for raw, cleaned in parts):
-        reasons.append("invalid_bundle: a name part is blank once cleaned or holds a line break, a digit, a marker or a separator")
-    if (published and _shouting(title)) or any(_shouting(name["family"]) or _shouting(name["given"]) for name in names):
-        reasons.append("invalid_bundle: names and title take their conventional casing, never an all-capitals copy")
+        reasons.insert(0, "invalid_bundle: another version takes no title or year quote")
+    folded = _fold(title, title=True, accents=True)
     if not published and model.canonical_json([value["title"], value["year"]]) != model.canonical_json([metadata["title"], metadata["year"]]):
         reasons.append("other_changes_publication: another version keeps the identified title and year exactly")
     supplied = {name: quote for name, quote in given.items() if quote is not None}
@@ -1394,7 +1453,7 @@ def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, val
     kept = not published and listed  # another version naming the identified people keeps their names
     people, letters = [[(name["family"], name["given"])] for name in names], typography.affiliation_letters(texts.pages[page - 1])
     if "byline" in seen:  # the layout view only where the flat check refuses the byline (module notes, Layout view)
-        identified = None if published or kept else [_splits(name) for name in metadata["authors"]]
+        identified = not (published or kept)  # another version replacing the identified names, whose byline must not show them
         judge = functools.partial(
             _byline, span=span, people=people, letters=letters, kept=kept, listed=listed, identified=identified, authors=metadata["authors"]
         )
@@ -1482,12 +1541,8 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
     action = candidate.action
     if item.kind == "metadata":
         before, provenance = _bibliography(data, item, candidate, value, quotes)
-        changed = [  # a first bibliography is no correction, a changed one is
-            name
-            for name in (*_FIELDS, "bibliography")
-            if model.canonical_json(before[name]) != model.canonical_json(data["metadata"][name]) and (name in _FIELDS or before[name] is not None)
-        ]
-        cleared = [(f"metadata.{name}", before[name], f"corrected by the review of {item.id} from {provenance}") for name in changed]
+        reason = f"corrected by the review of {item.id} from {provenance}"
+        cleared = [(f"metadata.{name}", before[name], reason) for name in corrected(before, data["metadata"])]
     elif action == "add" and item.kind in {"proposal", "completeness"}:
         _add(data, item, value, quotes, new_id)
     elif action == "propose_identity":

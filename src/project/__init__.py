@@ -4,8 +4,9 @@ Data model and store of a literature project (docs/PLAN.md sections 4.2 and 4.4)
 Provides:
 - candidates: the candidate ledger `candidates/` (`load`, `record`, `decide`, `exclude`, `current`, `criteria_sha256`), where
   works a search found wait with their provenance and screening decisions until the import takes them
-- checks: `binding`, `item_digest`, `quote_required`, `primary_locators` and `is_checked`, the evidence binding, digest,
-  quote rule and validity of a checked item
+- checks: `binding`, `item_digest`, `quote_required`, `primary_locators`, `is_checked` and `bibliography_basis`, the
+  evidence binding, digest, quote rule and validity of a checked item, and the one evidence a work's four bibliographic
+  checks are current on
 - ids: `taken_ids` and `next_id`, the allocator of implementation, relation, application-evidence and resource-work-link ids
 - keys: work keys and PDF names by the D6 rule and `Reservations`, the case-insensitive rule of the names they avoid
 - rekey: `rekey_project`, the one-time copy of a project folder that derives the final work keys and PDF names of the
