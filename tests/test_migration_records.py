@@ -3,7 +3,8 @@
 Responsibilities:
   - Check on a small synthetic two-work page that the built project, written as a folder, passes `load_project` unchanged,
     with keys, PDF names and hashes, the A-style block registry, each relation kind with its direction and legacy index,
-    the alternatives, the values kept in `unmapped`, each issue kind and the refusals of data that cannot be mapped
+    the alternatives, the values kept in `unmapped`, each issue kind and the refusals of data that cannot be mapped,
+    and the settings' claim slots extended by every slot a legacy work fills
   - Check the resource key slug with its word-boundary cut and collision suffix
 
 Design principles:
@@ -201,6 +202,12 @@ def test_built_project_written_as_a_folder_loads_unchanged(tmp_path: Path) -> No
     loaded = store.load_project(folder)
     assert (loaded.settings, loaded.taxonomy) == (project.settings, project.taxonomy)
     assert (dict(loaded.works), dict(loaded.resources)) == (dict(project.works), dict(project.resources))
+
+
+def test_the_settings_gain_every_claim_slot_a_legacy_work_fills(tmp_path: Path) -> None:
+    dataset = _dataset()
+    dataset["paperLabels"]["P2"] |= {"deckUse": "On slide 3", "takeaway": "Take this"}
+    assert _build(tmp_path, dataset).settings.claims == ["result", "limit", "takeaway", "deck_use"]  # the default slots first
 
 
 def test_keys_pdf_names_hashes_and_work_fields(tmp_path: Path) -> None:

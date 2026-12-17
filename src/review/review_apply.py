@@ -1,0 +1,888 @@
+"""Apply of a review run: the accepted outcomes of every group written into the project's records, all or nothing and crash-safe.
+
+Responsibilities:
+  - Hold the mutexes of a project and a run for one whole `apply` or `recover`: a module-level `threading.Lock`, then
+    POSIX record locks (`fcntl.lockf`) on the permanent `<project>/.review.lock` and then `<run>/.apply.lock`, both
+    folders on a local file system only; the same process lock and run lock for a whole start of the runner
+    (`hold_run`), so a start, an apply and a recover of a run exclude each other
+  - Compose the run (`apply`): require the folder of every group the runner's plan names, verify every group's chain,
+    require the owner records the stages saw and the page texts the chains used, apply the accepted units per owner
+    with `review_gate.materialize` onto one copy, each to the value of its verified outcome, allocate final ids, write
+    checks and audit entries, withdraw the checks of declined and refused units, and validate the composed project
+  - Move the staging and journal of an earlier attempt that died before its marker aside, stage every new record and
+    the report in `<run>/apply/`, write the journal, check the staged transaction (the preflight), write the crash
+    marker, replace the records, publish the report and remove the marker; `recover` completes a run a crash
+    interrupted from its journal
+
+Design principles:
+  - All or nothing: nothing is replaced before every check passed and every payload, the report, the journal and the
+    marker are durable; a crash before the marker replaced nothing, a crash after it leaves every record at its old or
+    its new content and a marker only `recover` clears
+  - One replacement branch for `apply` and `recover`, the preflight and then the replacement: every staged payload must
+    match its journaled sha256 and load as the record of its target, the report as UTF-8 text, and every target be at
+    its old sha256 (in `recover` also at its new one) before the first replacement; only targets still at old are
+    replaced, from the verified bytes
+  - The lock files are created once and never deleted or renamed, and each is opened only through the one descriptor
+    of the call: closing any other descriptor of one would release the process's POSIX lock on it, so no file apply or
+    recover reads or replaces below the project or run folder is reached through a symbolic link or is either lock
+    file's inode
+  - Fail closed: a held lock, another file system type, a marker or a record's temporary file of any run, a journal of
+    the run that names another project, a group of the run's plan without folder, a chain `verify_chain` refuses, a
+    project record or group file that changed since the stages or this call read it, a work in two groups or an owner
+    path decided twice in the run, a page text a chain used that no longer loads as it did, an applied value other
+    than the verified one, a composed project the store or the endpoint rule refuses, or a journal that is not exactly
+    the marker's refuses the call
+
+This module does NOT:
+  - Run stages, call agents or decide outcomes (`review_stages`), or judge candidates (`review_gate`)
+  - Write the identification proposals of accepted identity units (the runner does)
+
+Notes:
+  Files: `<project>/.review.lock` and `<run>/.apply.lock` (mutexes, taken in this order),
+  `<project>/.review.pending.<run folder name>` (crash marker: the journal's path and sha256),
+  `<run>/apply/<project path>.new` (staged records), `<run>/apply/apply_report.md` (staged report),
+  `<run>/apply.journal.json` (journal: the project's real path, the run, every target and the report),
+  `<run>/apply_report.md` (published report), `<run>/apply.abandoned.<n>/` (the staging and journal of an earlier
+  attempt, moved aside), and `.review.<16 hex digits>.tmp` in a target's folder (the temporary file of its
+  replacement, named by the sha256 of the run and the target, so `recover` finds and removes what a killed replacement
+  left). A group is every folder of the run but a hidden one (`.` first, as the `.prepare-*` folder of an interrupted
+  preparation), `apply/` and `apply.abandoned.<n>/`, in name order (`groups`). With the runner's plan in the run folder
+  (`run.yaml`, `review_model.RunPlan`), every group it plans must be one before apply writes anything, so a run whose
+  start stopped before it prepared a planned group is never applied in part; a run folder without plan is not checked.
+  Earlier attempts: under both mutexes (so no other apply or recover of the run runs) and in a project that holds no
+  marker (so no `recover` of this project needs them), apply renames the run's staging and journal, either alone,
+  into a new `<run>/apply.abandoned.<n>/` (n the next free number from 1) and fsyncs it and the run folder, deleting
+  nothing; a journal that names another project refuses, so only that project's `recover` reads it, and `recover`
+  requires the journal to name the real path of the project it is called on. A completed run's staging moves aside
+  the same way; its chains then no longer verify against the owner records the apply replaced.
+  Preflight (apply, after the staging, before the marker): every project file at the sha256 it had at the load,
+  every group file at the sha256 read right before its group's verification and found again right after it (no group
+  added or removed), every target at its old sha256 and every staged payload and the report verified; the
+  replacement writes those verified bytes.
+  Paths: every target, staged file, the journal and the marker is reached by `lstat` per component without a symbolic
+  link and is a regular file; a target is spelled canonically (`works/` or `resources/` and one `.yaml` name), named
+  once and never a lock file's inode; apply checks every project and group file it hashes the same way before
+  reading it, and the whole inventory of a group folder before its `verify_chain` opens any of it.
+  Durable order: staged payloads and report (each fsynced with its folder), the staging folders with their parents up
+  to the run folder's own entry, the journal, the marker; `recover` fsyncs the project folder before any write, for an
+  apply that died before syncing its marker. Then each replacement (the run's leftover temporary file removed, the
+  temporary file written exclusively, fsynced, renamed, its folder fsynced), the published report, the folder of every
+  target (one already new included), and last the marker's removal with its folder fsynced.
+  Composition: units in group, then manifest order (an addition after its slot by proposal number); an addition gets
+  its final id when it is applied (`project_ids`, which never reuses an id a check or audit path names). A unit's value
+  after `materialize` must equal its verified outcome's value (an addition's compared without its id). Checks: keep
+  `confirmed`, correct `corrected`, add `added` (at the new entry's path for an addition), digest over the final record
+  and the unit's binding; a removal or a rejected proposal writes none; a declined or refused unit withdraws the check
+  of its path (audit `check_withdrawn`). Audit entries name `<role>:<model>` of the role that decided: the arbiter if
+  it decided, else the checker.
+  Not reviewed: the run's manifests' `not_reviewed` lines, a resource proposal naming no work of the project, and
+  every other alternative of a resource that names no work and lies under no item path of a project work.
+
+"""
+
+import contextlib
+import dataclasses
+import errno
+import fcntl
+import hashlib
+import os
+import re
+import stat
+import threading
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType
+
+import yaml
+from pydantic import BaseModel, ConfigDict
+from pydantic_core import to_jsonable_python
+
+from src import common, evidence
+from src.extraction import extraction_inputs as inputs
+from src.project import project_checks as checks
+from src.project import project_ids
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+from . import review_gate, review_manifest, review_stages
+from . import review_model as model
+
+MOUNTS = Path("/proc/mounts")  # the mount table the local file system check reads
+LOCAL_TYPES = frozenset({"zfs", "ext4", "xfs", "btrfs", "tmpfs"})  # where lockf is known to work; any other type refuses
+LOCK = ".review.lock"
+RUN_LOCK = ".apply.lock"  # the run's mutex, taken after the project's; a start of the runner holds it too (`hold_run`)
+_RUN_HELD = "another start, apply or recover of the run runs"
+MARKER = ".review.pending."
+STAGING = "apply"
+ABANDONED = re.compile(r"apply\.abandoned\.([0-9]+)")  # `<run>/apply.abandoned.<n>/`: an earlier attempt's staging and journal
+JOURNAL = "apply.journal.json"
+REPORT = "apply_report.md"
+TEMPORARY = ".review.{}.tmp"  # the temporary file of a record replacement in the target's folder, by run and target
+_RECORDS: Mapping[str, type[schema.Work] | type[schema.Resource]] = MappingProxyType({"works": schema.Work, "resources": schema.Resource})
+_OUTCOMES: Mapping[str, str] = MappingProxyType({"keep": "confirmed", "correct": "corrected", "add": "added"})
+_OCTAL = re.compile(r"\\([0-7]{3})")  # the escapes of /proc/mounts (a space is \040)
+_IN_PROCESS = threading.Lock()
+
+type _Owner = schema.Work | schema.Resource
+type _Texts = dict[str, evidence.text.PageTexts]
+type _Payload = tuple[str, str, bool]  # a target's project path, its verified new text and whether it is still at old
+type _Locks = tuple[os.stat_result, os.stat_result]  # the status of the project's and of the run's lock file, as locked
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class UnitReport(_Strict):
+    """A unit of a group with its terminal state and reasons."""
+
+    work: str
+    item: str
+    state: str
+    reasons: list[str]
+
+
+class GroupReport(_Strict):
+    """The units of a group and the checks it wrote and withdrew (`<owner file>: <path> (<outcome>)`)."""
+
+    group: str
+    units: list[UnitReport]
+    checks_written: list[str]
+    checks_withdrawn: list[str]
+
+
+class ApplyReport(_Strict):
+    """What an apply did: per group its units and checks, the records replaced and the alternatives nothing reviewed."""
+
+    run: str
+    groups: list[GroupReport]
+    replaced: list[str]
+    not_reviewed: list[str]
+
+    def markdown(self) -> str:
+        """Return the report as Markdown, the units of each group by terminal state."""
+        lines = [f"# Apply of review run {self.run}", ""]
+
+        def listed(title: str, entries: Sequence[str]) -> None:
+            lines.extend([title, "", *(f"- {entry}" for entry in entries or ["none"]), ""])
+
+        for group in self.groups:
+            lines.extend([f"## Group {group.group}", ""])
+            for state in ("accepted", "declined", "refused", "unresolved"):
+                units = [unit for unit in group.units if unit.state == state]
+                if units:
+                    listed(
+                        f"### {state} ({len(units)})",
+                        [" ".join([unit.work, unit.item, *(f"- {reason}" for reason in unit.reasons)]) for unit in units],
+                    )
+            listed("### Checks written", group.checks_written)
+            listed("### Checks withdrawn", group.checks_withdrawn)
+        listed("## Records replaced", self.replaced)
+        listed("## Alternatives not reviewed", self.not_reviewed)
+        return "\n".join(lines)
+
+
+class _Entry(_Strict):
+    """A replaced file: its path in the project, old and new sha256 and its staged payload's path in the run folder."""
+
+    path: str
+    old: schema.Sha256
+    new: schema.Sha256
+    staged: str
+
+
+class _Staged(_Strict):
+    staged: str
+    sha256: schema.Sha256
+
+
+class _Journal(_Strict):
+    """Content of `<run>/apply.journal.json`."""
+
+    project: str  # the real path of the project folder
+    run: str
+    files: list[_Entry]
+    report: _Staged
+    summary: ApplyReport
+
+
+class _Marker(_Strict):
+    """Content of the crash marker."""
+
+    journal: str
+    sha256: schema.Sha256
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Run:
+    """A verified run: project files at the load, the project, group outcomes, group files around each verification, stage records, owners."""
+
+    snapshot: Mapping[str, str]  # sha256 of the project files by path, taken before the load
+    loaded: store.Project
+    outcomes: Mapping[str, model.GroupOutcome]
+    files: Mapping[str, Mapping[str, str]]  # sha256 of every file of every group folder, read right before its verification and the same after it
+    records: Sequence[model.StageRecord]  # the stage records among those files
+    owners: Mapping[str, str]  # sha256 of every owner record the stages saw, by path
+
+
+@dataclasses.dataclass(slots=True)
+class _Composition:
+    """The run composed so far: the owner records by (kind, key), their new audit entries, their pending checks and the report lines."""
+
+    loaded: store.Project
+    run: str
+    records: dict[tuple[str, str], _Owner] = dataclasses.field(default_factory=dict)
+    audit: dict[tuple[str, str], list[schema.AuditEntry]] = dataclasses.field(default_factory=dict)
+    checks: dict[tuple[str, str], dict[str, tuple[str, schema.EvidenceBinding, model.ItemOutcome, str]]] = dataclasses.field(default_factory=dict)
+
+    def record(self, owner: tuple[str, str]) -> _Owner:
+        if owner not in self.records:
+            kind, key = owner
+            self.records[owner] = self.loaded.works[key] if kind == "work" else self.loaded.resources[key]
+            self.audit[owner], self.checks[owner] = [], {}
+        return self.records[owner]
+
+
+# ---------------------------------------------------------------- mutex and paths
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _require_local(folder: Path) -> None:
+    """Refuse a folder whose mount (longest mount-point prefix of its realpath) has no type of `LOCAL_TYPES`."""
+    real, mount, kind = os.path.realpath(folder), "", None
+    for line in MOUNTS.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) < 3:  # noqa: PLR2004 - device, mount point and type
+            continue
+        point = _OCTAL.sub(lambda match: chr(int(match[1], 8)), fields[1])
+        if (real == point or real.startswith(point.rstrip("/") + "/")) and len(point) >= len(mount):  # a later mount on a point hides earlier ones
+            mount, kind = point, fields[2]
+    if kind not in LOCAL_TYPES:
+        allowed = ", ".join(sorted(LOCAL_TYPES))
+        msg = f"{folder} lies on {kind or 'no known'} file system at {mount or '?'}; a start, apply or recover runs only on {allowed}"
+        raise RuntimeError(msg)
+
+
+@contextlib.contextmanager
+def _in_process() -> Iterator[None]:
+    """Hold the process lock: a second start, apply or recover in this process refuses."""
+    if not _IN_PROCESS.acquire(blocking=False):
+        msg = "a start, apply or recover already runs in this process"
+        raise RuntimeError(msg)
+    try:
+        yield
+    finally:
+        _IN_PROCESS.release()
+
+
+@contextlib.contextmanager
+def _locked(path: Path, held: str) -> Iterator[os.stat_result]:
+    """Hold the POSIX record lock of a permanent lock file through one descriptor and yield its status; a held one refuses."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)  # created once, never removed
+    try:
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in {errno.EACCES, errno.EAGAIN}:
+                raise
+            msg = f"{path} is held: {held}"
+            raise RuntimeError(msg) from error
+        yield os.fstat(descriptor)
+    finally:
+        os.close(descriptor)  # releases the lock
+
+
+@contextlib.contextmanager
+def _mutex(project: Path, run: Path) -> Iterator[_Locks]:
+    """Hold the process lock, then the POSIX record locks of `<project>/.review.lock` and `<run>/.apply.lock`, for the whole call.
+
+    Both folders must lie on a local file system, and a held lock refuses; yields the status of both lock files.
+    """
+    _require_local(project)
+    _require_local(run)
+    with (
+        _in_process(),
+        _locked(project / LOCK, "another apply or recover runs on the project") as project_lock,
+        _locked(run / RUN_LOCK, _RUN_HELD) as run_lock,
+    ):
+        yield project_lock, run_lock
+
+
+def _file(root: Path, path: str, locks: _Locks) -> Path:
+    """Return a regular file below a resolved folder, reached by `lstat` per component without a symbolic link; a lock file's inode refuses."""
+    current, found = root, None
+    for part in PurePosixPath(path).parts:
+        current /= part
+        try:
+            found = os.lstat(current)
+        except FileNotFoundError:
+            found = None
+            break
+        if stat.S_ISLNK(found.st_mode):
+            msg = f"{current} is a symbolic link; apply and recover follow none below the project or run folder"
+            raise ValueError(msg)
+    if found is None or not stat.S_ISREG(found.st_mode):
+        msg = f"{root / path} is missing or no regular file"
+        raise ValueError(msg)
+    if any(os.path.samestat(found, lock) for lock in locks):
+        msg = f"{root / path} is a lock file of the call ({LOCK} or {RUN_LOCK}) under another name; reading it would release that lock"
+        raise ValueError(msg)
+    return root / path
+
+
+def _temporary(run: str, path: str) -> str:
+    """Return the name of the temporary file of a target's replacement in the target's folder, owned by the run's transaction."""
+    return TEMPORARY.format(_digest(f"{run}/{path}".encode())[:16])
+
+
+# ---------------------------------------------------------------- composition
+def _snapshot(project: Path, locks: _Locks) -> dict[str, str]:
+    """Return the sha256 of `project.yaml` and of every YAML file of `taxonomy/`, `works/` and `resources/` by path, each checked by `_file` first."""
+    paths = ["project.yaml", *(f"{name}/{path.name}" for name in ("taxonomy", *_RECORDS) for path in sorted((project / name).glob("*.yaml")))]
+    return {path: _digest(_file(project, path, locks).read_bytes()) for path in paths}
+
+
+def _inventory(run: Path, group: str, locks: _Locks) -> list[Path]:
+    """Return every file of a group folder in name order, each checked by `_file` and none opened."""
+    return [_file(run, f"{group}/{path.name}", locks) for path in sorted((run / group).iterdir())]
+
+
+def _group_files(run: Path, group: str, locks: _Locks) -> dict[str, bytes]:
+    """Return the bytes of every file of a group folder by name, each checked by `_file` first."""
+    return {path.name: path.read_bytes() for path in _inventory(run, group, locks)}
+
+
+def _unchanged(project: Path, run: Path, locks: _Locks, state: _Run) -> None:
+    """Refuse a project file other than at the load or than the stages saw, and group files other than right after their verification."""
+    now = _snapshot(project, locks)
+    moved = {path for path in state.snapshot.keys() | now.keys() if state.snapshot.get(path) != now.get(path)}
+    moved |= {path for path, sha256 in state.owners.items() if now.get(path) != sha256}
+    if moved:
+        msg = f"project records changed since the stages or this apply read them: {', '.join(sorted(moved))}"
+        raise ValueError(msg)
+    if {group: {name: _digest(data) for name, data in _group_files(run, group, locks).items()} for group in groups(run)} != state.files:
+        msg = f"the group files of run {run} changed since their verification"
+        raise ValueError(msg)
+
+
+def _planned(run: Path, locks: _Locks) -> list[str]:
+    """Return the groups of the run (`groups`), refusing a plan of the runner in the run folder that plans a group not among them.
+
+    The plan is read through `_file` and must load as `review_model.RunPlan`; a run folder without plan (one the stage
+    functions built alone) is not checked.
+    """
+    names = groups(run)
+    if os.path.lexists(run / model.PLAN):
+        plan = model.RunPlan.model_validate(store.read_yaml(_file(run, model.PLAN, locks)))
+        if missing := [group.name for group in plan.groups if group.name not in names]:
+            msg = f"{run / model.PLAN} plans groups {missing} that have no folder; a run is applied once every planned group is finished"
+            raise ValueError(msg)
+    return names
+
+
+def _verified(project: Path, run: Path, cache: Path, locks: _Locks, names: Sequence[str]) -> _Run:
+    """Return the run with the project loaded and the chain of every group of `names` (`_planned`) verified; a work in two groups refuses.
+
+    The files of a group are read right before its `verify_chain` and must be unchanged right after it, so the owner
+    records and page-text bindings taken from the stage records among those bytes are those it verified; the project
+    files and the files of every group are compared again last, so a group added or removed since `_planned` refuses.
+    """
+    if not names:
+        msg = f"run folder {run} holds no group"
+        raise ValueError(msg)
+    snapshot = _snapshot(project, locks)
+    loaded = store.load_project(project)
+    outcomes: dict[str, model.GroupOutcome] = {}
+    files: dict[str, dict[str, str]] = {}
+    records: list[model.StageRecord] = []
+    for group in names:
+        found = _group_files(run, group, locks)  # so `verify_chain` opens no symbolic link and no alias of a lock file there
+        files[group] = {name: _digest(data) for name, data in found.items()}
+        outcomes[group] = review_stages.verify_chain(project, run, group, cache)
+        if {name: _digest(data) for name, data in _group_files(run, group, locks).items()} != files[group]:
+            msg = f"the files of group {group} of run {run} changed during its verification"
+            raise ValueError(msg)
+        records += [model.StageRecord.model_validate_json(data) for name, data in found.items() if name.endswith(".record.json")]
+    keys = [key for outcome in outcomes.values() for key in outcome.keys]
+    if repeated := sorted({key for key in keys if keys.count(key) > 1}):
+        msg = f"works {repeated} are in more than one group of run {run}; a run reviews each work, so each path, once"
+        raise ValueError(msg)
+    owners: dict[str, str] = {}
+    for record in records:
+        if clashes := [path for path, sha256 in record.owners.items() if owners.setdefault(path, sha256) != sha256]:
+            msg = f"group {record.group} saw other owner records than an earlier group: {', '.join(clashes)}"
+            raise ValueError(msg)
+    state = _Run(snapshot, loaded, outcomes, files, records, owners)
+    _unchanged(project, run, locks, state)
+    return state
+
+
+def _texts(project: Path, loaded: store.Project, records: Iterable[model.StageRecord], cache: Path) -> _Texts:
+    """Return the page texts every verified stage record binds, loaded again and equal to the binding; one that does not load refuses."""
+    texts: _Texts = {}
+    for record in records:
+        for key, binding in record.bindings.items():
+            if key not in texts:
+                try:
+                    texts[key] = inputs.pdf_pages(project, loaded.works[key], cache)[1]
+                except (OSError, ValueError) as error:  # its PDF missing, or of other bytes than its record names
+                    msg = f"the page texts of {key} the verified chain used do not load: {error}"
+                    raise ValueError(msg) from error
+            if checks.binding(texts[key]) != binding:
+                msg = f"the page texts of {key} differ from those the verified chain used"
+                raise ValueError(msg)
+    return texts
+
+
+def _owner_path(kind: str, key: str) -> str:
+    return f"{'works' if kind == 'work' else 'resources'}/{key}.yaml"
+
+
+def _unit_item(manifest: model.WorkManifest, unit: str) -> model.Item:
+    """Return the manifest item of a unit: the item itself, or the completeness slot of an addition `<slot>+<proposal>`."""
+    items = {item.id: item for item in manifest.items}
+    item = items.get(unit) or items.get(unit.partition("+")[0])
+    if item is None:
+        msg = f"unit {unit!r} of {manifest.key} has no item in its manifest"
+        raise ValueError(msg)
+    return item
+
+
+def _decider(outcome: model.ItemOutcome) -> str:
+    """Return `<role>:<model>` of the role that decided the unit: the arbiter if it decided, else the checker."""
+    role: model.Role = "arbiter" if "arbiter" in outcome.decided else "checker"
+    return f"{role}:{outcome.decided[role]}"
+
+
+def _final_id(composition: _Composition, owner: tuple[str, str], item: model.Item) -> str:
+    """Return the final id of an addition to the item's list: never one the record or its audit, new entries included, names."""
+    data = composition.records[owner].model_dump(mode="json")
+    data["audit"] += [entry.model_dump(mode="json") for entry in composition.audit[owner]]
+    taken = project_ids.taken_ids(data, item.path)
+    return project_ids.next_id(item.path, taken, owner=item.owner if item.path == project_ids.IMPLEMENTATIONS else None)
+
+
+def _plain(value: object, *, addition: bool) -> str:
+    """Return the canonical JSON of an item's value; an addition's without its id, which only apply allocates."""
+    data = to_jsonable_python(value)
+    if addition and isinstance(data, dict):
+        data = {name: entry for name, entry in data.items() if name not in {"id", "legacy_id"}}
+    return model.canonical_json(data)
+
+
+def _accept(composition: _Composition, group: str, item: model.Item, outcome: model.ItemOutcome, texts: _Texts) -> None:
+    """Apply an accepted unit to its owner's copy, which must give the value of its verified outcome, and note its check."""
+    owner = (item.owner_kind, item.owner)
+    candidate = outcome.candidate
+    if candidate is None or outcome.binding is None:
+        msg = f"{group} {outcome.work} {outcome.item}: an accepted unit without candidate or binding"
+        raise ValueError(msg)
+    record = composition.record(owner)
+    addition = candidate.action == "add" and item.kind in {"proposal", "completeness"}
+    new_id = _final_id(composition, owner, item) if addition else None
+    try:
+        new, entries = review_gate.materialize(
+            composition.loaded, item, record, candidate, texts, run=composition.run, decided_by=_decider(outcome), new_id=new_id
+        )
+    except ValueError as error:
+        msg = f"{group} {outcome.work} {outcome.item} cannot be applied to {_owner_path(*owner)}: {error}"
+        raise ValueError(msg) from error
+    applied = review_gate.result(item, candidate, new)
+    if _plain(applied, addition=addition) != _plain(outcome.value, addition=addition):
+        msg = f"{group} {outcome.work} {outcome.item}: the value applied to {_owner_path(*owner)} differs from the verified outcome's"
+        raise ValueError(msg)
+    composition.records[owner] = new
+    composition.audit[owner] += entries
+    if candidate.action in _OUTCOMES:
+        composition.checks[owner][f"{item.path}[{new_id}]" if new_id else item.path] = (_OUTCOMES[candidate.action], outcome.binding, outcome, group)
+
+
+def _withdraw(composition: _Composition, item: model.Item, outcome: model.ItemOutcome) -> str | None:
+    """Withdraw the check of a declined or refused unit's path with a `check_withdrawn` entry; return its report line."""
+    owner = (item.owner_kind, item.owner)
+    record = composition.record(owner)
+    check = next((entry for entry in record.checks if entry.field == item.path), None)
+    if check is None:
+        return None
+    data = record.model_dump(mode="json")
+    data["checks"] = [entry for entry in data["checks"] if entry["field"] != item.path]
+    composition.records[owner] = type(record).model_validate(data)
+    reason = f"{outcome.state} by the review of {outcome.item}" + "".join(f"; {entry}" for entry in outcome.reasons)
+    entry = {"run": composition.run, "field": item.path, "action": "check_withdrawn", "previous": check.model_dump(mode="json")}
+    composition.audit[owner].append(schema.AuditEntry.model_validate(entry | {"reason": reason, "decided_by": _decider(outcome)}))
+    return f"{_owner_path(*owner)}: {item.path} ({check.outcome})"
+
+
+def _final(composition: _Composition, owner: tuple[str, str]) -> _Owner:
+    """Return the owner record with its new audit entries and its new checks, each digested over this final record."""
+    record = composition.records[owner]
+    data = record.model_dump(mode="json")
+    data["audit"] += [entry.model_dump(mode="json") for entry in composition.audit[owner]]
+    audited = type(record).model_validate(data)
+    pending = composition.checks[owner]
+    written = []
+    for field, (outcome, binding, found, _) in pending.items():
+        decided = {"worker": found.decided["worker"], "checker": found.decided["checker"], "arbiter": found.decided.get("arbiter")}
+        check = {"field": field, "outcome": outcome, "digest": checks.item_digest(audited, field, binding), "evidence": binding}
+        written.append(schema.Check.model_validate(check | decided | {"run": composition.run}).model_dump(mode="json"))
+    data["checks"] = [entry for entry in data["checks"] if entry["field"] not in pending] + written
+    return type(record).model_validate(data)
+
+
+def _endpoint_problems(project: store.Project) -> set[tuple[str, str]]:
+    return {
+        (work.key, reason)
+        for work in project.works.values()
+        for relation in work.relations
+        for reason in review_gate.endpoints(project, work, relation)
+    }
+
+
+def _validated(loaded: store.Project, finals: Mapping[tuple[str, str], _Owner]) -> None:
+    """Refuse a composed project the store's cross-file checks or the endpoint ownership rule refuse (new problems only)."""
+    works = dict(loaded.works) | {key: record for (kind, key), record in finals.items() if kind == "work" and isinstance(record, schema.Work)}
+    resources = dict(loaded.resources) | {key: record for (kind, key), record in finals.items() if isinstance(record, schema.Resource)}
+    store.validate_records(loaded.settings, loaded.taxonomy, works, resources)
+    composed = store.Project(
+        loaded.settings, loaded.taxonomy, MappingProxyType(dict(sorted(works.items()))), MappingProxyType(dict(sorted(resources.items())))
+    )
+    new = sorted(_endpoint_problems(composed) - _endpoint_problems(loaded))
+    if new:
+        msg = "the composed project breaks the endpoint ownership of relations: " + "; ".join(f"{key}: {reason}" for key, reason in new)
+        raise ValueError(msg)
+
+
+def _not_reviewed(loaded: store.Project, manifests: Sequence[model.WorkManifest]) -> list[str]:
+    """Return the `not_reviewed` lines of the run's manifests and every alternative no manifest of the project lists or covers.
+
+    Those are a resource proposal naming no work of the project and, of a resource that names no work (no
+    `described_by`, no work link), every other alternative that lies under no item path of a project work.
+    """
+    lines = [f"{manifest.key}: {line}" for manifest in manifests for line in manifest.not_reviewed]
+    for resource in loaded.resources.values():
+        if resource.described_by is None and not resource.work_links:
+            lines += review_manifest.not_reviewed(resource, loaded.works.values())
+        for index, alternative in enumerate(resource.alternatives):
+            named = review_manifest.proposal_target(alternative)
+            if named is not None and named not in loaded.works:
+                lines.append(f"@{resource.key}:alternatives[{index}]: {alternative.field} (names {named!r}, no work of the project)")
+    return list(dict.fromkeys(lines))
+
+
+def _group_report(group: str, outcome: model.GroupOutcome, composition: _Composition, withdrawn: Sequence[str]) -> GroupReport:
+    noted = [(owner, field, entry) for owner, found in composition.checks.items() for field, entry in found.items()]
+    written = [f"{_owner_path(*owner)}: {field} ({entry[0]})" for owner, field, entry in noted if entry[3] == group]
+    units = [UnitReport(work=entry.work, item=entry.item, state=entry.state, reasons=list(entry.reasons)) for entry in outcome.items]
+    identity = "identity proposal; apply writes no record"
+    units += [UnitReport(work=entry.work, item=entry.item, state="accepted", reasons=[identity]) for entry in outcome.identity]
+    return GroupReport(group=group, units=units, checks_written=written, checks_withdrawn=list(withdrawn))
+
+
+def _compose(project: Path, run: Path, cache: Path, locks: _Locks, names: Sequence[str]) -> tuple[_Run, dict[str, tuple[str, str]], ApplyReport]:
+    """Return the verified run of the groups `names`, the new text of every changed record with its old sha256 by project path, and the report.
+
+    Two units deciding the same owner path (an addition identified by its slot and proposal) refuse the run, whatever
+    their states (module notes).
+    """
+    state = _verified(project, run, cache, locks, names)
+    loaded = state.loaded
+    texts = _texts(project, loaded, state.records, cache)
+    manifests = {
+        group: {key: review_manifest.build_manifest(loaded, key, texts.get(key)) for key in found.keys} for group, found in state.outcomes.items()
+    }
+    units = [
+        (group, _unit_item(manifests[group][entry.work], entry.item), entry)
+        for group, outcome in state.outcomes.items()
+        for entry in outcome.items
+        if entry.state != "unresolved"
+    ]
+    decided = Counter((item.owner_kind, item.owner, entry.item.removeprefix(f"@{item.owner}:")) for _, item, entry in units)
+    if twice := sorted(f"{_owner_path(kind, owner)}: {name}" for (kind, owner, name), count in decided.items() if count > 1):
+        msg = f"the run decides {'; '.join(twice)} more than once; a run decides each owner path once"
+        raise ValueError(msg)
+    composition = _Composition(loaded, run.name)
+    withdrawn: dict[str, list[str]] = {group: [] for group in state.outcomes}
+    for group, item, entry in units:
+        if entry.state == "accepted":
+            _accept(composition, group, item, entry, texts)
+        elif entry.item == item.id and item.kind != "proposal" and (line := _withdraw(composition, item, entry)):
+            withdrawn[group].append(line)
+    finals = {owner: _final(composition, owner) for owner in composition.records}
+    _validated(loaded, finals)
+    files: dict[str, tuple[str, str]] = {}
+    for owner, final in finals.items():
+        path, text = _owner_path(*owner), store.dump_record(final)
+        if _digest(text.encode("utf-8")) != state.snapshot[path]:
+            files[path] = (state.snapshot[path], text)
+    reports = [_group_report(group, outcome, composition, withdrawn[group]) for group, outcome in state.outcomes.items()]
+    not_reviewed = _not_reviewed(loaded, [manifest for found in manifests.values() for manifest in found.values()])
+    return state, files, ApplyReport(run=run.name, groups=reports, replaced=sorted(files), not_reviewed=not_reviewed)
+
+
+# ---------------------------------------------------------------- staging, journal and replacement
+def _target(project: Path, path: str, locks: _Locks) -> None:
+    """Refuse a journal target that is not a `works/` or `resources/` YAML file of the project, spelled canonically (`_file`)."""
+    parts = PurePosixPath(path).parts
+    named = len(parts) == 2 and parts[0] in _RECORDS and parts[1].endswith(".yaml") and not parts[1].startswith(".")  # noqa: PLR2004 - folder and file
+    if not named or PurePosixPath(path).as_posix() != path:
+        msg = f"journal target {path!r} is no record file inside the project folder {project}"
+        raise ValueError(msg)
+    _file(project, path, locks)
+
+
+def _staged(run: Path, path: str, locks: _Locks) -> None:
+    """Refuse a staged path of the journal that is not a file below `<run>/apply/`, spelled canonically (`_file`)."""
+    parts = PurePosixPath(path).parts
+    if parts[:1] != (STAGING,) or ".." in parts or PurePosixPath(path).as_posix() != path:
+        msg = f"staged path {path!r} lies outside {run / STAGING}"
+        raise ValueError(msg)
+    _file(run, path, locks)
+
+
+def _check_journal(project: Path, run: Path, journal: _Journal, locks: _Locks) -> None:
+    """Refuse a journal of another run or project, a target named twice, and a target or staged path `_target` or `_staged` refuses."""
+    if (journal.project, journal.run) != (str(project), run.name):
+        msg = f"the journal is of run {journal.run!r} of {journal.project}, not of run {run.name!r} of {project}"
+        raise ValueError(msg)
+    paths = [entry.path for entry in journal.files]
+    if len(set(paths)) != len(paths):
+        msg = "the journal names a target twice"
+        raise ValueError(msg)
+    for entry in journal.files:
+        _target(project, entry.path, locks)
+        _staged(run, entry.staged, locks)
+    _staged(run, journal.report.staged, locks)
+
+
+def _abandon(project: Path, run: Path, locks: _Locks) -> None:
+    """Move an earlier attempt's staging and journal into a new `<run>/apply.abandoned.<n>/`; a journal of another project refuses.
+
+    Called under both mutexes in a project that holds no marker, so no other call of the run runs and no `recover` needs
+    them; they are renamed, never deleted.
+    """
+    if os.path.lexists(run / JOURNAL):
+        named = _Journal.model_validate_json(_file(run, JOURNAL, locks).read_bytes()).project
+        if named != str(project):
+            msg = f"run {run} holds the staging of an apply to {named}; only the recover of that project reads it"
+            raise RuntimeError(msg)
+    taken = [int(found[1]) for entry in run.iterdir() if (found := ABANDONED.fullmatch(entry.name))]
+    abandoned = run / f"apply.abandoned.{max(taken, default=0) + 1}"
+    abandoned.mkdir()
+    for name in (STAGING, JOURNAL):
+        if os.path.lexists(run / name):
+            (run / name).rename(abandoned / name)
+    common.files.sync_folder(abandoned)
+    common.files.sync_folder(run)
+
+
+def _stage(project: Path, run: Path, files: Mapping[str, tuple[str, str]], report: ApplyReport) -> tuple[_Journal, str]:
+    """Write the staged payloads, the staged report and the journal as new files, each durable with its folders (module notes).
+
+    Returns the journal and the sha256 of its bytes.
+    """
+    staging = run / STAGING
+    folders = [staging, *(staging / name for name in sorted({PurePosixPath(path).parts[0] for path in files}))]
+    for folder in folders:
+        folder.mkdir()  # new: apply moved an earlier attempt's staging aside
+    entries = []
+    for path, (old, text) in files.items():
+        staged = f"{STAGING}/{path}.new"
+        common.files.write_new_text(run / staged, text)
+        entries.append(_Entry(path=path, old=old, new=_digest(text.encode("utf-8")), staged=staged))
+    rendered = report.markdown()
+    common.files.write_new_text(staging / REPORT, rendered)
+    for folder in [*reversed(folders), run, run.parent]:  # each created folder's entry, up to the run folder's own
+        common.files.sync_folder(folder)
+    staged_report = _Staged(staged=f"{STAGING}/{REPORT}", sha256=_digest(rendered.encode("utf-8")))
+    journal = _Journal(project=str(project), run=run.name, files=entries, report=staged_report, summary=report)
+    text = journal.model_dump_json(indent=2) + "\n"
+    common.files.write_new_text(run / JOURNAL, text)
+    return journal, _digest(text.encode("utf-8"))
+
+
+def _preflight(project: Path, run: Path, journal: _Journal, locks: _Locks, *, started: bool) -> tuple[list[_Payload], str]:
+    """Return every target with its verified new text and whether it is still at its old sha256, and the report's text.
+
+    Every path is checked before a file is read (`_check_journal`); every staged payload must match its journaled
+    sha256 and load as the record of its target, the staged report match its sha256 and be UTF-8 text, and every
+    target be at its old sha256 or, once a replacement may have run (`started`, in `recover`), at its new one;
+    otherwise nothing is replaced.
+    """
+    _check_journal(project, run, journal, locks)
+    payloads: list[_Payload] = []
+    for entry in journal.files:
+        staged = run / entry.staged
+        data = staged.read_bytes()
+        if _digest(data) != entry.new:
+            msg = f"staged payload {entry.staged} no longer matches its journaled sha256; nothing was replaced"
+            raise ValueError(msg)
+        folder, name = PurePosixPath(entry.path).parts
+        try:
+            text = data.decode("utf-8")
+            record = _RECORDS[folder].model_validate(store.read_yaml(staged))
+        except (ValueError, yaml.YAMLError) as error:  # invalid UTF-8 and a schema violation are ValueErrors
+            msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: {error}; nothing was replaced"
+            raise ValueError(msg) from error
+        if record.key != name.removesuffix(".yaml") or staged.read_bytes() != data:
+            msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: another key, or changed while read"
+            raise ValueError(msg)
+        current = _digest((project / entry.path).read_bytes())
+        if current != entry.old and not (started and current == entry.new):
+            msg = f"{entry.path} is {'neither at its old nor at its new' if started else 'not at its old'} sha256; nothing was replaced"
+            raise ValueError(msg)
+        payloads.append((entry.path, text, current == entry.old))
+    data = (run / journal.report.staged).read_bytes()
+    if _digest(data) != journal.report.sha256:
+        msg = f"staged report {journal.report.staged} no longer matches its journaled sha256; nothing was replaced"
+        raise ValueError(msg)
+    try:
+        report = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        msg = f"staged report {journal.report.staged} is no UTF-8 text: {error}; nothing was replaced"
+        raise ValueError(msg) from error
+    return payloads, report
+
+
+def _complete(project: Path, run: Path, journal: _Journal, payloads: Sequence[_Payload], report: str) -> ApplyReport:
+    """Replace every target still at its old sha256 by its verified text, publish the report and remove the marker (module notes)."""
+    for path, text, pending in payloads:
+        target, temporary = project / path, _temporary(run.name, path)
+        (target.parent / temporary).unlink(missing_ok=True)  # what a killed replacement of this run left
+        if pending:
+            common.files.replace_text(target, text, temporary=temporary)
+    common.files.replace_text(run / REPORT, report)
+    for folder in sorted({(project / path).parent for path, _, _ in payloads}):  # every target's entry durable, one already new too
+        common.files.sync_folder(folder)
+    (project / f"{MARKER}{run.name}").unlink()
+    common.files.sync_folder(project)
+    return journal.summary
+
+
+# ---------------------------------------------------------------- public API
+def groups(run: Path) -> list[str]:
+    """Return the group folders of a run in name order: every folder but a hidden one (`.` first), `apply/` and `apply.abandoned.<n>/`."""
+    return [
+        entry.name
+        for entry in sorted(run.iterdir())
+        if entry.is_dir() and not entry.name.startswith(".") and entry.name != STAGING and not ABANDONED.fullmatch(entry.name)
+    ]
+
+
+@contextlib.contextmanager
+def hold_run(run: Path) -> Iterator[None]:
+    """Hold the mutex of a run for a whole start of the runner: the process lock and the POSIX record lock of `<run>/.apply.lock`.
+
+    These are the locks `apply` and `recover` take, so no start, apply or recover of a run overlaps another.
+
+    Raises
+    ------
+    RuntimeError
+        If the run folder lies on a file system type outside `LOCAL_TYPES`, or a start, apply or recover runs in this
+        process or holds the run's lock in another one.
+
+    """
+    _require_local(run)
+    with _in_process(), _locked(run / RUN_LOCK, _RUN_HELD):
+        yield
+
+
+def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
+    """Write the accepted outcomes of every group of a review run into the project's records, all or nothing.
+
+    Parameters
+    ----------
+    project : Path
+        Project folder on a local file system (`LOCAL_TYPES`).
+    run : Path
+        Run folder outside the project; every folder in it but a hidden one, `apply/` and `apply.abandoned.<n>/` is a
+        finished group (`review_stages.finish`), and with the runner's plan `run.yaml` every group it plans is one.
+    cache : Path
+        Page-text cache folder outside the project.
+
+    Returns
+    -------
+    ApplyReport
+        Per group its units by terminal state and the checks written and withdrawn, the records replaced and the
+        alternatives no manifest of the project covers; also published as Markdown in `<run>/apply_report.md`.
+
+    Raises
+    ------
+    RuntimeError
+        If the project or the run folder is on another file system type, an apply or recover runs on the project or a
+        start, apply or recover of the run (in this or another process), a crash marker or a record's temporary file of
+        any run exists (`recover` clears them), or the run's journal names another project; nothing is written then.
+    ValueError
+        If the run's `run.yaml` is no `review_model.RunPlan` or plans a group that has no folder (nothing is written
+        then), the run or cache lies inside the project, a file the call reads or replaces is reached through a symbolic
+        link or is a lock file, the run's journal does not load, a chain is refused by `review_stages.verify_chain`, a
+        project record or group file changed since the stages saw it or while the call read it, a work is in two groups
+        or an owner path is decided twice in the run, a page text a chain used no longer loads as it did, an accepted
+        unit cannot be applied or gives another value than its verified outcome, or the composed project is invalid;
+        nothing is replaced then, and an earlier attempt's staging and journal stay moved aside (module notes).
+    yaml.YAMLError
+        If the run's `run.yaml` is no YAML document; nothing is written then.
+
+    """
+    inputs.refuse_inside(project, run=run, cache=cache)
+    project, run = project.resolve(), run.resolve()
+    with _mutex(project, run) as locks:
+        leftovers = [path for name in _RECORDS for path in (project / name).glob(TEMPORARY.format("*"))]
+        if blocking := sorted(path.relative_to(project).as_posix() for path in [*project.glob(f"{MARKER}*"), *leftovers]):
+            msg = f"{', '.join(blocking)} exists in {project}: recover that run first"
+            raise RuntimeError(msg)
+        names = _planned(run, locks)  # before anything is written
+        if os.path.lexists(run / STAGING) or os.path.lexists(run / JOURNAL):
+            _abandon(project, run, locks)
+        state, files, report = _compose(project, run, cache, locks, names)
+        journal, sha256 = _stage(project, run, files, report)
+        _unchanged(project, run, locks, state)
+        payloads, rendered = _preflight(project, run, journal, locks, started=False)
+        common.files.write_new_text(project / f"{MARKER}{run.name}", _Marker(journal=str(run / JOURNAL), sha256=sha256).model_dump_json() + "\n")
+        return _complete(project, run, journal, payloads, rendered)
+
+
+def recover(project: Path, run: Path) -> ApplyReport:
+    """Complete the apply of a run a crash interrupted after its crash marker was written.
+
+    Parameters
+    ----------
+    project, run : Path, Path
+        As for `apply`.
+
+    Returns
+    -------
+    ApplyReport
+        The report of the interrupted apply, as its journal holds it; published in `<run>/apply_report.md`.
+
+    Raises
+    ------
+    RuntimeError
+        If the project or the run folder is on another file system type, an apply or recover runs on the project or a
+        start, apply or recover of the run, or no crash marker of this run exists.
+    ValueError
+        If the marker names another journal than `<run>/apply.journal.json`, the journal's bytes differ from the
+        marker's sha256, the journal is invalid (another run or project, a target named twice or no record file of the
+        project, a staged path outside `<run>/apply/`), a file it names is reached through a symbolic link or is a
+        lock file, a staged payload or report no longer matches its sha256 or does not load (UTF-8, the record of its
+        target), or a target is at neither its old nor its new sha256; nothing is replaced then.
+
+    """
+    project, run = project.resolve(), run.resolve()
+    with _mutex(project, run) as locks:
+        name = f"{MARKER}{run.name}"
+        if not os.path.lexists(project / name):
+            msg = f"no crash marker {name} in {project}: nothing to recover"
+            raise RuntimeError(msg)
+        marker = _Marker.model_validate_json(_file(project, name, locks).read_bytes())
+        common.files.sync_folder(project)  # the marker durable before any write: its apply may have died before syncing it
+        if Path(marker.journal) != run / JOURNAL:
+            msg = f"the marker names journal {marker.journal}, not {run / JOURNAL}"
+            raise ValueError(msg)
+        data = _file(run, JOURNAL, locks).read_bytes()
+        if _digest(data) != marker.sha256:
+            msg = f"{run / JOURNAL} differs from the sha256 its crash marker names"
+            raise ValueError(msg)
+        journal = _Journal.model_validate_json(data)
+        return _complete(project, run, journal, *_preflight(project, run, journal, locks, started=True))

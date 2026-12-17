@@ -4,6 +4,12 @@ Responsibilities:
   - Check the binding built from page texts, the digest of each completeness slot, a matrix cell and any other path
     against the canonical JSON contract, the refusal of a path that names nothing or is malformed, that a changed value,
     supporting quote or binding changes the digest and that an edit of an unrelated field keeps it
+  - Check the quote rule per kind of item: the primary locators of statements, implementations with a transfer,
+    relations, evidence, positive cells, resource items and a PDF-cited setup, and no quote for an empty claim, a `?`
+    cell, a completeness slot, a catalogue setup or a path outside the review
+  - Check the checked rule per branch: no binding, no check of the path, another binding, a digest that no longer
+    recomputes, an unverified primary locator, a positive cell without locator, a `?` cell without locator and a fully
+    checked implementation with a transfer, and the refusal of a path that names nothing
 
 Design principles:
   - A small work and resource built from dictionaries; the expected digest is computed from the documented payload, not
@@ -119,3 +125,91 @@ def test_an_edit_of_an_unrelated_field_keeps_the_digest() -> None:
     other_cell = work.matrix.model_dump(mode="json") | {"cells": {"mass": "R", "energy": "B"}, "labels": {"mass": "Masse", "energy": "E"}}
     edited = _work(display={"title": "Other"}, matrix=other_cell)
     assert checks.item_digest(edited, "matrix.cells.mass", BINDING) == checks.item_digest(work, "matrix.cells.mass", BINDING)
+
+
+def _statement(quote: str, artifact: str = "pdf") -> dict[str, Any]:
+    return {"text": "t", "locator": _locator(quote) | {"source": {"artifact": artifact, "ref": "x"}}}
+
+
+def test_the_quote_rule_names_the_primary_locators_of_each_kind_of_item() -> None:
+    implementation = {"legacy_id": "I2", "name": "N", "question": "Q", "task": "T", "how": _statement("how"), "transfer": _statement("premise")}
+    matrix = {"cells": {"mass": "R", "energy": "?", "momentum": "R+B"}, "locators": {"mass": _locator("cell")}}
+    evidence = {"id": "e3", "role": "experiment", "description": "d", "locators": [_locator("a"), _locator("b")]}
+    work = _work(claims={"result": _statement("claim")}, matrix=matrix, implementations=[implementation], application_evidence=[evidence])
+    quotes = {
+        "claims.result": ["claim"],
+        "implementations[I2]": ["how", "premise"],
+        "relations[r1]": ["q"],
+        "application_evidence[e3]": ["a", "b"],
+        "matrix.cells.mass": ["cell"],
+        "matrix.cells.momentum": [],  # a positive code whose locator is still absent
+    }
+    for path, expected in quotes.items():
+        assert (checks.quote_required(work, path), [locator.quote for locator in checks.primary_locators(work, path)]) == (True, expected)
+    for path in ("claims.limit", "matrix.cells.energy", "matrix.cells.absent", "implementations", "relations", "display.title"):
+        assert (checks.quote_required(work, path), checks.primary_locators(work, path)) == (False, [])
+    resource = _resource().model_copy(
+        update={"described_by": schema.DescribedBy.model_validate({"work": "w", "reason": "r", "locator": _locator("d")})}
+    )
+    assert [locator.quote for locator in checks.primary_locators(resource, "described_by")] == ["d"]
+    assert checks.quote_required(resource, "work_links[l1]")
+    for artifact, required in (("pdf", True), ("catalogue", False)):  # a catalogue setup is no PDF item
+        product = {"category": "c", "configuration": "c", "model": "m", "price": {"text": "1"}, "setup": _statement("setup", artifact)}
+        rig = schema.Resource.model_validate(_resource().model_dump(mode="json") | {"kind": "industrial", "product": product})
+        assert (checks.quote_required(rig, "product.setup"), len(checks.primary_locators(rig, "product.setup"))) == (required, 1)
+    with pytest.raises(LookupError):
+        checks.quote_required(work, "implementations[I9]")
+
+
+def _checked(work: schema.Work, path: str, binding: schema.EvidenceBinding = BINDING) -> schema.Work:
+    """Return the work with a check of the path whose digest is the one of its current value under the binding."""
+    data = {"field": path, "outcome": "confirmed", "digest": checks.item_digest(work, path, binding), "evidence": binding.model_dump()}
+    check = schema.Check.model_validate(data | {"worker": "w", "checker": "c", "run": "run1"})
+    return work.model_copy(update={"checks": [*work.checks, check]})
+
+
+def test_an_item_without_binding_or_check_of_its_path_is_not_checked() -> None:
+    work = _checked(_work(), "relations[r1]")
+    assert checks.is_checked(work, "relations[r1]", BINDING)
+    assert not checks.is_checked(work, "relations[r1]", None)
+    assert not checks.is_checked(work, "relations[r2]", BINDING)  # the check names another path
+
+
+def test_a_check_with_another_binding_is_not_checked() -> None:
+    work = _checked(_work(), "relations[r1]")
+    assert not checks.is_checked(work, "relations[r1]", BINDING.model_copy(update={"pages_sha256": "e" * 64}))
+
+
+def test_a_value_changed_after_the_check_is_not_checked() -> None:
+    work = _checked(_work(), "relations[r1]")
+    changed = [relation.model_copy(update={"detail": "other"}) if relation.id == "r1" else relation for relation in work.relations]
+    assert not checks.is_checked(work.model_copy(update={"relations": changed}), "relations[r1]", BINDING)
+
+
+@pytest.mark.parametrize("unverified", ["how", "transfer"])
+def test_a_quote_required_item_needs_every_primary_locator_verified(unverified: str) -> None:
+    statements = {"how": _statement("how"), "transfer": _statement("premise")}
+    statements[unverified]["locator"]["status"] = "needs_review"
+    implementation = {"legacy_id": "I1", "name": "N", "question": "Q", "task": "T", **statements}
+    work = _checked(_work(implementations=[implementation]), "implementations[I1]")
+    assert not checks.is_checked(work, "implementations[I1]", BINDING)
+
+
+def test_a_positive_cell_without_locator_is_not_checked_and_a_question_mark_cell_is() -> None:
+    work = _work(matrix={"cells": {"mass": "R+B", "energy": "?"}})
+    work = _checked(_checked(work, "matrix.cells.mass"), "matrix.cells.energy")
+    assert (checks.is_checked(work, "matrix.cells.mass", BINDING), checks.is_checked(work, "matrix.cells.energy", BINDING)) == (False, True)
+
+
+def test_a_checked_implementation_with_a_transfer_is_checked() -> None:
+    transfer = _statement("premise")
+    transfer["locator"]["status"] = "verified_normalized"  # either verified status counts
+    implementation = {"legacy_id": "I1", "name": "N", "question": "Q", "task": "T", "how": _statement("how"), "transfer": transfer}
+    work = _checked(_work(implementations=[implementation]), "implementations[I1]")
+    assert checks.is_checked(work, "implementations[I1]", BINDING)
+
+
+@pytest.mark.parametrize("binding", [BINDING, None])
+def test_a_path_that_names_nothing_is_refused_by_the_checked_rule(binding: schema.EvidenceBinding | None) -> None:
+    with pytest.raises(LookupError, match="holds no item"):
+        checks.is_checked(_work(), "implementations[I9]", binding)

@@ -4,10 +4,11 @@ Responsibilities:
   - Build one small valid project folder once per session (two works with an implementation, a relation each way, a resource,
     a matrix with cells and a column label, and all taxonomy files) and copy it for every test that changes files
   - Check the load, the exact round trip of dump and load (strings YAML styles could alter included), the refusal of stray
-    files, repeated YAML keys (also beside a constructor error), constructor errors (a merge key included), a key that differs
-    from its file name, two files with one key and a record that claims the key of a failed file, one violation per reference
-    kind (a cell locator's column included), reference checks that still run beside file errors, deep method-group cycles
-    and the atomic replacement of a file
+    files, repeated YAML keys (also beside a constructor error, and in a YAML text as in its file), constructor errors (a
+    merge key included), a key that differs from its file name, two files with one key and a record that claims the key of
+    a failed file, one violation per reference kind (a cell locator's column included), reference checks that still run
+    beside file errors, deep method-group cycles and the atomic replacement of a file
+  - Check that `validate_records` passes the loaded records and refuses a broken reference without reading a file
 
 Design principles:
   - The folder is written by `write_record` from validated dictionaries, so the load of that folder is itself a round trip
@@ -233,6 +234,15 @@ def test_loads_a_valid_project(template: Path) -> None:
         project.works["other"] = project.works[ALPHA]  # type: ignore[index]
 
 
+def test_validate_records_checks_records_in_memory_and_raises_on_a_broken_reference(template: Path) -> None:
+    project = store.load_project(template)
+    store.validate_records(project.settings, project.taxonomy, project.works, project.resources)
+    relation = project.works[ALPHA].relations[0]
+    broken = project.works[ALPHA].model_copy(update={"relations": [relation.model_copy(update={"role": "uses", "target": "2000_None_Work"})]})
+    with pytest.raises(ValueError, match=rf"works/{ALPHA}\.yaml: relations\[0\]\.target: '2000_None_Work' is not a work key"):
+        store.validate_records(project.settings, project.taxonomy, {**project.works, ALPHA: broken}, project.resources)
+
+
 def test_load_of_a_dump_equals_the_record(template: Path) -> None:
     project = store.load_project(template)
     assert project.settings == schema.ProjectSettings.model_validate(SETTINGS)
@@ -309,6 +319,16 @@ def test_repeated_keys_are_listed_beside_a_constructor_error_of_their_file(proje
     (constructor_error,) = (line for line in found if "duplicate key" not in line)
     assert constructor_error.startswith(f"{path}: ")
     assert f"line {rows.index('year: 2019-02-30') + 1}," in constructor_error
+
+
+def test_a_yaml_text_is_refused_as_its_file_is(tmp_path: Path) -> None:
+    text = "name: first\nyear: 2019\nname: again\n"
+    (tmp_path / "record.yaml").write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate key 'name' at line 3") as from_text:
+        store.parse_yaml(text)
+    with pytest.raises(ValueError, match="duplicate key") as from_file:
+        store.read_yaml(tmp_path / "record.yaml")
+    assert str(from_text.value) == str(from_file.value)
 
 
 def test_a_yaml_constructor_error_is_listed_with_its_file(project_dir: Path) -> None:

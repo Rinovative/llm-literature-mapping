@@ -1,0 +1,547 @@
+"""File models and result types of the review: items with their readings, work manifests, candidates and gate results.
+
+Responsibilities:
+  - Declare the strict, frozen models of everything the review writes into files: quotes, readings, items, the manifest
+    of a work, candidates with their per-kind values, and the gate's results `Gated` and `Refused`
+  - Declare the stage files of a review group (tasks, answers, gated entries, stage records) and the terminal outcome
+    of its units (`ItemOutcome`, `GroupOutcome`)
+  - Declare the plan of a review run (`RunPlan` in the run folder's `run.yaml`), which the runner writes and keeps and
+    apply requires complete
+  - Compute the reference of a candidate (`candidate_ref`), the one name verdicts, corrections and decisions use, from
+    the canonical JSON text (`canonical_json`) the gate also compares values by
+  - Hold the one vocabulary of the agent steps (`Vocabulary`, built by `vocabulary`): tiers, clusters, guiding questions,
+    blocks, physics, method families, the matrix and the relation roles a step offers with their meaning
+
+Design principles:
+  - Every model forbids unknown fields and coerces nothing; page numbers are integers of at least 1 and quote, place and
+    statement texts hold more than whitespace
+  - A candidate's `value` is plain JSON in the file and is validated by the gate against its kind's value model
+    (`VALUE_MODELS`, by kind or by list name for additions), so a malformed value refuses only that candidate
+  - A reference is the sha256 of the canonical JSON (sorted keys, no spaces, UTF-8) of run, group, owner, item and the
+    whole candidate, so equal results reached by different actions, and equal paths of different owners, differ
+
+This module does NOT:
+  - Build manifests, check quotes or references, apply candidates or read and write files
+
+Notes:
+  Item kinds and their candidate actions (`review_gate`): `statement` (keep, correct, add to an empty one, remove);
+  `setup` (keep, correct); `cell` (keep, correct, add to an empty one); `implementation`, `relation`, `evidence`,
+  `resource_link`, `described_by` (keep, correct, remove); `proposal` (add, reject); `completeness` (keep, add with a
+  proposal id `n<k>`); `identity` (propose_identity, reject).
+
+"""
+
+import hashlib
+import json
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+from pydantic_core import to_jsonable_python
+
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+ItemKind = Literal[
+    "statement", "cell", "implementation", "relation", "evidence", "resource_link", "described_by", "setup", "proposal", "completeness", "identity"
+]
+Action = Literal["keep", "correct", "add", "remove", "reject", "propose_identity"]
+Component = Literal["value", "code", "label"]
+
+_Text = Annotated[str, StringConstraints(pattern=r"\S")]  # holds more than whitespace
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+# ---------------------------------------------------------------- vocabulary
+class TierEntry(_Strict):
+    """A tier of the project."""
+
+    key: str
+    label: str
+    description: str
+
+
+class ClusterEntry(_Strict):
+    """A topic cluster."""
+
+    key: str
+    label: str
+
+
+class BlockEntry(_Strict):
+    """A building block."""
+
+    id: str
+    name: str
+    description: str
+
+
+class MatrixEntry(_Strict):
+    """The project matrix: its label, columns and codes."""
+
+    label: str
+    columns: list[schema.MatrixColumn]
+    codes: list[schema.MatrixCode]
+
+
+class Vocabulary(_Strict):
+    """The values an answer may use; `roles` are the offered relation roles with their meaning.
+
+    Blocks, physics and the matrix codes are closed: the gate refuses other values. `questions` and `method_tags` (the
+    method families) are offered as guidance only, since an implementation's question and families are free text.
+    """
+
+    tiers: list[TierEntry]
+    clusters: list[ClusterEntry]
+    questions: list[schema.GuidingQuestion]
+    blocks: list[BlockEntry]
+    physics: list[schema.CodeLabel]
+    method_tags: list[schema.CodeLabel]
+    matrix: MatrixEntry | None
+    roles: dict[str, str]
+
+
+def vocabulary(project: store.Project, roles: Mapping[str, str]) -> Vocabulary:
+    """Return the vocabulary of the project with the relation roles a step offers, each with its meaning."""
+    taxonomy, matrix = project.taxonomy, project.settings.matrix
+    return Vocabulary(
+        tiers=[TierEntry(key=tier.key, label=tier.label, description=tier.description) for tier in project.settings.tiers],
+        clusters=[ClusterEntry(key=cluster.key, label=cluster.label) for cluster in taxonomy.topic_clusters],
+        questions=list(taxonomy.guiding_questions),
+        blocks=[BlockEntry(id=block.id, name=block.name, description=block.description) for block in taxonomy.building_blocks],
+        physics=list(taxonomy.physics),
+        method_tags=list(taxonomy.method_families),
+        matrix=None if matrix is None else MatrixEntry(label=matrix.label, columns=list(matrix.columns), codes=list(matrix.codes)),
+        roles=dict(roles),
+    )
+
+
+# ---------------------------------------------------------------- manifest
+class Quote(_Strict):
+    """A verbatim quote with the PDF page where it starts and its place (section, figure or table)."""
+
+    page: Annotated[int, Field(ge=1)]
+    place: _Text
+    quote: _Text
+
+
+class Reading(_Strict):
+    """An alternative an item covers: its position in the owner's alternatives and the component of the item it reads."""
+
+    index: Annotated[int, Field(ge=0)]
+    component: Component
+    alternative: schema.Alternative
+
+
+class Item(_Strict):
+    """One review item: its id, owner, field path and kind, the current value, its readings and the work whose pages it cites."""
+
+    id: str
+    owner_kind: Literal["work", "resource"]
+    owner: str
+    path: str
+    kind: ItemKind
+    value: JsonValue
+    readings: list[Reading] = []
+    quote_required: bool
+    cites: str
+
+
+class WorkManifest(_Strict):
+    """The items of one work in review order, or why the work is out of scope, and the alternatives no item covers."""
+
+    key: str
+    in_scope: bool
+    reason: str | None = None
+    items: list[Item] = []
+    not_reviewed: list[str] = []
+
+
+# ---------------------------------------------------------------- candidates
+class StatementValue(_Strict):
+    """Value of a statement or a product setup."""
+
+    text: _Text
+
+
+class CellValue(_Strict):
+    """Value of a matrix cell: codes combined with `+` and the label the work writes, if it differs from the column's."""
+
+    code: _Text
+    label: _Text | None = None
+
+
+class ImplementationValue(_Strict):
+    """Value of an implementation: the `Implementation` fields except `legacy_id`, `how` and `transfer` as text."""
+
+    name: _Text
+    kind: str | None = None
+    family: str | None = None
+    subfamily: str | None = None
+    model_family: str | None = None
+    variant: str | None = None
+    additional_families: list[str] = []
+    question: _Text
+    specific_question: str | None = None
+    task: _Text
+    how: _Text
+    transfer: _Text | None = None
+    physics: list[str] = []
+    transfer_physics: list[str] = []
+    assignments: list[schema.Assignment] = []
+    target: schema.Link | None = None
+
+
+class RelationValue(_Strict):
+    """Value of a relation: its role, the target work key (a block id for `uses_block`) and the detail."""
+
+    role: schema.RelationRole
+    target: _Text
+    detail: _Text
+
+
+class EvidenceValue(_Strict):
+    """Value of an application-evidence entry."""
+
+    role: _Text
+    description: _Text
+
+
+class LinkValue(_Strict):
+    """Value of a resource-work link; its work is the work whose manifest holds the item."""
+
+    role: schema.ResourceLinkRole
+    reason: str
+
+
+class DescribedByValue(_Strict):
+    """Value of the describing work of a resource."""
+
+    reason: str
+
+
+class IdentityValue(_Strict):
+    """DOI and title a worker reads from the title block of a PDF whose work is not identified."""
+
+    doi: _Text
+    title: _Text
+
+
+# The value model of each kind; a proposal or completeness addition takes the model of its list.
+VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
+    {
+        "statement": StatementValue,
+        "setup": StatementValue,
+        "cell": CellValue,
+        "implementation": ImplementationValue,
+        "relation": RelationValue,
+        "evidence": EvidenceValue,
+        "resource_link": LinkValue,
+        "described_by": DescribedByValue,
+        "identity": IdentityValue,
+        "implementations": ImplementationValue,
+        "relations": RelationValue,
+        "application_evidence": EvidenceValue,
+        "work_links": LinkValue,
+    },
+)
+
+
+class Candidate(_Strict):
+    """One answer for an item.
+
+    `value` follows the kind's value model on `correct`, `add` and `propose_identity` and is None otherwise. `quotes` go to
+    the kind's destinations, the first to the primary locator; `cited` is a relation's quote in the target work, `premise`
+    the paper premise of a transfer and `search` what was searched for an explicit absence. `readings` selects reading
+    indices of the item, `proposal` names an addition to a completeness slot and `reason` explains a `reject`.
+    """
+
+    item: str
+    action: Action
+    value: JsonValue = None
+    quotes: list[Quote] = []
+    cited: Quote | None = None
+    premise: Quote | None = None
+    search: _Text | None = None
+    readings: list[int] = []
+    proposal: Annotated[str, StringConstraints(pattern=r"^n[1-9][0-9]*$")] | None = None
+    reason: _Text | None = None
+
+
+class Gated(_Strict):
+    """A candidate the gate accepted: its item, reference, the item's value after it and the binding of the cited PDF."""
+
+    item: str
+    ref: schema.Sha256
+    candidate: Candidate
+    value: JsonValue
+    binding: schema.EvidenceBinding
+
+
+class Refused(_Strict):
+    """A candidate the gate refused, with every reason."""
+
+    item: str
+    ref: schema.Sha256
+    reasons: list[str]
+
+
+# ---------------------------------------------------------------- stages
+class ModelConfig(_Strict):
+    """The model and effort of one role."""
+
+    model: _Text
+    effort: _Text
+
+
+class Models(_Strict):
+    """The model configuration of a group, by role; the correction round runs the worker's."""
+
+    worker: ModelConfig
+    checker: ModelConfig
+    arbiter: ModelConfig
+
+
+class Target(_Strict):
+    """A project work a relation may target."""
+
+    key: str
+    title: str
+    year: int | None
+
+
+class _Task(_Strict):
+    """What every task shows: its instructions, the project, the vocabulary, the manifests, the targets and the page files."""
+
+    instructions: list[str]
+    project: str
+    language: str
+    vocabulary: Vocabulary
+    manifests: list[WorkManifest]
+    targets: list[Target]
+    pages: dict[str, str]  # page file by work key
+
+
+class WorkerTask(_Task):
+    """Content of `worker.task.yaml`."""
+
+
+class WorkerAnswer(_Strict):
+    """Content of `worker.answer.yaml`: the candidates by work key."""
+
+    candidates: dict[str, list[Candidate]]
+
+
+class Position(_Strict):
+    """A candidate offered to a later stage: its side, unit, ref and either the gated value or the refusal reasons."""
+
+    role: Literal["worker", "checker"]
+    work: str
+    item: str  # the unit: a manifest item id, or `<slot>+<proposal>` for an addition to a completeness slot
+    ref: schema.Sha256
+    state: Literal["gated", "refused"]
+    candidate: Candidate
+    value: JsonValue = None
+    reasons: list[str] = []
+
+
+class CheckerTask(_Task):
+    """Content of `checker.task.yaml`: the worker position of every unit."""
+
+    positions: list[Position]
+
+
+class Verdict(_Strict):
+    """The checker's verdict on one worker position, an objection with an optional proposal for the same unit."""
+
+    work: str
+    item: str
+    ref: schema.Sha256
+    verdict: Literal["ok", "objection"]
+    reason: _Text
+    proposal: Candidate | None = None
+
+
+class CompletenessVerdict(_Strict):
+    """The checker's additions to one completeness slot of an in-scope work, none when it is complete."""
+
+    work: str
+    slot: str
+    proposals: list[Candidate] = []
+
+
+class CheckerAnswer(_Strict):
+    """Content of `checker.answer.yaml`."""
+
+    verdicts: list[Verdict]
+    completeness: list[CompletenessVerdict]
+
+
+ReplyKind = Literal["adopt", "answer", "keep", "reject"]
+
+
+class Dispute(_Strict):
+    """A unit of the correction round: both positions, the checker's reason and the replies it allows with the ref each names."""
+
+    work: str
+    item: str
+    worker: Position | None
+    objection: str | None
+    checker: Position | None
+    replies: dict[ReplyKind, schema.Sha256]
+
+
+class CorrectionTask(_Task):
+    """Content of `correction.task.yaml`."""
+
+    disputes: list[Dispute]
+
+
+class Reply(_Strict):
+    """The worker's reply to a dispute; `candidate` only with `answer`, `reason` with every reply but `adopt`."""
+
+    work: str
+    item: str
+    ref: schema.Sha256
+    reply: ReplyKind
+    candidate: Candidate | None = None
+    reason: _Text | None = None
+
+
+class CorrectionAnswer(_Strict):
+    """Content of `correction.answer.yaml`."""
+
+    replies: list[Reply]
+
+
+class ArbiterCase(_Strict):
+    """A unit still disputed after the correction round: the checker's objection, the worker's reply and the gated options."""
+
+    work: str
+    item: str
+    objection: str | None  # None for a checker-only addition
+    reply: ReplyKind
+    reply_reason: _Text
+    options: list[Position]
+
+
+class ArbiterTask(_Task):
+    """Content of `arbiter.task.yaml`."""
+
+    cases: list[ArbiterCase]
+
+
+class Decision(_Strict):
+    """The arbiter's decision on a case: the ref of an offered option, or `decline`."""
+
+    work: str
+    item: str
+    choice: Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{64}|decline)$")]
+    reason: _Text
+
+
+class ArbiterAnswer(_Strict):
+    """Content of `arbiter.answer.yaml`."""
+
+    decisions: list[Decision]
+
+
+class Judged(_Strict):
+    """One candidate of a stage with its unit and the gate's result, an entry of `<stage>.gated.yaml`."""
+
+    work: str
+    item: str
+    candidate: Candidate
+    result: Gated | Refused
+
+
+Stage = Literal["worker", "checker", "correction", "arbiter", "outcome"]
+Role = Literal["worker", "checker", "arbiter"]
+
+
+class ProjectIdentity(_Strict):
+    """The project a stage ran on: its folder name and the sha256 of its `project.yaml`."""
+
+    folder: str
+    sha256: schema.Sha256
+
+
+class StageRecord(_Strict):
+    """Content of `<stage>.record.json`: what the stage read and wrote, bound by sha256, and its upstream record."""
+
+    stage: Stage
+    run: str
+    group: str
+    keys: list[str]
+    project: ProjectIdentity
+    files: dict[str, schema.Sha256]  # every group file the stage read or wrote, by name
+    taxonomy: dict[str, schema.Sha256]  # the taxonomy files by name
+    owners: dict[str, schema.Sha256]  # owner records by path in the project (`works/<key>.yaml`, `resources/<key>.yaml`)
+    targets: dict[str, schema.Sha256]  # the record of every work the task offers as relation target, by key
+    bindings: dict[str, schema.EvidenceBinding]  # the page texts the stage used, by work key
+    vocabulary: schema.Sha256
+    models: Models
+    upstream: Stage | None
+    upstream_sha256: schema.Sha256 | None
+
+
+class ItemOutcome(_Strict):
+    """The terminal state of a unit: accepted with the chosen gated candidate, declined, refused, or its work unresolved."""
+
+    work: str
+    item: str
+    owner_kind: Literal["work", "resource"]
+    owner: str
+    path: str
+    state: Literal["accepted", "declined", "refused", "unresolved"]
+    ref: schema.Sha256 | None = None
+    candidate: Candidate | None = None
+    value: JsonValue = None
+    binding: schema.EvidenceBinding | None = None
+    decided: dict[Role, str] = {}  # the model of each role that decided
+    reasons: list[str] = []
+
+
+class GroupOutcome(_Strict):
+    """Content of `outcome.yaml`: every unit's terminal state; accepted identity proposals apart, since apply never writes them."""
+
+    run: str
+    group: str
+    keys: list[str]
+    items: list[ItemOutcome]
+    identity: list[ItemOutcome]
+
+
+# ---------------------------------------------------------------- run plan
+PLAN = "run.yaml"  # the plan of a review run in its run folder (`RunPlan`)
+
+
+class PlannedGroup(_Strict):
+    """A group of the plan: its folder name and its work keys in group order."""
+
+    name: str
+    works: list[str]
+
+
+class RunPlan(_Strict):
+    """Content of `run.yaml`: the project folder name, the group size asked for, the groups and the models of the run."""
+
+    project: str
+    group_size: int
+    groups: list[PlannedGroup]
+    models: Models
+
+
+def canonical_json(value: object) -> str:
+    """Return the canonical JSON text of a value (sorted keys, no spaces, characters kept), equal only for equal JSON: `true` is not `1`."""
+    return json.dumps(to_jsonable_python(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def candidate_ref(run: str, group: str, owner: str, item: str, candidate: Candidate) -> str:
+    """Return the sha256 hex of the canonical JSON of run, group, owner, item id and the whole candidate."""
+    payload = {"run": run, "group": group, "owner": owner, "item": item, "candidate": candidate.model_dump(mode="json")}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()

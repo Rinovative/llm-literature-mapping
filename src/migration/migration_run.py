@@ -1,9 +1,10 @@
 """Migration of one legacy literature project into a new project folder (docs/PLAN.md section 4.8).
 
 Responsibilities:
-  - Validate the migration config: settings, legacy page, PDF root, graph columns and the optional workbook, deck and
-    catalogue sections with their column roles
-  - Read the legacy sources, build the records from the page and merge the workbook, deck and catalogue readings
+  - Validate the migration config: settings, legacy page, PDF root, graph columns and the optional workbook (with its
+    tier and further physics labels), deck and catalogue sections with their column roles
+  - Read the legacy sources, build the records from the page, merge the workbook, deck and catalogue readings and
+    resolve last the alternatives the migration rules decide (`migration_rules.resolve`)
   - Write the project folder with its contradiction report and PDF source list, prove it with `load_project` and
     publish it under a new path
 
@@ -51,6 +52,7 @@ from . import migration_merge as merge
 from . import migration_page as page
 from . import migration_records as records
 from . import migration_report as report
+from . import migration_rules as rules
 from . import migration_workbook as workbook
 
 _TSV_HEADER = ("key", "pdf_name", "legacy_path", "sha256")
@@ -109,13 +111,19 @@ def _roles(columns: dict[str, str], header: list[str], roles: type[merge.Workboo
 
 
 class WorkbookSection(_Section):
-    """The implementation sheet of the legacy workbook: header in column order, the column of each role, tier labels."""
+    """The implementation sheet of the legacy workbook: header in column order, the column of each role, tier labels.
+
+    `physics_labels` maps further physics labels of the sheet to taxonomy physics codes, an empty list dropping the
+    label; `migration_merge.merge_workbook` refuses a taxonomy label, a code outside the taxonomy and two labels that are
+    equal after whitespace collapse.
+    """
 
     path: _ConfigFile
     sheet: str
     header: list[_Label]
     columns: dict[str, str]
     tiers: dict[str, str]
+    physics_labels: dict[_Label, list[str]] = {}
 
     @model_validator(mode="after")
     def _check_roles(self) -> Self:
@@ -206,19 +214,22 @@ def _opening(path: Path) -> Iterator[None]:
 
 
 def migrate(config: MigrationConfig) -> records.MigratedProject:
-    """Read the legacy sources of the config, build the records from the page and merge the configured readings.
+    """Read the legacy sources of the config, build the records from the page, merge the configured readings and apply the rules.
 
     Raises
     ------
     ValueError
-        If a source violates its reader's contract or a workbook or deck cannot be opened as one; the message names the file.
+        If a source violates its reader's contract or a workbook or deck cannot be opened as one (the message names the
+        file), or `workbook.physics_labels` names a taxonomy label or a code outside the taxonomy or two labels that are
+        equal after whitespace collapse.
 
     """
     project = records.build_project(page.read_legacy_page(config.page), config.settings, graph_columns=config.graph_columns, pdf_root=config.pdf_root)
     if (sheet := config.workbook) is not None:
         with _opening(sheet.path):
             rows = workbook.read_sheet(sheet.path, sheet.sheet, sheet.header)
-        project = merge.merge_workbook(project, rows, merge.WorkbookColumns(**sheet.columns), sheet=sheet.sheet, tiers=sheet.tiers)
+        columns = merge.WorkbookColumns(**sheet.columns)
+        project = merge.merge_workbook(project, rows, columns, sheet=sheet.sheet, tiers=sheet.tiers, physics_labels=sheet.physics_labels)
     if (slides := config.deck) is not None:
         with _opening(slides.path):
             entries = deck.read_deck_entries(slides.path, [tuple(labels) for labels in slides.columns.values()])
@@ -227,7 +238,7 @@ def migrate(config: MigrationConfig) -> records.MigratedProject:
         with _opening(catalogue.path):
             rows = workbook.read_sheet(catalogue.path, catalogue.sheet, catalogue.header)
         project = merge.merge_catalogue(project, rows, merge.CatalogueColumns(**catalogue.columns), sheet=catalogue.sheet)
-    return project
+    return rules.resolve(project)
 
 
 def _pdf_sources(project: records.MigratedProject, pdf_root: Path) -> str:

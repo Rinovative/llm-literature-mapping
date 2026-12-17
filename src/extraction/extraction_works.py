@@ -50,6 +50,7 @@ from src import common, evidence
 from src.project import project_ids
 from src.project import project_schema as schema
 from src.project import project_store as store
+from src.review import review_model
 
 from . import extraction_inputs as inputs
 
@@ -77,50 +78,6 @@ _Text = Annotated[str, StringConstraints(pattern=r"\S")]  # holds more than whit
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-
-class TierEntry(_Strict):
-    """A tier of the project."""
-
-    key: str
-    label: str
-    description: str
-
-
-class ClusterEntry(_Strict):
-    """A topic cluster."""
-
-    key: str
-    label: str
-
-
-class BlockEntry(_Strict):
-    """A building block."""
-
-    id: str
-    name: str
-    description: str
-
-
-class MatrixEntry(_Strict):
-    """The project matrix: its label, columns and codes."""
-
-    label: str
-    columns: list[schema.MatrixColumn]
-    codes: list[schema.MatrixCode]
-
-
-class Vocabulary(_Strict):
-    """The values an answer may use; `method_tags` are the method families, `roles` the relation roles with their meaning."""
-
-    tiers: list[TierEntry]
-    clusters: list[ClusterEntry]
-    questions: list[schema.GuidingQuestion]
-    blocks: list[BlockEntry]
-    physics: list[schema.CodeLabel]
-    method_tags: list[schema.CodeLabel]
-    matrix: MatrixEntry | None
-    roles: dict[str, str]
 
 
 class Candidate(_Strict):
@@ -153,7 +110,7 @@ class ExtractionTask(_Strict):
     project: str
     inclusion_criteria: list[str]
     language: str
-    vocabulary: Vocabulary
+    vocabulary: review_model.Vocabulary
     works: list[TaskWork]
 
 
@@ -285,7 +242,7 @@ class _Work:
     """What the checks of one work's answer need."""
 
     key: str
-    vocabulary: Vocabulary
+    vocabulary: review_model.Vocabulary
     core: Mapping[str, bool]  # by tier key
     candidates: frozenset[str]
     pdf: str
@@ -309,21 +266,6 @@ def _judgements(work: schema.Work) -> list[str]:
         *(f"relations[{relation.id}]" for relation in work.relations if not _openalex_cites(relation)),
         *(f"classification.{name}" for name in ("tier", "cluster", "also_clusters", "method_tags") if getattr(classification, name)),
     ]
-
-
-def _vocabulary(loaded: store.Project) -> Vocabulary:
-    """Return the vocabulary of the project."""
-    taxonomy, matrix = loaded.taxonomy, loaded.settings.matrix
-    return Vocabulary(
-        tiers=[TierEntry(key=tier.key, label=tier.label, description=tier.description) for tier in loaded.settings.tiers],
-        clusters=[ClusterEntry(key=cluster.key, label=cluster.label) for cluster in taxonomy.topic_clusters],
-        questions=list(taxonomy.guiding_questions),
-        blocks=[BlockEntry(id=block.id, name=block.name, description=block.description) for block in taxonomy.building_blocks],
-        physics=list(taxonomy.physics),
-        method_tags=list(taxonomy.method_families),
-        matrix=None if matrix is None else MatrixEntry(label=matrix.label, columns=list(matrix.columns), codes=list(matrix.codes)),
-        roles=dict(ROLES),
-    )
 
 
 def _batch(project: Path, loaded: store.Project, keys: Sequence[str], cache: Path) -> tuple[ExtractionTask, dict[str, tuple[str, tuple[str, ...]]]]:
@@ -368,7 +310,7 @@ def _batch(project: Path, loaded: store.Project, keys: Sequence[str], cache: Pat
         project=settings.title,
         inclusion_criteria=list(settings.inclusion_criteria),
         language=settings.language,
-        vocabulary=_vocabulary(loaded),
+        vocabulary=review_model.vocabulary(loaded, ROLES),
         works=entries,
     )
     return task, texts

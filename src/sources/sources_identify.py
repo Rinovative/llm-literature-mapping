@@ -10,7 +10,8 @@ Responsibilities:
     only report where the source differs
   - Add a `cites` relation for every work of the run in the OpenAlex reference list that has no relation from the work yet
   - Check that the first two pages of the filed PDF name the identified title and an author, and report a declared PDF
-    that is not filed
+    that is not filed; the check is `pdf_identity` on the record's metadata (public, the review's scope uses it), run here
+    on the record as the found work identifies it
   - Publish `<project>/reports/identify.md` with the counts and the problems of the run
 
 Design principles:
@@ -244,9 +245,9 @@ def _title_block(texts: Sequence[str]) -> str:
     return head if abstract else texts[0][:_TITLE_BLOCK]
 
 
-def _title_score(found: openalex.SourceWork, text: str) -> float:
-    """Return the `partial_ratio` of the found work's cleaned and normalised title against the normalised text."""
-    return fuzz.partial_ratio(_norm(typography.clean_title(found.title or "")), _norm(text))  # markup is no title text
+def _title_score(title: str, text: str) -> float:
+    """Return the `partial_ratio` of the cleaned and normalised title against the normalised text."""
+    return fuzz.partial_ratio(_norm(typography.clean_title(title)), _norm(text))  # markup is no title text
 
 
 def _by_doi(client: http.JsonClient, doi: str) -> openalex.SourceWork | None:
@@ -281,7 +282,7 @@ def _identify(client: http.JsonClient, work: schema.Work, texts: Sequence[str] |
     rejected = None
     if pdf_doi and texts:
         found = _by_doi(client, pdf_doi)
-        if found is not None and _title_score(found, _title_block(texts)) >= PDF_TITLE_SIMILARITY:
+        if found is not None and _title_score(found.title or "", _title_block(texts)) >= PDF_TITLE_SIMILARITY:
             found, reason = _own_doi(client, found, pdf_doi)
             return WorkResult(work.key, "pdf_doi", found, reason)
         rejected = (pdf_doi, _PDF_DOI_REJECTED if found else _PDF_DOI_UNKNOWN)
@@ -329,26 +330,43 @@ def _surnames(names: Sequence[str]) -> list[str]:
     return [_norm(name).split()[-1] for name in names if _norm(name)]
 
 
-def _check_pdf(work: schema.Work, texts: Sequence[str] | None, found: openalex.SourceWork | None) -> PdfCheck | None:
-    """Compare the first PDF pages with the identified title and authors; a declared PDF that is not filed is `missing`."""
-    if texts is None:
-        return PdfCheck("missing", f"declared PDF missing: pdfs/{work.metadata.pdf.name}") if work.metadata.pdf else None
-    if found is None:
+def pdf_identity(work: schema.Work, texts: Sequence[str]) -> PdfCheck:
+    """Return the PDF identity check of a work's filed PDF against the record's title and authors.
+
+    Only the first `TEXT_PAGES` of the given page texts count, whatever pages are given, so a title in a bibliography
+    never matches. A work without `identified_from` is `not_identified`; otherwise the check is `no_text` for pages without
+    text, `match` when the record's cleaned title reaches `PDF_TITLE_SIMILARITY` and one author surname stands in the text,
+    else `mismatch` with both sides in `detail`.
+    """
+    metadata = work.metadata
+    if metadata.identified_from is None:
         return PdfCheck("not_identified", "")
-    text = _norm(" ".join(texts))
+    joined = " ".join(texts[:TEXT_PAGES])
+    text = _norm(joined)
     if not text:
         return PdfCheck("no_text", "")
-    score = _title_score(found, text)
-    surnames = _surnames(found.authors)
+    score = _title_score(metadata.title, joined)  # the raw text: normalising twice may compose a lowered letter with its mark
+    surnames = _surnames(metadata.authors)
     # bounded by non-letters only: an affiliation mark sticks to the name in the PDF text ("hernández1")
     named = [surname for surname in surnames if re.search(rf"(?<![^\W\d_]){re.escape(surname)}(?![^\W\d_])", text)]
     if score >= PDF_TITLE_SIMILARITY and named:
         return PdfCheck("match", "")
     detail = (
-        f"title similarity {score:.0f}, {len(named)} of {len(surnames)} author surnames found; identified {found.title!r} by "
-        f"{', '.join(found.authors) or 'no authors'}; PDF text starts {text[:_TEXT_HEAD]!r}"
+        f"title similarity {score:.0f}, {len(named)} of {len(surnames)} author surnames found; identified {metadata.title!r} by "
+        f"{', '.join(metadata.authors) or 'no authors'}; PDF text starts {text[:_TEXT_HEAD]!r}"
     )
     return PdfCheck("mismatch", detail)
+
+
+def _check_pdf(work: schema.Work, texts: Sequence[str] | None, found: openalex.SourceWork | None) -> PdfCheck | None:
+    """Return `pdf_identity` of the work as the found work identifies it; a declared PDF that is not filed is `missing`."""
+    if texts is None:
+        return PdfCheck("missing", f"declared PDF missing: pdfs/{work.metadata.pdf.name}") if work.metadata.pdf else None
+    if found is None:
+        return PdfCheck("not_identified", "")
+    source = schema.SourceRef(artifact=found.source, ref=found.id or found.doi or "")
+    identified = work.metadata.model_copy(update={"title": found.title or "", "authors": list(found.authors), "identified_from": source})
+    return pdf_identity(work.model_copy(update={"metadata": identified}), texts)
 
 
 def _identity_gap(work: schema.Work, route: Route | None, found: openalex.SourceWork, pdf: PdfCheck | None) -> str:

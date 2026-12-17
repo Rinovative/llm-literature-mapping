@@ -6,6 +6,7 @@ Responsibilities:
   - Hash each legacy PDF a work names under the PDF root and list works without PDF and missing, shared and unnamed PDFs
   - Keep every legacy reading the model cannot hold as a canonical value as an `Alternative` or a `MigrationIssue`, and
     every legacy value it has no field for verbatim in `unmapped`
+  - Return the settings with their claim slots extended by every slot a legacy work fills, so the review sees each claim
 
 Design principles:
   - Every legacy value outside the exclusions below lands in a record field, an alternative, an issue or `unmapped` (a
@@ -685,7 +686,8 @@ def build_project(page: LegacyPage, settings: schema.ProjectSettings, *, graph_c
     page : LegacyPage
         Parsed legacy page.
     settings : schema.ProjectSettings
-        Settings of the project, returned with the records.
+        Settings of the project, returned with the records; its `claims` gain every further claim slot a legacy work fills,
+        in `Claims` field order after the given ones, so every filled claim is a review item.
     graph_columns : Mapping[str, str]
         Each key of `papers[].conservation` to a matrix column key of the settings. The keys must map onto distinct
         columns of the settings matrix, as the migration config validates; this function does not check that again.
@@ -711,8 +713,10 @@ def build_project(page: LegacyPage, settings: schema.ProjectSettings, *, graph_c
     works = {(work := mapper.work(paper)).key: work for paper in mapper.data["papers"]}
     mapper.stray_pdfs()
     resources = mapper.resources()
+    held = {name for work in works.values() for name in schema.Claims.model_fields if getattr(work.claims, name) is not None}
+    filled = [name for name in schema.Claims.model_fields if name in held and name not in settings.claims]
     return MigratedProject(
-        settings=settings,
+        settings=schema.ProjectSettings.model_validate(settings.model_dump(mode="json") | {"claims": [*settings.claims, *filled]}),
         taxonomy=taxonomy,
         works=MappingProxyType(works),
         resources=MappingProxyType(resources),

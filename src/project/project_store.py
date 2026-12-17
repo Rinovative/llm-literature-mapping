@@ -2,8 +2,9 @@
 
 Responsibilities:
   - Read `project.yaml`, the seven taxonomy files, `works/` and `resources/` through a safe YAML loader and the schema models
-  - Read any YAML file with that loader and refuse its repeated keys (`read_yaml`, public for other YAML inputs)
-  - Check the references between the files and refuse the folder with one error that lists every violation
+  - Read any YAML file or text with that loader and refuse its repeated keys (`read_yaml`, `parse_yaml`, public for other YAML inputs)
+  - Check the references between the files and refuse the folder with one error that lists every violation; the same
+    checks on records in memory (`validate_records`), for a producer that validates a composed project before writing it
   - Dump a record as deterministic YAML and replace its file atomically
 
 Design principles:
@@ -162,22 +163,20 @@ def _repeated_keys(root: Node | None) -> list[str]:
     return [message for _, message in sorted(found)]
 
 
-def read_yaml(path: Path) -> object:
-    """Return the content of a YAML file read with the store's safe loader, which merges no mappings.
+def parse_yaml(text: str) -> object:
+    """Return the content of a YAML text read with the store's safe loader, which merges no mappings.
 
     The repeated keys are found in the composed document before its construction, so a constructor error cannot hide one.
 
     Raises
     ------
     ValueError
-        If a mapping repeats a key: one line per repeated key with its line, after the file's constructor error if it has one.
+        If a mapping repeats a key: one line per repeated key with its line, after the text's constructor error if it has one.
     yaml.YAMLError
-        If the file is no YAML document or a value cannot be constructed (a merge key `<<` included) and no key repeats.
-    OSError, UnicodeDecodeError
-        If the file cannot be read as UTF-8 text.
+        If the text is no YAML document or a value cannot be constructed (a merge key `<<` included) and no key repeats.
 
     """
-    loader = _Loader(path.read_text(encoding="utf-8"))
+    loader = _Loader(text)
     try:
         node = loader.get_single_node()
         repeated = _repeated_keys(node)
@@ -192,6 +191,20 @@ def read_yaml(path: Path) -> object:
     if repeated:
         raise ValueError("\n".join(repeated))
     return data
+
+
+def read_yaml(path: Path) -> object:
+    """Return the content of a YAML file, its UTF-8 text read with `parse_yaml`.
+
+    Raises
+    ------
+    ValueError, yaml.YAMLError
+        As `parse_yaml`: a repeated key, no YAML document or a value that cannot be constructed.
+    OSError, UnicodeDecodeError
+        If the file cannot be read as UTF-8 text.
+
+    """
+    return parse_yaml(path.read_text(encoding="utf-8"))
 
 
 def _read[T](path: Path, adapter: TypeAdapter[T], errors: list[str], folder: Path) -> T | None:
@@ -434,6 +447,36 @@ def _invalid(folder: Path, errors: Sequence[str], skipped: Sequence[str]) -> Val
     if skipped:
         lines.append(f"Skipped because their data did not load: references to {', '.join(skipped)}")
     return ValueError("\n".join(lines))
+
+
+def validate_records(
+    settings: schema.ProjectSettings,
+    taxonomy: Taxonomy,
+    works: Mapping[str, schema.Work],
+    resources: Mapping[str, schema.Resource],
+) -> None:
+    """Check the references between loaded records, the cross-file checks of `load_project`, without reading a file.
+
+    Parameters
+    ----------
+    settings, taxonomy : schema.ProjectSettings, Taxonomy
+        The project settings and taxonomy.
+    works, resources : Mapping[str, schema.Work], Mapping[str, schema.Resource]
+        The records by the name of their file (`<name>.yaml`), as a project folder would hold them.
+
+    Raises
+    ------
+    ValueError
+        If a key differs from its file name or repeats, an id repeats, or a reference does not resolve; the message lists
+        every violation with file and field.
+
+    """
+    errors = [f"works/{name}.yaml: key {work.key!r} differs from the file name" for name, work in works.items() if work.key != name]
+    errors += [f"resources/{name}.yaml: key {record.key!r} differs from the file name" for name, record in resources.items() if record.key != name]
+    errors += _check_references(settings, taxonomy, (), works, resources)[0]
+    if errors:
+        lines = ["Invalid project records:", *(f"- {error}" for error in errors)]
+        raise ValueError("\n".join(lines))
 
 
 def load_project(folder: Path) -> Project:

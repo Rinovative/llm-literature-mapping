@@ -11,9 +11,10 @@ Provides:
 - outputs: rendered outputs of a literature project: the revised legacy literature-network page with the project's
   records, and the xlsx workbook (docs/PLAN.md sections 4.6, 4.11)
 - project: data model, store and keys of a literature project (docs/PLAN.md sections 4.2, 4.4 and D6)
+- review: manifests, the gate and the materialization of the review of every item against the PDFs
 - sources: OpenAlex and Crossref lookups and the identification of works (docs/PLAN.md section 4.3)
 """
 
-from . import common, evidence, extraction, layout, migration, outputs, project, sources
+from . import common, evidence, extraction, layout, migration, outputs, project, review, sources
 
-__all__ = ["common", "evidence", "extraction", "layout", "migration", "outputs", "project", "sources"]
+__all__ = ["common", "evidence", "extraction", "layout", "migration", "outputs", "project", "review", "sources"]

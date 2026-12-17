@@ -2,7 +2,9 @@
 
 Responsibilities:
   - Check each workbook branch (equal and differing text, values over empty page fields with their sources, physics
-    labels with an unknown one, block added or kept as alternative, place, page and an uncaptioned page link, tier,
+    labels with an unknown one, further labels mapped to codes or dropped with their own issue and the refusal of a
+    taxonomy label, an unknown code or two labels equal after whitespace collapse among them, block added or kept as
+    alternative, place, page and an uncaptioned page link, tier,
     links (a resolver url compared by its DOI whatever its host form, percent escapes, query and fragment, with ASCII
     letters case-folded; a resolver url without a DOI and a target spelled like a DOI compared as written; another url
     case-sensitively, a link over an empty page list as value with the empty reading as alternative, repeated urls added once,
@@ -11,10 +13,13 @@ Responsibilities:
     and title and left unmatched without a title, the join to a work's only implementation under another name, a row
     without implementation content joined by its work with its name and block listed as unmapped, unmatched and
     heading rows with every cell in their issue, one issue per row)
+  - Check that the migration rules leave a filled blank page statement whose locator names a page and place for the
+    review, while they resolve the empty page physics reading the same row leaves
   - Check each deck branch (canonical cells from the table entry, specific label stored, differing and unrated page
     cells, unknown code, differing detail slide, specific labels that differ from the work's as alternatives, table
     entries assigned one to one by title, a table title that differs by case as alternative, entries without work,
-    work without entry, one issue per unresolved detail slide with its cells)
+    work without entry, one issue per unresolved detail slide with its cells, the readings of an ambiguous detail slide
+    on every candidate as noted alternatives with the canonical cells unchanged)
   - Check that equal readings of distinct rows or slides stay separate alternatives
   - Check each catalogue branch (slug collision, price amount versus status, currency from the number format, reference
     matched by label or short form, a short form narrowed to one work by a method name (also multiword, never one the short
@@ -45,6 +50,7 @@ import pytest
 
 from src.migration import migration_merge as merge
 from src.migration import migration_records as records
+from src.migration import migration_rules as rules
 from src.migration.migration_deck import DeckEntry
 from src.migration.migration_workbook import SheetCell, SheetRow
 from src.project import project_schema as schema
@@ -234,6 +240,13 @@ def test_workbook_fills_empty_page_texts(project: records.MigratedProject) -> No
     assert alternatives["implementations[B2].physics"][0].source == _graph("ideas/B2")  # later empty-page readings still cite the graph
 
 
+def test_rules_leave_a_filled_blank_page_statement_with_page_and_place_for_the_review(project: records.MigratedProject) -> None:
+    result = rules.resolve(_workbook(project, _w2(8, how="Filled how", physics="Grain")))
+    blank = project.works[W2].implementations[0].how  # blank text, its locator on page 3, Sec. 2: evidence the filled statement lacks
+    assert [(a.field, a.value) for a in result.works[W2].alternatives] == [("implementations[B2].how", blank.model_dump())]
+    assert [entry.field for entry in result.works[W2].audit] == ["implementations[B2].physics"]  # the empty page physics is resolved
+
+
 def test_workbook_physics_labels(project: records.MigratedProject) -> None:
     result = _workbook(project, _w1(7, physics="Grain"), _w2(8, physics="Fluid · Unknown"))
     assert result.works[W1].implementations[0].physics == ["F"]
@@ -242,6 +255,30 @@ def test_workbook_physics_labels(project: records.MigratedProject) -> None:
     assert _alternatives(result, W2)["implementations[B2].physics"][0].value == []
     assert _kinds(result) == ["unknown-label"]
     assert "Unknown" in result.issues[0].detail
+
+
+def test_workbook_further_physics_labels_map_or_drop(project: records.MigratedProject) -> None:
+    labels = {"Fluids  and grains": ["G", "F"], "Context": []}
+    rows = [_w2(8, physics="Fluids and grains · Context · Unknown")]
+    result = merge.merge_workbook(project, rows, COLUMNS, sheet="Sheet", tiers=TIERS, physics_labels=labels)
+    assert result.works[W2].implementations[0].physics == ["G", "F"]
+    assert [(issue.kind, "'Context'" in issue.detail, "'Unknown'" in issue.detail) for issue in result.issues] == [
+        ("dropped-label", True, False),
+        ("unknown-label", False, True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("labels", "reason"),
+    [
+        ({"Fluid ": ["G"]}, "'Fluid ' is a taxonomy physics label"),
+        ({"Water": ["F", "W"]}, r"outside the taxonomy: \['W'\]"),
+        ({"New label": ["F"], "New  label": ["G"]}, "'New  label' and 'New label' are one label after whitespace collapse"),
+    ],
+)
+def test_further_physics_labels_are_refused(project: records.MigratedProject, labels: dict[str, list[str]], reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        merge.merge_workbook(project, [], COLUMNS, sheet="Sheet", tiers=TIERS, physics_labels=labels)
 
 
 def test_workbook_blocks(project: records.MigratedProject) -> None:
@@ -479,19 +516,35 @@ def test_deck_detail_entries_and_missing_work_entry(project: records.MigratedPro
     entries = [
         _entry("detail", "Beta (2021)", {"Alpha": "Y", "Beta": "X"}, printed=None),
         _entry("detail", "Alpha (2020)", {"Alpha": "Y", "Beta": "Y"}),
-        replace(_entry("detail", "Alpha (2020)", {"Alpha": "?", "Beta": "Y"}), ordinal=11),
+        replace(_entry("detail", "Alpha (2020)", {"Alpha": "?", "Beta specific": "Y"}), ordinal=11),
         _entry("detail", "Nobody (2019)", {"Alpha": "Y", "Beta": "Y"}),
     ]
     result = merge.merge_deck(project, entries, DECK_COLUMNS)
     (detail,) = _alternatives(result, W2)["matrix.cells.alpha"]
-    assert (detail.value, detail.source) == ("Y", schema.SourceRef(artifact="deck", ref="slide ordinal 10"))
+    assert (detail.value, detail.source, detail.note) == ("Y", schema.SourceRef(artifact="deck", ref="slide ordinal 10"), None)
     assert "matrix.cells.beta" not in _alternatives(result, W2)
-    assert result.works[W1] == project.works[W1]
     kinds = ["deck-detail-ambiguous", "deck-detail-ambiguous", "deck-entry-missing", "deck-entry-missing", "deck-entry-without-work"]
     assert sorted(_kinds(result)) == kinds
     ambiguous = [issue for issue in result.issues if issue.kind == "deck-detail-ambiguous"]  # one per slide, with its cells
     assert [issue.subject for issue in ambiguous] == ["slide 5 (ordinal 10)", "slide 5 (ordinal 11)"]
-    assert str({"Alpha": "?", "Beta": "Y"}) in ambiguous[1].detail
+    assert str({"Alpha": "?", "Beta specific": "Y"}) in ambiguous[1].detail
+    # the ambiguous slides' readings go to both candidates as alternatives, never as values, each naming slide and candidates
+    assert (result.works[W1].matrix, result.works[W3].matrix.labels) == (project.works[W1].matrix, {})
+    assert result.works[W3].matrix.cells == {"alpha": None, "beta": None}  # W3 had no cells: the unrated reading the paths need
+    readings = {
+        W1: [("matrix.cells.alpha", "Y", 10), ("matrix.cells.alpha", "?", 11), ("matrix.labels", {"beta": "Beta specific"}, 11)],
+        W3: [
+            ("matrix.cells.alpha", "Y", 10),
+            ("matrix.cells.beta", "Y", 10),
+            ("matrix.cells.alpha", "?", 11),
+            ("matrix.cells.beta", "Y", 11),
+            ("matrix.labels", {"beta": "Beta specific"}, 11),
+        ],
+    }
+    for key, expected in readings.items():
+        found = [(a.field, a.value, a.source.ref, a.note) for a in result.works[key].alternatives]
+        notes = [f"slide 5 (ordinal {n}) names the works {W1}, {W3}; its owner is open" for *_, n in expected]
+        assert found == [(field, value, f"slide 5 (ordinal {n})", note) for (field, value, n), note in zip(expected, notes, strict=True)]
 
 
 @pytest.mark.parametrize(

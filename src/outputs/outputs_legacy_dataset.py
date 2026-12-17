@@ -4,14 +4,20 @@ Responsibilities:
   - Build the page's `dataset` object, the semantic parts of `clusterAtlas` (`of`, `also`, group `key`, `label`, `short`,
     `size`), the `paperWebAccess` constant and the matrix legend from the records of a project
   - Map matrix cells back to the page's conservation keys through the inverted `graph_columns` of the migration config
-  - Mark every shown statement, relation and resource text that is not verified with the marker of the project language (D2)
+  - Mark every shown statement, relation and resource text whose item the review has not checked against the current PDF
+    (`outputs_checks.checked`) with the marker of the project language (D2)
   - Derive the matrix legend (`derive_legend`) and the relations of each relation table in legacy order
-    (`legacy_relations`), and name the tables the renderer walks in array order with their row identity (`row_key`)
+    (`legacy_relations`), name the tables the renderer walks in array order with their row identity (`row_key`) and
+    write a link as the page does (`link_row`)
 
 Design principles:
   - The records are the source; the legacy sidecar (`reports/legacy_unmapped.json`) supplies only what no record holds:
     date keys, guide groups, method branches and paths, the non-work entries of `clusterAtlas.of` and `.also` and the
     resource and connection sources; a sidecar entry the projection does not consume is refused
+  - A reviewed project keeps every legacy row in place: a relation without legacy position, or whose legacy kind no
+    longer fits its role, follows the legacy rows of its table, and several application evidences of a work join into
+    the page's one note; a work without sidecar date key is refused, as the bridge cannot place a new work (new works
+    reach the graph with P3)
   - The component labels of an inheritance row come from `relation.legacy`, a resource or connection source outside
     the sidecar from the record's `origin_url`; alternatives are never read
   - PDF targets point to the filed PDF under `pdf_base`, a path relative to the output page; an implementation without
@@ -25,14 +31,21 @@ This module does NOT:
   - Serve projects that were not migrated from a legacy page: the sidecar and the legacy ids are required
 
 Notes:
-  Statements that carry the D2 marker: implementation `how` and `transfer`, the claims in `paperLabels`, `matrix.scope`
-  in `conservationScope` and the application-evidence description in `drumEvidence` (verified when every locator is).
-  Relation texts the renderer shows carry it by the status of `relation.citing`: `edges[].d`, `additionalPaperRoles[].d`
-  (evidence of a paper pair), `inheritance[].detail` (a transfer record) and `componentUses[].how` (evidence and work views).
-  Resource texts carry it by their locator: `resources[].workReason` by `described_by.locator`, `resources[].connections[].reason`
-  by the locator of its work link. `componentHierarchy[].d` stays unmarked: a taxonomy description without locator, not a
-  statement about a paper.
-  Relation rows keep the legacy order by `legacy.index`; only `edges` rows write it back as `idx`.
+  The D2 marker by the item path whose check decides (`outputs_checks.checked`): implementation `how` and `transfer` by
+  `implementations[<legacy_id>]`, the claims in `paperLabels` by `claims.<name>`, `conservationScope` by `matrix.scope`,
+  the description in `drumEvidence` by `application_evidence[<id>]`. Relation texts the renderer shows by
+  `relations[<id>]`: `edges[].d`, `additionalPaperRoles[].d` (evidence of a paper pair), `inheritance[].detail` (a
+  transfer record) and `componentUses[].how` (evidence and work views). Resource texts by the resource's item,
+  `resources[].workReason` by `described_by` and `resources[].connections[].reason` by `work_links[<id>]` of its link.
+  `componentHierarchy[].d` stays unmarked: a taxonomy description without locator, not a statement about a paper.
+  Relation rows keep the legacy order by `legacy.index`; only `edges` rows write it back as `idx`. A relation keeps
+  its legacy kind and position only where the kind fits its role: `component_use` for role `uses_block` (a block
+  target), any other kind for another role (a work target). A fitting `legacy` without `index` keeps its kind; a
+  relation without `legacy` or whose kind no longer fits is a `component_use` for role `uses_block` and an `edge`
+  otherwise. Rows without legacy position follow the legacy rows of their table by relation id number (project work
+  order on a tie), an `edges` row without `idx`.
+  Several application evidences give one note: their distinct roles joined by ` / `, their descriptions (each marked by
+  its own check) joined by ` | `, their pages in entry order without repeats; one evidence gives its own values.
   Combined codes (`B+M`) get their own legend entry, because the page's renderer is not changed: the page makes one
   filter checkbox per legend entry and matches a cell exactly, so the checkbox of `B` does not match a `B+M` cell.
   This limitation stays until P3's HTML generator replaces this bridge.
@@ -48,11 +61,12 @@ from typing import Any
 from src.project import project_schema as schema
 from src.project import project_store as store
 
+from . import outputs_checks as checks
+
 EMPTY_CELL = "keine Angabe"  # the page's reading of a matrix cell without code; the legend keeps the template's label
 PDF_LABEL = "Original-PDF"  # label of a PDF target, as the page writes it
 WEB_LABEL = "Publikationsseite"  # label of a web target, as the page writes it
 MARKERS: Mapping[str, str] = MappingProxyType({"de": " [ungeprüft]", "en": " [unverified]"})  # D2 marker by project language
-VERIFIED = frozenset({"verified", "verified_normalized"})  # locator statuses whose text carries no D2 marker
 ORDERED_TABLES = ("papers", "ideas", "resources", "guides", "methodGroups", "componentHierarchy")  # walked in array order
 CLAIMS: Mapping[str, str] = MappingProxyType(  # Claims field -> paperLabels field
     {name: name for name in ("result", "limit", "use", "setup", "hardware", "release", "role", "takeaway")} | {"deck_use": "deckUse"},
@@ -94,12 +108,17 @@ class PagePayloads:
     legend: Mapping[str, str]
 
 
-def _link(link: schema.Link) -> dict[str, Any]:
-    return {"label": link.label, "url": link.url} | ({"kind": link.kind} if link.kind is not None else {})
-
-
 def _anchor(locator: schema.Locator) -> dict[str, Any]:
     return {"pg": locator.page, "label": locator.place or ""}
+
+
+def _position(relation: schema.Relation) -> tuple[schema.LegacyEdgeKind, int | None]:
+    """Return the legacy kind and index of a relation's row (module notes): its legacy ones where the kind fits its role, else its role's kind."""
+    kind: schema.LegacyEdgeKind = "component_use" if relation.role == "uses_block" else "edge"
+    legacy = relation.legacy
+    if legacy is not None and (legacy.kind == "component_use") == (kind == "component_use"):
+        return legacy.kind, legacy.index
+    return kind, None
 
 
 class _Sidecar:
@@ -130,22 +149,29 @@ class _Sidecar:
 
 
 class _Projector:
-    """State of one projection: the project, the sidecar, the inverted columns and the legacy ids."""
+    """State of one projection: the project, the sidecar, the inverted columns, the legacy ids and the current bindings."""
 
-    def __init__(self, project: store.Project, sidecar: Mapping[str, Any], graph_columns: Mapping[str, str], pdf_base: str) -> None:
-        self.project, self.sidecar, self.pdf_base = project, _Sidecar(sidecar), pdf_base
+    def __init__(
+        self,
+        project: store.Project,
+        sidecar: Mapping[str, Any],
+        graph_columns: Mapping[str, str],
+        pdf_base: str,
+        bindings: Mapping[str, schema.EvidenceBinding],
+    ) -> None:
+        self.project, self.sidecar, self.pdf_base, self.bindings = project, _Sidecar(sidecar), pdf_base, bindings
         self.marker = MARKERS[project.settings.language]
         self.columns = {column: name for name, column in graph_columns.items()}  # matrix column -> page conservation key
         self.legacy = {key: work.legacy_id for key, work in project.works.items()}
         self.blocks = {block.id: block.name for block in project.taxonomy.building_blocks}
 
-    def mark(self, text: str, locator: schema.Locator) -> str:
-        """Return the text with the D2 marker unless its locator is verified."""
-        return text if locator.status in VERIFIED else text + self.marker
+    def mark(self, text: str, owner: schema.Work | schema.Resource, path: str) -> str:
+        """Return the text with the D2 marker unless the item at the path is checked against the current PDF."""
+        return text if checks.checked(self.bindings, owner, path) else text + self.marker
 
-    def text(self, statement: schema.Statement | None) -> str:
-        """Return the statement text, marked unless verified; an absent statement is empty."""
-        return "" if statement is None else self.mark(statement.text, statement.locator)
+    def text(self, statement: schema.Statement | None, owner: schema.Work, path: str) -> str:
+        """Return the statement text, marked unless its item is checked; an absent statement is empty."""
+        return "" if statement is None else self.mark(statement.text, owner, path)
 
     def pdf(self, work: schema.Work) -> str:
         return self.pdf_base + work.metadata.pdf.name if work.metadata.pdf else ""
@@ -154,6 +180,9 @@ class _Projector:
         metadata, classification, display, links = work.metadata, work.classification, work.display, work.links
         if unknown := sorted(set(work.matrix.cells) - set(self.columns)):
             msg = f"work {work.key}: matrix columns {unknown} have no conservation key in graph_columns"
+            raise ValueError(msg)
+        if (date := f"papers[{work.legacy_id}].dateKey") not in self.sidecar.entries:
+            msg = f"work {work.key}: the legacy sidecar holds no {date}, so the bridge cannot place it; new works reach the graph with P3"
             raise ValueError(msg)
         return {
             "id": work.legacy_id,
@@ -172,7 +201,7 @@ class _Projector:
             "shortMethod": classification.method_short or "",
             "tags": list(classification.method_tags),
             "publicationDate": metadata.publication_date or "",
-            "dateKey": self.sidecar.need(f"papers[{work.legacy_id}].dateKey"),
+            "dateKey": self.sidecar.get(date),
             "dateRank": display.date_rank,
         }
 
@@ -186,8 +215,8 @@ class _Projector:
             "additionalFamilies": list(item.additional_families),
             "question": item.question,
             "specificQuestion": item.specific_question or "",
-            "how": self.text(item.how),
-            "transfer": self.text(item.transfer),
+            "how": self.text(item.how, work, f"implementations[{item.legacy_id}]"),
+            "transfer": self.text(item.transfer, work, f"implementations[{item.legacy_id}]"),
             "task": item.task,
             "physics": list(item.physics),
             "transferPhysics": list(item.transfer_physics),
@@ -200,7 +229,7 @@ class _Projector:
         """Return the target of an implementation: its own, else the filed PDF, else the work's web page; none is refused."""
         metadata = work.metadata
         if item.target is not None:
-            return _link(item.target)
+            return link_row(item.target)
         if metadata.pdf is not None:
             return {"url": self.pdf(work), "kind": "pdf", "label": PDF_LABEL}
         if web := metadata.url or (f"https://doi.org/{metadata.doi}" if metadata.doi else None):
@@ -208,13 +237,13 @@ class _Projector:
         msg = f"work {work.key}: implementation {item.legacy_id} has no target, no filed PDF and no web link (url or doi)"
         raise ValueError(msg)
 
-    def edge(self, work: schema.Work, relation: schema.Relation, *, indexed: bool) -> dict[str, Any]:
+    def edge(self, work: schema.Work, relation: schema.Relation) -> dict[str, Any]:
         row: dict[str, Any] = {"f": self.legacy[relation.target], "to": work.legacy_id, "t": relation.role, "pg": relation.citing.page}
-        row |= {"d": self.mark(relation.detail, relation.citing), "citingAnchor": _anchor(relation.citing)}
+        row |= {"d": self.mark(relation.detail, work, f"relations[{relation.id}]"), "citingAnchor": _anchor(relation.citing)}
         if relation.cited is not None:
             row["sourceAnchor"] = _anchor(relation.cited)
-        if indexed and relation.legacy is not None:
-            row["idx"] = relation.legacy.index
+        if (position := _position(relation))[0] == "edge" and position[1] is not None:
+            row["idx"] = position[1]
         return row
 
     def inheritance(self, work: schema.Work, relation: schema.Relation) -> dict[str, Any]:
@@ -222,7 +251,8 @@ class _Projector:
         legacy, cited = relation.legacy or schema.RelationLegacy(kind="inheritance"), relation.cited
         row: dict[str, Any] = {"toIdea": legacy.to_implementation} if legacy.to_implementation else {"citing": work.legacy_id}
         row |= {"fromIdea": legacy.from_implementation} if legacy.from_implementation else {"cited": self.legacy[relation.target]}
-        row |= {"page": relation.citing.page, "detail": self.mark(relation.detail, relation.citing), "citingLabel": relation.citing.place or ""}
+        detail = self.mark(relation.detail, work, f"relations[{relation.id}]")
+        row |= {"page": relation.citing.page, "detail": detail, "citingLabel": relation.citing.place or ""}
         row |= {"sourcePage": cited.page if cited else None, "sourceLabel": (cited.place if cited else None) or ""}
         if legacy.from_label is not None or legacy.to_label is not None:
             row |= {"fromLabel": legacy.from_label, "toLabel": legacy.to_label}
@@ -232,9 +262,9 @@ class _Projector:
         if kind == "inheritance":
             return self.inheritance(work, relation)
         if kind == "component_use":
-            citing, block, how = relation.citing, self.blocks[relation.target], self.mark(relation.detail, relation.citing)
+            citing, block, how = relation.citing, self.blocks[relation.target], self.mark(relation.detail, work, f"relations[{relation.id}]")
             return {"paper": work.legacy_id, "group": block, "pg": citing.page, "label": citing.place or "", "how": how}
-        return self.edge(work, relation, indexed=kind == "edge")
+        return self.edge(work, relation)
 
     def relations(self) -> dict[str, list[dict[str, Any]]]:
         """Return the four relation tables in legacy order."""
@@ -246,17 +276,19 @@ class _Projector:
         path = f"resources[{legacy}]"
         kind = _RESOURCE_KINDS.get(resource.kind, resource.kind)
         row: dict[str, Any] = {"id": legacy, "resource": resource.name, "kind": kind, "description": resource.description}
-        row |= {"links": [_link(link) for link in resource.links], "provider": resource.provider or ""}
+        row |= {"links": [link_row(link) for link in resource.links], "provider": resource.provider or ""}
         optional = {"publisher": resource.publisher, "year": resource.year, "cite": resource.citation, "accessNote": resource.access_note}
         row |= {name: value for name, value in optional.items() if value is not None} | ({"tags": list(resource.tags)} if resource.tags else {})
         if (described := resource.described_by) is not None:
-            row |= {"work": self.legacy[described.work], "workReason": self.mark(described.reason, described.locator), "pg": described.locator.page}
+            reason = self.mark(described.reason, resource, "described_by")
+            row |= {"work": self.legacy[described.work], "workReason": reason, "pg": described.locator.page}
         if source := self.sidecar.get(f"{path}.source") or resource.origin_url:
             row["source"] = source
         connections = []
         for index, link in enumerate(resource.work_links):
             connection: dict[str, Any] = {"work": self.legacy[link.work], "type": _CONNECTION_TYPES[link.role]}
-            connection |= {"reason": self.mark(link.reason, link.locator)} | ({"pg": link.locator.page} if link.locator.page is not None else {})
+            connection["reason"] = self.mark(link.reason, resource, f"work_links[{link.id}]")
+            connection |= {"pg": link.locator.page} if link.locator.page is not None else {}
             if source := self.sidecar.get(f"{path}.connections[{index}].source") or link.origin_url:
                 connection["source"] = source
             connections.append(connection)
@@ -290,24 +322,23 @@ class _Projector:
         display = work.display
         row = {"title": display.title, "keywords": list(display.keywords), "specificTerms": list(display.specific_terms)}
         row |= {"displayKeywords": list(display.display_keywords), "description": display.description or ""}
-        row |= {name: self.text(getattr(work.claims, field)) for field, name in CLAIMS.items() if getattr(work.claims, field) is not None}
+        claims = {name: (getattr(work.claims, field), f"claims.{field}") for field, name in CLAIMS.items()}
+        row |= {name: self.text(statement, work, path) for name, (statement, path) in claims.items() if statement is not None}
         return row | ({"detailSlide": display.detail_slide} if display.detail_slide is not None else {})
 
     def evidence(self, work: schema.Work) -> dict[str, Any] | None:
-        """Return the drumEvidence entry of a work; the page holds at most one, so several are refused."""
-        if len(work.application_evidence) > 1:
-            msg = f"work {work.key}: the page holds one application evidence per work, the record has {len(work.application_evidence)}"
-            raise ValueError(msg)
-        if not work.application_evidence:
+        """Return the drumEvidence note of a work (module notes), each description marked by its own check; None without evidence."""
+        items = work.application_evidence
+        if not items:
             return None
-        item = work.application_evidence[0]
-        verified = bool(item.locators) and all(locator.status in VERIFIED for locator in item.locators)
-        description = item.description if verified else item.description + self.marker
-        return {"pages": [locator.page for locator in item.locators], "role": item.role, "description": description}
+        pages = [locator.page for item in items for locator in item.locators]
+        roles = " / ".join(dict.fromkeys(item.role for item in items))
+        descriptions = " | ".join(self.mark(item.description, work, f"application_evidence[{item.id}]") for item in items)
+        return {"pages": pages if len(items) == 1 else list(dict.fromkeys(pages)), "role": roles, "description": descriptions}
 
     def works(self) -> dict[str, Any]:
         works = list(self.project.works.values())
-        access = {work.legacy_id: [_link(link) for link in work.links.access] for work in works if work.links.access}
+        access = {work.legacy_id: [link_row(link) for link in work.links.access] for work in works if work.links.access}
         evidence = {work.legacy_id: entry for work in works if (entry := self.evidence(work)) is not None}
         return {
             "papers": [self.paper(work) for work in works],
@@ -319,10 +350,12 @@ class _Projector:
             },
             "resources": [self.resource(resource) for resource in self.project.resources.values()],
             "paperLabels": {work.legacy_id: self.labels(work) for work in works},
-            "conservationScope": {work.legacy_id: self.text(work.matrix.scope) for work in works if work.matrix.scope is not None},
+            "conservationScope": {
+                work.legacy_id: self.text(work.matrix.scope, work, "matrix.scope") for work in works if work.matrix.scope is not None
+            },
             "drumEvidence": evidence,
             "availability": {
-                work.legacy_id: {name: [_link(link) for link in getattr(work.links, name)] for name in ("code", "weights")}
+                work.legacy_id: {name: [link_row(link) for link in getattr(work.links, name)] for name in ("code", "weights")}
                 | {"note": work.links.note or ""}
                 for work in works
             },
@@ -341,27 +374,28 @@ class _Projector:
         return {"groups": groups, "of": cluster_of, "also": also}
 
 
+def link_row(link: schema.Link) -> dict[str, Any]:
+    """Return a link as the page writes it: label and url, and its kind where it has one."""
+    return {"label": link.label, "url": link.url} | ({"kind": link.kind} if link.kind is not None else {})
+
+
 def row_key(table: str, row: Mapping[str, Any]) -> str:
     """Return the identity of a row of an ordered table: its `id`, in `componentHierarchy` `<parent>><child>`."""
     return f"{row.get('b')}>{row.get('a')}" if table == "componentHierarchy" else str(row.get("id"))
 
 
 def legacy_relations(project: store.Project) -> dict[str, list[tuple[schema.Work, schema.Relation]]]:
-    """Return the relations of each legacy relation kind with their works, in table order (`legacy.index`).
+    """Return the relations of each legacy relation kind with their works, in table order (module notes).
 
-    Raises
-    ------
-    ValueError
-        If a relation has no legacy kind and index, so no row of the page.
-
+    The rows with a legacy position come first by `legacy.index`, then the rows without one by relation id number
+    (project work order on a tie).
     """
-    found: dict[str, list[tuple[int, schema.Work, schema.Relation]]] = {kind: [] for kind in RELATION_TABLES}
-    for work in project.works.values():
+    found: dict[str, list[tuple[tuple[int, int, int], schema.Work, schema.Relation]]] = {kind: [] for kind in RELATION_TABLES}
+    for position, work in enumerate(project.works.values()):
         for relation in work.relations:
-            if relation.legacy is None or relation.legacy.index is None:
-                msg = f"work {work.key}: relation to {relation.target} has no legacy kind and index, so no row of the page"
-                raise ValueError(msg)
-            found[relation.legacy.kind].append((relation.legacy.index, work, relation))
+            kind, index = _position(relation)
+            order = (0, index, 0) if index is not None else (1, int(relation.id[1:]), position)
+            found[kind].append((order, work, relation))
     return {kind: [(work, relation) for _, work, relation in sorted(rows, key=lambda row: row[0])] for kind, rows in found.items()}
 
 
@@ -377,7 +411,14 @@ def derive_legend(project: store.Project) -> dict[str, str]:
     return single | {cell: " + ".join(single[part] for part in cell.split("+")) for cell in sorted(cells)}
 
 
-def project_payloads(project: store.Project, sidecar: Mapping[str, Any], *, graph_columns: Mapping[str, str], pdf_base: str) -> PagePayloads:
+def project_payloads(
+    project: store.Project,
+    sidecar: Mapping[str, Any],
+    *,
+    graph_columns: Mapping[str, str],
+    pdf_base: str,
+    bindings: Mapping[str, schema.EvidenceBinding],
+) -> PagePayloads:
     """Project the records of a migrated project onto the payloads of its revised legacy graph page.
 
     Parameters
@@ -390,6 +431,9 @@ def project_payloads(project: store.Project, sidecar: Mapping[str, Any], *, grap
         The migration config's map of page conservation key to matrix column, inverted here.
     pdf_base : str
         Prefix of a filed PDF's name in a PDF target, relative to the output page (`../pdfs/`).
+    bindings : Mapping[str, schema.EvidenceBinding]
+        Current binding of each work's PDF by work key (`outputs_checks.current_bindings`); a text is unmarked only
+        when its item is checked against the binding of the work it cites.
 
     Returns
     -------
@@ -399,11 +443,12 @@ def project_payloads(project: store.Project, sidecar: Mapping[str, Any], *, grap
     Raises
     ------
     ValueError
-        If the sidecar lacks a required entry or holds one the projection does not place, a record cell has no
-        conservation key, a relation has no legacy kind and index, or a work has several application evidences.
+        If the sidecar lacks a required entry or holds one the projection does not place, a work has no sidecar date key
+        (a new work reaches the graph with P3), a record cell has no conservation key, or an implementation has no target,
+        no filed PDF and no web link.
 
     """
-    projector = _Projector(project, sidecar, graph_columns, pdf_base)
+    projector = _Projector(project, sidecar, graph_columns, pdf_base, bindings)
     works, taxonomy, relations = projector.works(), projector.taxonomy(), projector.relations()
     parts = works | taxonomy | relations
     dataset = {name: parts[name] for name in _DATASET_KEYS}

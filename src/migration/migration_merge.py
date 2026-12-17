@@ -2,15 +2,17 @@
 
 Responsibilities:
   - Join implementation-sheet rows to implementations by citation, title and name (or to a work's only implementation)
-    and add their texts, physics codes, block assignments, places, tiers and links: as values where the page is empty,
-    as alternatives where they differ; a row without implementation content joins its work by citation and title
+    and add their texts, physics codes (taxonomy labels plus the configured further labels, a label mapped to no code
+    dropped), block assignments, places, tiers and links: as values where the page is empty, as alternatives where
+    they differ; a row without implementation content joins its work by citation and title
   - Take the deck's publication-table entry of every work, assigned one to one, as its canonical matrix cells and
     specific column labels; keep the differing page readings, detail-slide codes, specific labels and table titles as
-    alternatives
+    alternatives, the readings of a detail slide whose citation names several works on each of them
   - Turn every product-catalogue row into an industrial resource with its product, its price (currency from the text or
     the cell's number format), setup statement, the work links its reference names by citation label or short form (a
     short form that fits several works is narrowed by the method names and slide numbers the reference names) and its
     links: the datasheet link, then the hyperlinks of the model, price and reference cells
+  - Offer the comparisons the migration rules reuse: `collapse` (whitespace) and `link_key` (a work's link targets)
   - List every reading that ends neither in a value nor in an alternative as a migration issue: unassigned deck cells,
     every cell of a heading or unmatched workbook row and of a catalogue row without model, and every cell part of a
     mapped row that its row kind does not consume
@@ -40,6 +42,7 @@ Design principles:
 
 This module does NOT:
   - Read files, map the page itself, write project folders or verify quotes against PDFs
+  - Resolve alternatives by a rule (`migration_rules` does, after every merge)
 
 Notes:
   Sources:
@@ -93,6 +96,7 @@ _SLIDES = re.compile(
     re.IGNORECASE,
 )
 _SLIDE_WORD = re.compile(r"\bslides?\b", re.IGNORECASE)  # every mention of a slide, cited or not
+_NO_LABELS: Mapping[str, Sequence[str]] = MappingProxyType({})
 
 type _Data = dict[str, Any]  # a record as `model_dump` returns it, edited in place before it is validated again
 type _Condition = Literal["linked", "page", "path", "currency"] | None
@@ -199,14 +203,14 @@ class _ImplRow(_Row):
         return f"implementations[{self.impl['legacy_id']}].{path}"
 
 
-def _collapse(text: str | None) -> str:
+def collapse(text: str | None) -> str:
     """Return the text with runs of whitespace collapsed to one space and stripped; None gives an empty string."""
     return " ".join((text or "").split())
 
 
 def _fold(text: str | None) -> str:
     """Return the collapsed text case-folded."""
-    return _collapse(text).casefold()
+    return collapse(text).casefold()
 
 
 def _source(artifact: schema.Artifact, ref: str) -> _Data:
@@ -238,6 +242,11 @@ def _target_key(target: str) -> tuple[Literal["doi", "url"], str]:
     except ValueError:  # a bracketed host that is no IP address
         doi = None
     return ("doi", doi.translate(_ASCII_LOWER)) if doi is not None and _DOI.fullmatch(doi) else ("url", target)
+
+
+def link_key(target: str | None) -> tuple[Literal["doi", "url"], str]:
+    """Return the key a work's link or publication target compares by: `_target_key` of the target without its fragment."""
+    return _target_key(_url(target))
 
 
 def _text(cells: Mapping[str, workbook.SheetCell], column: str) -> str:
@@ -304,8 +313,8 @@ def _merge_statement(row: _ImplRow, name: Literal["how", "transfer"], text: str)
     locator) becomes the alternative on the statement path, citing its locator's source.
     """
     statement = row.impl[name]
-    page = "" if statement is None else _collapse(statement["text"])
-    if not text or page == _collapse(text):
+    page = "" if statement is None else collapse(statement["text"])
+    if not text or page == collapse(text):
         return
     if page:
         _alternative(row.work, row.field(f"{name}.text"), text, row.source)
@@ -314,15 +323,44 @@ def _merge_statement(row: _ImplRow, name: Literal["how", "transfer"], text: str)
     _alternative(row.work, row.field(name), statement, row.graph if statement is None else statement["locator"]["source"], row.note)
 
 
-def _merge_physics(row: _ImplRow, text: str, labels: Mapping[str, str], issues: _Issues) -> None:
-    """Add the physics codes named by the row's labels; an unknown label is an issue and left out."""
+def _physics_labels(taxonomy: Sequence[schema.CodeLabel], extra: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
+    """Return the codes of each physics label (whitespace collapsed): a taxonomy label its code, a configured label its codes.
+
+    Raises
+    ------
+    ValueError
+        If a configured label is also a taxonomy label, is another configured label after whitespace collapse, or maps
+        to a code outside the taxonomy.
+
+    """
+    labels = {collapse(entry.label): (entry.code,) for entry in taxonomy}
+    codes = {entry.code for entry in taxonomy}
+    configured: dict[str, str] = {}  # the first configured spelling of each collapsed label
+    for label, mapped in extra.items():
+        if collapse(label) in labels:
+            msg = f"workbook.physics_labels: {label!r} is a taxonomy physics label"
+            raise ValueError(msg)
+        if (first := configured.setdefault(collapse(label), label)) != label:
+            msg = f"workbook.physics_labels: {label!r} and {first!r} are one label after whitespace collapse"
+            raise ValueError(msg)
+        if unknown := sorted(set(mapped) - codes):
+            msg = f"workbook.physics_labels: {label!r} maps to codes outside the taxonomy: {unknown}"
+            raise ValueError(msg)
+    return labels | {collapse(label): tuple(mapped) for label, mapped in extra.items()}
+
+
+def _merge_physics(row: _ImplRow, text: str, labels: Mapping[str, Sequence[str]], issues: _Issues) -> None:
+    """Add the physics codes named by the row's labels; a label mapped to no code is dropped, an unknown one is an issue."""
     codes: list[str] = []
-    for label in filter(None, _collapse(text).split(_LABEL_SEPARATOR)):
-        code = labels.get(label)
-        if code is None:
+    for label in filter(None, collapse(text).split(_LABEL_SEPARATOR)):
+        mapped = labels.get(label)
+        if mapped is None:
             issues.add("unknown-label", row.key, f"{row.impl['legacy_id']}: physics label {label!r} ({row.ref})")
-        elif code not in codes:
-            codes.append(code)
+        elif not mapped:
+            issues.add("dropped-label", row.key, f"{row.impl['legacy_id']}: physics label {label!r} ({row.ref}), mapped to no code")
+        for code in mapped or ():
+            if code not in codes:
+                codes.append(code)
     page = row.impl["physics"]
     if not codes or set(codes) == set(page):
         return
@@ -337,7 +375,7 @@ def _merge_block(row: _ImplRow, text: str, blocks: Mapping[str, str], issues: _I
     """Add the row's building block as assignment where the page has none, else as differing reading."""
     if not text:
         return
-    block = blocks.get(_collapse(text))
+    block = blocks.get(collapse(text))
     if block is None:
         issues.add("unknown-label", row.key, f"{row.impl['legacy_id']}: building block {text!r} ({row.ref})")
         return
@@ -356,7 +394,7 @@ def _merge_place(row: _ImplRow, cell: workbook.SheetCell | None) -> None:
     if cell is None:
         return
     locator = row.impl["how"]["locator"]
-    if cell.text and _collapse(cell.text) != _collapse(locator["place"]):
+    if cell.text and collapse(cell.text) != collapse(locator["place"]):
         _alternative(row.work, row.field("how.locator.place"), cell.text, row.source)
     pages = [records.PDF_PAGE.search(cell.text), _link_page(cell.target)]
     for page in (int(found[1]) for found in pages if found is not None):
@@ -375,13 +413,13 @@ def _merge_work_fields(row: _Row, columns: WorkbookColumns, tiers: Mapping[str, 
     """
     work, source = row.work, row.source
     tier_text = _text(row.cells, columns.tier)
-    tier = tiers.get(_collapse(tier_text))
+    tier = tiers.get(collapse(tier_text))
     if tier_text and tier is None:
         issues.add("unknown-label", row.key, f"tier label {tier_text!r} ({row.ref})")
     elif tier is not None and tier != work["classification"]["tier"]:
         _alternative(work, "classification.tier", tier, source)
     publication = row.cells.get(columns.publication)
-    if publication is not None and _url(publication.target) and _target_key(_url(publication.target)) != _target_key(_url(work["metadata"]["url"])):
+    if publication is not None and _url(publication.target) and link_key(publication.target) != link_key(work["metadata"]["url"]):
         _alternative(work, "metadata.url", publication.target, source)
     link_columns = (
         (columns.code, "code", "availability", None),
@@ -390,7 +428,7 @@ def _merge_work_fields(row: _Row, columns: WorkbookColumns, tiers: Mapping[str, 
     )
     for column, name, origin, note in link_columns:
         cell, field, graph = row.cells.get(column), f"links.{name}", _source("graph", f"{origin}/{work['legacy_id']}")
-        if cell is None or not cell.target or _target_key(_url(cell.target)) in {_target_key(_url(link["url"])) for link in work["links"][name]}:
+        if cell is None or not cell.target or link_key(cell.target) in {link_key(link["url"]) for link in work["links"][name]}:
             continue
         link: dict[str, JsonValue] = {"label": cell.text, "url": cell.target}
         # The page had none when the list is empty or an earlier row of this work filled it, leaving the list's own empty page reading.
@@ -408,13 +446,14 @@ def _merge_work_fields(row: _Row, columns: WorkbookColumns, tiers: Mapping[str, 
             issues.add("pdf-differs", row.key, f"{row.ref} names {str(named)!r}, the work's PDF is {pdf.name!r}")
 
 
-def merge_workbook(
+def merge_workbook(  # noqa: PLR0913 - the project, the rows and the sheet's column roles, name, tier and physics labels
     project: records.MigratedProject,
     rows: Sequence[workbook.SheetRow],
     columns: WorkbookColumns,
     *,
     sheet: str,
     tiers: Mapping[str, str],
+    physics_labels: Mapping[str, Sequence[str]] = _NO_LABELS,
 ) -> records.MigratedProject:
     """Add the readings of the implementation sheet to the migrated project.
 
@@ -430,6 +469,9 @@ def merge_workbook(
         Sheet name, used in the sources.
     tiers : Mapping[str, str]
         Tier key of each tier cell text (compared with whitespace collapsed); another text is an `unknown-label` issue.
+    physics_labels : Mapping[str, Sequence[str]]
+        Taxonomy physics codes of each further physics label (compared with whitespace collapsed); a label mapped to no
+        code is dropped with a `dropped-label` issue. A label that is neither here nor in the taxonomy is `unknown-label`.
 
     Returns
     -------
@@ -437,9 +479,15 @@ def merge_workbook(
         The project with the edited works validated again and the new issues appended: `workbook-heading-row` (a row
         without work, citation and name, listing its cells), `workbook-row-unmatched` (also a row with one of the three
         but without citation, or one without name that has implementation content or no title; it lists the row's
-        cells), `unknown-label`, `pdf-differs`, `pdf-workbook-only` (a PDF link on a work without a PDF on disk),
-        `cell-unmapped` (the cell parts a joined row does not consume, by `_IMPLEMENTATION_ROW` or, for a row without
-        implementation content, `_WORK_ROW`).
+        cells), `unknown-label`, `dropped-label`, `pdf-differs`, `pdf-workbook-only` (a PDF link on a work without a PDF
+        on disk), `cell-unmapped` (the cell parts a joined row does not consume, by `_IMPLEMENTATION_ROW` or, for a row
+        without implementation content, `_WORK_ROW`).
+
+    Raises
+    ------
+    ValueError
+        If a label of `physics_labels` is also a taxonomy physics label, is another of its labels after whitespace
+        collapse, or maps to a code outside the taxonomy; refused before any row is merged.
 
     Notes
     -----
@@ -454,16 +502,16 @@ def merge_workbook(
 
     """
     issues = _Issues(list(project.issues))
-    labels = {_collapse(entry.label): entry.code for entry in project.taxonomy.physics}
-    blocks = {_collapse(block.name): block.id for block in project.taxonomy.building_blocks}
-    tier_keys = {_collapse(text): key for text, key in tiers.items()}
+    labels = _physics_labels(project.taxonomy.physics, physics_labels)
+    blocks = {collapse(block.name): block.id for block in project.taxonomy.building_blocks}
+    tier_keys = {collapse(text): key for text, key in tiers.items()}
     by_work: dict[tuple[str, str], list[str]] = {}
     for key, work in project.works.items():
-        by_work.setdefault((_collapse(work.metadata.citation_label), _collapse(work.metadata.title)), []).append(key)
+        by_work.setdefault((collapse(work.metadata.citation_label), collapse(work.metadata.title)), []).append(key)
     edited: dict[str, _Data] = {}
     for sheet_row in rows:
         cells, ref = sheet_row.cells, f"{sheet}/row {sheet_row.row}"
-        citation, title, name = (_collapse(_text(cells, column)) for column in (columns.citation, columns.work, columns.name))
+        citation, title, name = (collapse(_text(cells, column)) for column in (columns.citation, columns.work, columns.name))
         if not (citation or title or name):
             issues.add("workbook-heading-row", ref, _row_text(cells))
             continue
@@ -471,7 +519,7 @@ def merge_workbook(
         keys = by_work.get((citation, title), []) if citation and (name or (title and not content)) else []
         hits: list[tuple[str, schema.Implementation | None]] = [(key, None) for key in keys]  # no content: the work alone
         if content:
-            hits = [(key, impl) for key in keys for impl in project.works[key].implementations if _collapse(impl.name) == name]
+            hits = [(key, impl) for key in keys for impl in project.works[key].implementations if collapse(impl.name) == name]
         renamed = content and not hits and len(keys) == 1 and len(project.works[keys[0]].implementations) == 1
         if renamed:  # the only implementation of the only work, under another name
             hits = [(keys[0], project.works[keys[0]].implementations[0])]
@@ -523,11 +571,13 @@ def _column(label: str, columns: Mapping[str, Sequence[str]]) -> str:
     raise ValueError(msg)
 
 
-def _label_alternative(work: _Data, column: str, label: str, columns: Mapping[str, Sequence[str]], source: _Data) -> None:
+def _label_alternative(  # noqa: PLR0913 - the work, the column's label and labels, and the reading's source and note
+    work: _Data, column: str, label: str, columns: Mapping[str, Sequence[str]], source: _Data, note: str | None = None
+) -> None:
     """Keep a specific label that differs from the work's label of the column (stored, else the column's own) as alternative."""
     own = columns[column][0]
     if label not in {own, work["matrix"]["labels"].get(column, own)}:
-        _alternative(work, "matrix.labels", {column: label}, source)
+        _alternative(work, "matrix.labels", {column: label}, source, note)
 
 
 def _apply_table(work: _Data, entry: deck.DeckEntry, columns: Mapping[str, Sequence[str]], codes: frozenset[str], issues: _Issues) -> None:
@@ -551,14 +601,19 @@ def _apply_table(work: _Data, entry: deck.DeckEntry, columns: Mapping[str, Seque
         matrix["cells"][column] = code
         if label != columns[column][0]:
             matrix["labels"][column] = label
-        if present and _collapse(page) != _collapse(code):
+        if present and collapse(page) != collapse(code):
             _alternative(work, path, page, graph)
-    if entry.title and _collapse(entry.title) != _collapse(work["metadata"]["title"]):
+    if entry.title and collapse(entry.title) != collapse(work["metadata"]["title"]):
         _alternative(work, "metadata.title", entry.title, source)
 
 
-def _apply_detail(work: _Data, entry: deck.DeckEntry, columns: Mapping[str, Sequence[str]], codes: frozenset[str], issues: _Issues) -> None:
-    """Keep each detail-slide code and specific label that differs from the work's as alternative."""
+def _apply_detail(  # noqa: PLR0913 - the work, the entry, the matrix's columns and codes, the issues and the readings' note
+    work: _Data, entry: deck.DeckEntry, columns: Mapping[str, Sequence[str]], codes: frozenset[str], issues: _Issues, note: str | None
+) -> None:
+    """Keep each detail-slide code and specific label that differs from the work's as alternative with the note.
+
+    A column the work has no cell for gets an explicit null, the unrated reading, so the code's alternative has its path.
+    """
     source = _deck_source(entry)
     for label, code in entry.cells.items():
         column = _column(label, columns)
@@ -566,9 +621,9 @@ def _apply_detail(work: _Data, entry: deck.DeckEntry, columns: Mapping[str, Sequ
         if not _known(code, codes):
             issues.add("unknown-code", work["key"], f"{path}: deck code {code!r} ({source['ref']})")
         canonical = work["matrix"]["cells"].setdefault(column, None)
-        if canonical is None or _collapse(canonical) != _collapse(code):
-            _alternative(work, path, code, source)
-        _label_alternative(work, column, label, columns, source)
+        if canonical is None or collapse(canonical) != collapse(code):
+            _alternative(work, path, code, source, note)
+        _label_alternative(work, column, label, columns, source, note)
 
 
 def merge_deck(project: records.MigratedProject, entries: Sequence[deck.DeckEntry], columns: Mapping[str, Sequence[str]]) -> records.MigratedProject:
@@ -608,6 +663,9 @@ def merge_deck(project: records.MigratedProject, entries: Sequence[deck.DeckEntr
     The title of the table entry a work takes is an alternative on `metadata.title` where it differs from the work's
     title after whitespace collapse; detail entries have no title.
 
+    A detail entry whose citation names several works stays a `deck-detail-ambiguous` issue and gives its readings to
+    each of them as alternatives (never as canonical values), each noting the slide and every candidate key.
+
     """
     if project.settings.matrix is None:
         msg = "the project settings define no matrix for the deck's cells"
@@ -616,11 +674,11 @@ def merge_deck(project: records.MigratedProject, entries: Sequence[deck.DeckEntr
     issues = _Issues(list(project.issues))
     by_citation: dict[str, list[str]] = {}
     for key, work in project.works.items():
-        by_citation.setdefault(_collapse(work.metadata.citation_label), []).append(key)
+        by_citation.setdefault(collapse(work.metadata.citation_label), []).append(key)
     tables: dict[tuple[int | None, str], list[deck.DeckEntry]] = {}
     for entry in (entry for entry in entries if entry.kind == "table"):
-        tables.setdefault((entry.printed, _collapse(entry.citation)), []).append(entry)
-    places = {key: (work.display.deck_slide, _collapse(work.metadata.citation_label)) for key, work in project.works.items()}
+        tables.setdefault((entry.printed, collapse(entry.citation)), []).append(entry)
+    places = {key: (work.display.deck_slide, collapse(work.metadata.citation_label)) for key, work in project.works.items()}
     sharing = Counter(places.values())
     candidates: dict[str, list[deck.DeckEntry]] = {}
     for key, place in ((key, place) for key, place in places.items() if place[0] is not None):
@@ -639,14 +697,15 @@ def merge_deck(project: records.MigratedProject, entries: Sequence[deck.DeckEntr
         else:
             issues.add("deck-entry-missing", key, f"no table entry for {where}")
     for entry in (entry for entry in entries if entry.kind == "detail"):
-        keys = by_citation.get(_collapse(entry.citation), [])
+        keys, ref = by_citation.get(collapse(entry.citation), []), _deck_source(entry)["ref"]
         if len(keys) != 1:
             kind = "deck-detail-ambiguous" if keys else "deck-entry-without-work"
-            issues.add(kind, _deck_source(entry)["ref"], f"detail entry names {len(keys)} works: {_reading(entry)}")
-            continue
-        if keys[0] not in edited:
-            edited[keys[0]] = project.works[keys[0]].model_dump()
-        _apply_detail(edited[keys[0]], entry, columns, codes, issues)
+            issues.add(kind, ref, f"detail entry names {len(keys)} works: {_reading(entry)}")
+        note = f"{ref} names the works {', '.join(keys)}; its owner is open" if len(keys) > 1 else None
+        for key in keys:  # an ambiguous slide's readings go to every candidate, for the review of each against its PDF
+            if key not in edited:
+                edited[key] = project.works[key].model_dump()
+            _apply_detail(edited[key], entry, columns, codes, issues, note)
     for entry in (entry for found in tables.values() for entry in found if id(entry) not in claims):
         issues.add("deck-entry-without-work", _deck_source(entry)["ref"], f"table entry matches no work: {_reading(entry)}")
     return _with_works(project, edited, issues)
@@ -716,8 +775,8 @@ def _referenced(reference: str, works: Mapping[str, schema.Work], authors: Mappi
     several works left are narrowed by the method names and slide numbers the text after the short form names
     (`_narrowed`).
     """
-    collapsed = _collapse(reference)
-    named = [key for key, work in works.items() if _collapse(work.metadata.citation_label) and _collapse(work.metadata.citation_label) in collapsed]
+    collapsed = collapse(reference)
+    named = [key for key, work in works.items() if collapse(work.metadata.citation_label) and collapse(work.metadata.citation_label) in collapsed]
     match = _REFERENCE.match(reference.strip())
     if named or match is None:
         return named, True
@@ -736,9 +795,9 @@ def _work_links(
     resource, ref = where
     named, by_label = _referenced(reference, works, authors)
     if not named:
-        issues.add("catalogue-reference-unmatched", resource, f"{ref}: no work matches {_collapse(reference)!r}")
+        issues.add("catalogue-reference-unmatched", resource, f"{ref}: no work matches {collapse(reference)!r}")
     elif not by_label and len(named) > 1:
-        issues.add("catalogue-reference-ambiguous", resource, f"{ref}: {_collapse(reference)!r} matches the works {named}, no link")
+        issues.add("catalogue-reference-ambiguous", resource, f"{ref}: {collapse(reference)!r} matches the works {named}, no link")
         named = []
     locator = schema.Locator(place=reference, status="unverified", source=schema.SourceRef(artifact="catalogue", ref=ref))
     links: list[schema.ResourceWorkLink] = []

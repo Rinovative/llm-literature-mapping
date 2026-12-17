@@ -6,8 +6,12 @@ Responsibilities:
   - Check that inheritance labels come from the relation's legacy position and sources from the sidecar, else `origin_url`
   - Check the target of an implementation without own target or filed PDF: the work's web page, or a refusal
   - Check the legend order: single codes in code-list order, then the combined codes of the cells, sorted
-  - Check the D2 marker of statements and shown relation and resource texts for both project languages and its absence
-    on both verified statuses, and that the sidecar is consumed completely
+  - Check what a review changes: relations without legacy position after the legacy rows of their table in id order,
+    their kind from `legacy` or the role; a relation whose legacy kind no longer fits its role in the table of its role
+    without position; several application evidences in one note; and the refusal of a work without sidecar date key
+  - Check the D2 marker of statements and shown relation and resource texts for both project languages: on every text
+    whose item is not checked, none on an item checked against the binding of the work it cites; and that the sidecar is
+    consumed completely
   - Check that the writer replaces exactly the three payload spans and the legend literal, keeps every other byte of a
     CRLF template, re-reads equal payloads (also a legend label with braces), keeps the template's layout and row order,
     and refuses an existing output or a template whose anchors are missing or repeated
@@ -32,10 +36,15 @@ from src.evidence import evidence_quotes as quotes
 from src.migration import migration_page
 from src.outputs import outputs_legacy_dataset as dataset
 from src.outputs import outputs_legacy_page as page
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 
 _KEYS = ("2020_Alpha_First", "2021_Beta_Second")
+_BINDINGS = {
+    _KEYS[0]: schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="x"),
+    _KEYS[1]: schema.EvidenceBinding(pdf_sha256="c" * 64, pages_sha256="d" * 64, extractor="x"),
+}
 _COLUMNS = {"Zahl": "count", "Masse": "mass"}  # page conservation key -> matrix column
 _SIDECAR = {
     "papers[P1].dateKey": 20200100,
@@ -86,7 +95,7 @@ def _project(language: schema.Language = "de") -> store.Project:
         name="Idea",
         question="Q",
         task="Task",
-        how=schema.Statement(text="How text", locator=_locator()),
+        how=schema.Statement(text="How text", locator=_locator("verified_normalized")),
         transfer=schema.Statement(text="Transfer text", locator=_locator("verified")),
         assignments=[schema.Assignment(block="A001", task="Task")],
     )
@@ -133,8 +142,25 @@ def _project(language: schema.Language = "de") -> store.Project:
     return store.Project(settings, taxonomy, {work.key: work for work in (first, second)}, {resource.key: resource})
 
 
-def _project_payloads(project: store.Project | None = None, sidecar: dict[str, Any] | None = None) -> dataset.PagePayloads:
-    return dataset.project_payloads(project or _project(), _SIDECAR if sidecar is None else sidecar, graph_columns=_COLUMNS, pdf_base="../pdfs/")
+def _project_payloads(
+    project: store.Project | None = None, sidecar: dict[str, Any] | None = None, bindings: Mapping[str, schema.EvidenceBinding] | None = None
+) -> dataset.PagePayloads:
+    sidecar = _SIDECAR if sidecar is None else sidecar
+    return dataset.project_payloads(project or _project(), sidecar, graph_columns=_COLUMNS, pdf_base="../pdfs/", bindings=bindings or {})
+
+
+def _check(owner: schema.Work | schema.Resource, path: str, binding: schema.EvidenceBinding) -> schema.Check:
+    digest = checks.item_digest(owner, path, binding)
+    return schema.Check(field=path, outcome="confirmed", digest=digest, evidence=binding, worker="w", checker="c", run="run1")
+
+
+def _with_checks(project: store.Project) -> store.Project:
+    """Return the project with checks of the implementation, the relations r2 and r3 and the work link l2 (Beta's binding)."""
+    first, resource = project.works[_KEYS[0]], project.resources["r1"]
+    found = [_check(first, path, _BINDINGS[_KEYS[0]]) for path in ("implementations[B1]", "relations[r2]", "relations[r3]")]
+    first = first.model_copy(update={"checks": found})
+    resource = resource.model_copy(update={"checks": [_check(resource, "work_links[l2]", _BINDINGS[_KEYS[1]])]})
+    return store.Project(project.settings, project.taxonomy, {**project.works, _KEYS[0]: first}, {"r1": resource})
 
 
 def test_projection_maps_direct_rule_and_sidecar_values() -> None:
@@ -171,19 +197,82 @@ def test_legend_lists_single_codes_then_sorted_combined_codes() -> None:
     assert list(_project_payloads(project).legend.items()) == expected
 
 
+def _replaced(project: store.Project, *works: schema.Work) -> store.Project:
+    """Return the project with the works added or replaced by key."""
+    return store.Project(project.settings, project.taxonomy, {**project.works, **{work.key: work for work in works}}, project.resources)
+
+
+def test_projection_refuses_a_work_without_sidecar_date_key() -> None:
+    metadata = schema.Metadata(title="Third", citation_label="Gamma (2022)", year=2022, publication_date="2022-01-15")  # a date is no help
+    classification, display = schema.Classification(core=False), schema.Display(title="Third")
+    new = schema.Work(key="2022_Gamma_Third", legacy_id="P3", metadata=metadata, classification=classification, display=display)
+    with pytest.raises(ValueError, match=r"work 2022_Gamma_Third: .*new works reach the graph with P3"):
+        _project_payloads(_replaced(_project(), new))
+
+
+def test_projection_appends_relations_without_legacy_position_in_id_order() -> None:
+    def added(number: int, role: schema.RelationRole, target: str, legacy: schema.RelationLegacy | None = None) -> schema.Relation:
+        return schema.Relation(id=f"r{number}", role=role, target=target, detail=f"new {number}", citing=_locator(), legacy=legacy)
+
+    project = _project()
+    first = project.works[_KEYS[0]]
+    relations = [added(7, "extends", _KEYS[1]), added(5, "uses_block", "A001"), added(6, "cites", _KEYS[1])]
+    relations.append(added(8, "compares", _KEYS[1], schema.RelationLegacy(kind="additional_role")))  # legacy without index
+    data = _project_payloads(_replaced(project, first.model_copy(update={"relations": [*first.relations, *relations]}))).dataset
+    expected = [("cites it [ungeprüft]", True), ("new 6 [ungeprüft]", False), ("new 7 [ungeprüft]", False)]  # text, has idx
+    assert [(row["d"], "idx" in row) for row in data["edges"]] == expected
+    assert [row["how"] for row in data["componentUses"]] == ["uses_block it [ungeprüft]", "new 5 [ungeprüft]"]
+    assert [row["d"] for row in data["additionalPaperRoles"]] == ["compares it [ungeprüft]", "new 8 [ungeprüft]"]
+
+
+@pytest.mark.parametrize(
+    ("number", "role", "target", "table", "rows"),
+    [
+        (4, "cites", _KEYS[1], "edges", [("cites it [ungeprüft]", True), ("uses_block it [ungeprüft]", False)]),  # a component use cites a work
+        (1, "uses_block", "A001", "componentUses", [("uses_block it [ungeprüft]", False), ("cites it [ungeprüft]", False)]),  # an edge uses a block
+    ],
+)
+def test_projection_moves_a_relation_whose_legacy_kind_no_longer_fits_its_role(
+    number: int, role: schema.RelationRole, target: str, table: str, rows: list[tuple[str, bool]]
+) -> None:
+    first = _project().works[_KEYS[0]]
+    relations = [item.model_copy(update={"role": role, "target": target}) if item.id == f"r{number}" else item for item in first.relations]
+    data = _project_payloads(_replaced(_project(), first.model_copy(update={"relations": relations}))).dataset
+    assert [(row.get("d", row.get("how")), "idx" in row) for row in data[table]] == rows  # after the legacy rows, without position
+    assert data["componentUses" if table == "edges" else "edges"] == []  # its legacy row is gone
+
+
+def test_projection_joins_several_application_evidences_into_one_note() -> None:
+    first = _project().works[_KEYS[0]]
+    first = first.model_copy(
+        update={
+            "application_evidence": [
+                schema.ApplicationEvidence(id="e1", role="Simulation", description="Drum", locators=[_locator()]),
+                schema.ApplicationEvidence(id="e2", role="Experiment", description="Bench", locators=[_locator("verified")]),
+                schema.ApplicationEvidence(id="e3", role="Simulation", description="Mill", locators=[_locator("verified")]),
+            ],
+        },
+    )
+    first = first.model_copy(update={"checks": [_check(first, "application_evidence[e2]", _BINDINGS[_KEYS[0]])]})
+    note = _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["drumEvidence"]["P1"]
+    assert note == {"pages": [3, 2], "role": "Simulation / Experiment", "description": "Drum [ungeprüft] | Bench | Mill [ungeprüft]"}
+
+
+def _shown(data: Mapping[str, Any]) -> list[str]:
+    """Return every shown text of the projection: the idea's how and transfer, the four relation texts, the resource texts."""
+    idea, resource = data["ideas"][0], data["resources"][0]
+    relations = (("edges", "d"), ("additionalPaperRoles", "d"), ("inheritance", "detail"), ("componentUses", "how"))
+    texts = [idea["how"], idea["transfer"], *(data[table][0][field] for table, field in relations), resource["workReason"]]
+    return texts + [connection["reason"] for connection in resource["connections"]]
+
+
 @pytest.mark.parametrize(("language", "marker"), [("de", " [ungeprüft]"), ("en", " [unverified]")])
-def test_projection_marks_unverified_statements_only(language: schema.Language, marker: str) -> None:
-    data = _project_payloads(_project(language)).dataset
-    idea = data["ideas"][0]
-    assert idea["how"] == "How text" + marker
-    assert idea["transfer"] == "Transfer text"  # verified
-    shown = [
-        data[table][0][field] for table, field in (("edges", "d"), ("additionalPaperRoles", "d"), ("inheritance", "detail"), ("componentUses", "how"))
-    ]
-    assert shown == ["cites it" + marker, "compares it", "extends it", "uses_block it" + marker]  # by the status of `citing`
-    resource = data["resources"][0]
-    texts = [resource["workReason"], *(connection["reason"] for connection in resource["connections"])]
-    assert texts == ["describes it" + marker, "uses it" + marker, "checked"]  # by `described_by` and each work link's locator
+def test_projection_marks_every_text_whose_item_is_not_checked(language: schema.Language, marker: str) -> None:
+    texts = ["How text", "Transfer text", "cites it", "compares it", "extends it", "uses_block it", "describes it", "uses it", "checked"]
+    assert _shown(_project_payloads(_with_checks(_project(language))).dataset) == [text + marker for text in texts]  # no bindings
+    checked = _shown(_project_payloads(_with_checks(_project(language)), bindings=_BINDINGS).dataset)
+    unmarked = {"How text", "Transfer text", "compares it", "extends it", "checked"}  # the implementation, r2, r3 and l2 (Beta's PDF)
+    assert checked == [text if text in unmarked else text + marker for text in texts]
 
 
 def _without_pdf(**metadata: str) -> store.Project:

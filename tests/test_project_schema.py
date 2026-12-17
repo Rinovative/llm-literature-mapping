@@ -4,7 +4,8 @@ Responsibilities:
   - Check locator completeness (blank place and quote included), closed vocabularies, required fields, key,
     implementation-id and OpenAlex-id patterns, field paths and their resolution on the owning record (`resolve_field`
     included, a malformed path refused before resolving), PDF names, matrix code lists, the column labels, cell locators
-    and supporting quotes of a work, edge-type weights and the schema version (version 1 refused with its message)
+    and supporting quotes of a work, edge-type weights, the schema version (version 1 refused with its message) and the
+    claim slots of the settings (Claims field names, the default, repetitions refused)
   - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
     per path, outcome vocabulary, digest and binding patterns) and that audit entries need not resolve
   - Check that no model coerces types, accepts unknown fields or holds a non-finite number
@@ -307,6 +308,15 @@ def test_resolve_field_refuses_a_malformed_path_before_resolving(path: str) -> N
 def test_schema_version_1_is_refused_with_a_message_that_names_it() -> None:
     with pytest.raises(ValidationError, match="schema_version 1 is the format before checks and audit; migrate the legacy project again"):
         schema.ProjectSettings.model_validate(with_value(settings_data, ("schema_version",), 1))
+
+
+def test_claim_slots_are_distinct_claims_field_names() -> None:
+    assert set(get_args(schema.ClaimName)) == set(schema.Claims.model_fields)
+    assert schema.ProjectSettings.model_validate(settings_data()).claims == ["result", "limit"]  # the review's claim items by default
+    assert schema.ProjectSettings.model_validate(settings_data() | {"claims": ["takeaway"]}).claims == ["takeaway"]
+    for claims, message in ((["result", "result"], "claims repeat names"), (["summary"], "Input should be")):
+        with pytest.raises(ValidationError, match=message):
+            schema.ProjectSettings.model_validate(settings_data() | {"claims": claims})
 
 
 @pytest.mark.parametrize(

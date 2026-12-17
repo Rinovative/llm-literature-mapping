@@ -1,6 +1,9 @@
 """Round-trip comparison of a template page's own payloads with the payloads the bridge projected from the records.
 
 Responsibilities:
+  - Decide whether the round trip applies (`applies`): it is the migration's acceptance on the migration snapshot, so
+    a project with a check or an audit entry of another run than the migration carries review changes and is not
+    compared
   - Compare two `PagePayloads` value by value: list tables by stable row identity, everything else by key, and the row
     order of the tables the renderer walks in array order
   - Explain every difference by one named rule resolved against the record behind the field, count the explained ones
@@ -11,15 +14,22 @@ Design principles:
   - A difference is a leaf: objects are walked key by key, any other value (lists included) is compared whole, so the
     order inside a value always counts; relation tables are keyed by position, which is their legacy index, and so are
     the `connections` of a resource row (each its work link) where both sides hold a list
+  - Every comparison, in the walk and in each rule, is type-exact: `true` is not `1`
   - Unexplained before any rule: a dataset table that is a list on one side only, and a changed order of the rows both
     sides share in a table of `ORDERED_TABLES`
-  - The rules (notes) are the bridge's deliberate changes and nothing else, each resolved against the record behind the
-    field and type-preserving; anything else is unexplained and fails the round trip
+  - The rules (notes) are the bridge's deliberate changes and the migration rules' decisions and nothing else, each
+    resolved against the record behind the field; anything else is unexplained and fails the round trip
 
 This module does NOT:
   - Read or write pages or project records, or judge whether a canonical value is right
+  - Explain what a review changed (corrected or removed values, added relations, evidences or works): the bridge cannot
+    place a new work, and P3 replaces it
 
 Notes:
+  The template value behind a difference is its reference value, behind an access entry (`publicationAccess/<id>`,
+  `paperWebAccess/<id>`) the union by URL of both template tables, as the migration reads `links.access`. A record
+  value counts as the projection writes it (`canonical`): a shown text marked unless its item is checked, an empty
+  value as the field's default, a link list (`links.code`, `.weights`, `.access`) as `link_row` rows.
   The rules, in the order they are tried:
     - normalisation: '' and null, or absent and [], at a leaf; no other values are equal
     - empty_anchor: `edges[].sourceAnchor` without page and label in the template, absent in the projection, of a
@@ -27,14 +37,23 @@ Notes:
     - null_work: `resources[].work` null in the template, absent in the projection, of a resource without describing work
     - null_page: `resources[].connections[].pg` null in the template, absent in the projection, of a work link whose
       locator has no page
-    - d2_marker: the record text behind a shown text is not verified, the template holds it and the projection it with
-      the marker of the project language; the shown texts are the statements, relation texts and resource texts
-      (`resources[].workReason`, `resources[].connections[].reason`) the projection marks
+    - d2_marker: the item behind a shown text is not checked against the current PDF (`outputs_checks.checked`, the
+      projection's rule), the template holds the record text and the projection it with the marker of the project
+      language; the shown texts are the statements, relation texts, resource texts (`resources[].workReason`,
+      `resources[].connections[].reason`) and the description of a work's only application evidence the projection
+      marks (a note joined from several evidences is not explained)
     - pdf_target: `papers[].pdf` is `pdf_base` plus the filed PDF's name; an idea's target is exactly the derived PDF
       target and the template's is a PDF target or absent
-    - access_union: an access entry is the union by URL of both template tables
-    - canonical_merge: the projection holds what the projection gives for the record value at that exact field (a matrix
-      cell through `graph_columns`) and a graph alternative of that field holds the template value
+    - access_union: the projection's access entry holds its template value, the union of both template tables
+    - canonical_merge: the projection holds the record value at that exact field (a matrix cell through
+      `graph_columns`; a work's link lists, `availability/<id>/code` and `/weights` and the access entries, its URL and
+      tier among the fields) and a graph alternative of that field holds the template value
+    - migration_rule: the projection holds the current record value at the field behind the difference (the fields of
+      `canonical_merge` and `d2_marker`, and the role of a work's only application evidence), and an audit entry of run
+      `migration` and action `alternative_resolved` at exactly that field holds the template value as its `previous`
+      (the value before the rule, which `migration_rules` always writes; '' and null equal) or as a reading of that
+      field from the graph page (`migration_rules` moves such readings there); a field without record value, a reading
+      of another source or field and an entry of another run explain nothing
     - legend_rebuild: the legend entry is the one `derive_legend` gives, or the template's empty-cell entry
 
 """
@@ -45,9 +64,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from src.migration import migration_rules
 from src.project import project_schema as schema
 from src.project import project_store as store
 
+from . import outputs_checks as checks
 from .outputs_legacy_dataset import (
     CLAIMS,
     EMPTY_CELL,
@@ -55,10 +76,10 @@ from .outputs_legacy_dataset import (
     ORDERED_TABLES,
     PDF_LABEL,
     RELATION_TABLES,
-    VERIFIED,
     PagePayloads,
     derive_legend,
     legacy_relations,
+    link_row,
     row_key,
 )
 
@@ -71,14 +92,18 @@ class _Absent:
 
 
 _ABSENT = _Absent()
-_EQUAL: tuple[tuple[object, object], ...] = (("", None), (None, ""), (_ABSENT, []), ([], _ABSENT))  # equal leaf pairs
+_EMPTY: tuple[tuple[object, object], ...] = (("", None), (None, ""))  # equal empty values: at a leaf and as an entry's `previous`
+_EQUAL: tuple[tuple[object, object], ...] = (*_EMPTY, (_ABSENT, []), ([], _ABSENT))  # equal leaf pairs
+_ACCESS = ("publicationAccess", "paperWebAccess")  # the access tables: the template's are joined, the projection writes both
+_LINK_LISTS = ("links.code", "links.weights", "links.access")  # the record fields the page holds as `link_row` rows
 _EMPTY_ANCHOR = {"pg": None, "label": ""}  # the template's source anchor of an edge without cited locator
 _SHOWN_RELATION_TEXT = {"edges": "d", "additionalPaperRoles": "d", "inheritance": "detail", "componentUses": "how"}
-_STATEMENTS: Mapping[tuple[str, ...], str] = {  # (payload key, row field) -> record path of the statement behind a shown text, `{row}` the row's id
-    ("ideas", "how"): "implementations[{row}].how",
-    ("ideas", "transfer"): "implementations[{row}].transfer",
-    ("conservationScope",): "matrix.scope",
-    **{("paperLabels", name): f"claims.{field}" for field, name in CLAIMS.items()},
+# (payload key, row field) -> (path of the item whose check decides, path of the statement) behind a shown text, `{row}` the row's id
+_STATEMENTS: Mapping[tuple[str, ...], tuple[str, str]] = {
+    ("ideas", "how"): ("implementations[{row}]", "implementations[{row}].how"),
+    ("ideas", "transfer"): ("implementations[{row}]", "implementations[{row}].transfer"),
+    ("conservationScope",): ("matrix.scope", "matrix.scope"),
+    **{("paperLabels", name): (f"claims.{field}", f"claims.{field}") for field, name in CLAIMS.items()},
 }
 _MERGED: Mapping[tuple[str, ...], tuple[str, object]] = {  # (payload key, row field) -> record field path, default of an empty value
     ("ideas", "physics"): ("implementations[{row}].physics", None),
@@ -88,8 +113,15 @@ _MERGED: Mapping[tuple[str, ...], tuple[str, object]] = {  # (payload key, row f
     ("ideas", "paperPage"): ("implementations[{row}].how.locator.page", None),
     ("ideas", "paperSpot"): ("implementations[{row}].how.locator.place", ""),
     ("papers", "title"): ("metadata.title", None),
+    ("papers", "web"): ("metadata.url", ""),
     ("paperTiers",): ("classification.tier", ""),
+    ("availability", "code"): ("links.code", None),
+    ("availability", "weights"): ("links.weights", None),
+    **{(table,): ("links.access", None) for table in _ACCESS},
 }
+_CELL = "matrix.cells."  # the field path prefix of a matrix cell
+type _Owner = schema.Work | schema.Resource
+type _Found = tuple[_Owner, str, object, str | None]  # record, field path, default of an empty value, item whose check decides
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,13 +157,40 @@ def _rows(table: str, rows: list[Any]) -> Any:  # noqa: ANN401 - any JSON value
     return keyed
 
 
+def _same(first: object, second: object) -> bool:
+    """Whether two values are equal with their JSON types (true is not 1); `(absent)` equals only itself."""
+    if first is _ABSENT or second is _ABSENT:
+        return first is second
+    return json.dumps(first, sort_keys=True, default=repr) == json.dumps(second, sort_keys=True, default=repr)
+
+
+def _paired(first: object, second: object, pairs: tuple[tuple[object, object], ...]) -> bool:
+    """Whether two values are equal or form one of the pairs, each compared with its JSON type."""
+    return _same(first, second) or any(_same(first, one) and _same(second, other) for one, other in pairs)
+
+
+def _page(field: str, value: object) -> object:
+    """Return a record value as the page holds it: a link list of `_LINK_LISTS` as `link_row` rows, any other value unchanged."""
+    if field not in _LINK_LISTS or not isinstance(value, list):
+        return value
+    try:
+        return [link_row(schema.Link.model_validate(item)) for item in value]
+    except ValueError:  # an item that is no link: the value is compared as it is
+        return value
+
+
 def _field(path: tuple[str, ...]) -> tuple[str, ...]:
     """Return the (payload key, row field) of a path to a field of a row, (payload key,) of a path to an entry, else ()."""
     return path[0::2] if 2 <= len(path) <= 3 else ()  # noqa: PLR2004 - payload key, row and field
 
 
+def _access(path: tuple[str, ...]) -> bool:
+    """Whether a path names an entry of an access table, `publicationAccess/<id>` or `paperWebAccess/<id>`."""
+    return len(path) == 2 and path[0] in _ACCESS  # noqa: PLR2004 - payload key and work
+
+
 def _walk(path: tuple[str, ...], reference: Any, projected: Any, found: list[Difference]) -> None:  # noqa: ANN401 - JSON values
-    if reference == projected:
+    if _same(reference, projected):
         return
     if _field(path) == ("resources", "connections") and isinstance(reference, list) and isinstance(projected, list):
         reference, projected = dict(enumerate(reference)), dict(enumerate(projected))  # by position, its work link
@@ -145,14 +204,20 @@ def _walk(path: tuple[str, ...], reference: Any, projected: Any, found: list[Dif
 class _Rules:
     """The named rules of the bridge, bound to the reference, the projection, the project and the projection's inputs."""
 
-    def __init__(
-        self, reference: PagePayloads, projected: PagePayloads, project: store.Project, graph_columns: Mapping[str, str], pdf_base: str
+    def __init__(  # noqa: PLR0913 - the two payloads, the project and the projection's three inputs
+        self,
+        reference: PagePayloads,
+        projected: PagePayloads,
+        project: store.Project,
+        graph_columns: Mapping[str, str],
+        pdf_base: str,
+        bindings: Mapping[str, schema.EvidenceBinding],
     ) -> None:
-        self.reference, self.marker, self.pdf_base = reference, MARKERS[project.settings.language], pdf_base
+        self.reference, self.marker, self.pdf_base, self.bindings = reference, MARKERS[project.settings.language], pdf_base, bindings
         self.columns = dict(graph_columns)  # page conservation key -> matrix column
         self.works = {work.legacy_id: work for work in project.works.values()}
         self.resources = {resource.legacy_id or resource.key: resource for resource in project.resources.values()}
-        self.relations = {RELATION_TABLES[kind]: [relation for _, relation in rows] for kind, rows in legacy_relations(project).items()}
+        self.relations = {RELATION_TABLES[kind]: rows for kind, rows in legacy_relations(project).items()}
         tables = (reference.dataset.get("ideas"), projected.dataset.get("ideas"))
         self.ideas = [{row.get("id"): row for row in rows} if isinstance(rows, list) else {} for rows in tables]
         self.legend: dict[str, object] = dict(derive_legend(project))
@@ -166,6 +231,7 @@ class _Rules:
             ("pdf_target", self.pdf_target),
             ("access_union", self.access_union),
             ("canonical_merge", self.canonical_merge),
+            ("migration_rule", self.migration_rule),
             ("legend_rebuild", self.legend_rebuild),
         )
 
@@ -179,69 +245,100 @@ class _Rules:
             legacy = row.get("paperId")
         return self.works.get(legacy) if isinstance(legacy, str) else None
 
-    def relation(self, path: tuple[str, ...]) -> schema.Relation | None:
-        """Return the relation behind the row a path names in a relation table."""
+    def relation(self, path: tuple[str, ...]) -> tuple[schema.Work, schema.Relation] | None:
+        """Return the relation behind the row a path names in a relation table, with its work."""
         rows = self.relations.get(path[0], [])
         return rows[int(path[1])] if len(path) > 1 and path[1].isdigit() and int(path[1]) < len(rows) else None
 
-    def link(self, path: tuple[str, ...]) -> schema.ResourceWorkLink | None:
-        """Return the work link behind a path into a connection, `resources/<id>/connections/<index>/<field>`."""
+    def link(self, path: tuple[str, ...]) -> tuple[schema.Resource, schema.ResourceWorkLink] | None:
+        """Return the work link behind a path into a connection, `resources/<id>/connections/<index>/<field>`, with its resource."""
         if len(path) != 5 or path[0::2][:2] != ("resources", "connections") or not path[3].isdigit():  # noqa: PLR2004
             return None
-        links = self.resources[path[1]].work_links if path[1] in self.resources else []
-        return links[int(path[3])] if int(path[3]) < len(links) else None
+        resource = self.resources.get(path[1])
+        links = resource.work_links if resource is not None else []
+        return (resource, links[int(path[3])]) if resource is not None and int(path[3]) < len(links) else None
 
-    def statement(self, path: tuple[str, ...]) -> tuple[str, bool] | None:
-        """Return the record text behind a shown text (statement, relation or resource link) and whether it is verified."""
-        if (relation := self.relation(path)) is not None:
-            return (relation.detail, relation.citing.status in VERIFIED) if path[2:] == (_SHOWN_RELATION_TEXT[path[0]],) else None
-        if (link := self.link(path)) is not None:
-            return (link.reason, link.locator.status in VERIFIED) if path[4] == "reason" else None
-        resource = self.resources.get(path[1]) if _field(path) == ("resources", "workReason") else None
-        if resource is not None and (described := resource.described_by) is not None:
-            return described.reason, described.locator.status in VERIFIED
-        work, field = self.work(path), _field(path)
-        if work is None:
-            return None
-        if field == ("drumEvidence", "description") and work.application_evidence:
-            item = work.application_evidence[0]
-            return item.description, bool(item.locators) and all(locator.status in VERIFIED for locator in item.locators)
-        value = _resolve(work, _STATEMENTS[field].format(row=path[1])) if field in _STATEMENTS else None
-        return (value.text, value.locator.status in VERIFIED) if isinstance(value, schema.Statement) else None
+    def checked(self, owner: schema.Work | schema.Resource, path: str) -> bool:
+        """Return whether the item at the path is checked against the current PDF, the projection's D2 rule."""
+        return checks.checked(self.bindings, owner, path)
 
-    def canonical(self, work: schema.Work, field: str, default: object) -> object:
+    def canonical(self, owner: _Owner, field: str, default: object, item: str | None) -> object:
         """Return what the projection writes for the record value at a field path.
 
-        A statement's text is marked unless verified; an empty value becomes the field's default where it has one.
+        A shown text (`item` names the item whose check decides) is marked unless its item is checked; an empty or
+        absent value becomes the field's default where it has one; a link list holds `link_row` rows.
         """
-        statement = _resolve(work, field.removesuffix(".text")) if field.endswith(".text") else None
-        if isinstance(statement, schema.Statement):
-            return statement.text if statement.locator.status in VERIFIED else statement.text + self.marker
-        value = _resolve(work, field)
-        return default if default is not None and not value else value
+        value = _resolve(owner, field)
+        if item is not None and isinstance(value, str):
+            return value if self.checked(owner, item) else value + self.marker
+        return default if default is not None and (value is _ABSENT or not value) else _page(field, value)
+
+    def template(self, difference: Difference) -> object:
+        """Return the template value behind a difference: the union by URL of both template tables for an access entry, else the reference."""
+        path = difference.path
+        if not _access(path):
+            return difference.reference
+        union: dict[str, Any] = {}
+        for row in [*self.reference.dataset.get("publicationAccess", {}).get(path[1], []), *self.reference.web_access.get(path[1], [])]:
+            union.setdefault(row["url"], row)
+        return list(union.values())
+
+    def record_field(self, path: tuple[str, ...]) -> _Found | None:
+        """Return the record, field path, default and deciding item behind a projected value, None for a value no rule maps.
+
+        The mapped values are the fields of `canonical_merge`, the shown texts (statements, relation and resource texts,
+        the description of a work's only application evidence, with the item whose check decides) and that evidence's
+        role; a note joined from several evidences maps to nothing.
+        """
+        field, found, linked = _field(path), self.relation(path), self.link(path)
+        if found is not None:
+            item = f"relations[{found[1].id}]"
+            return (found[0], f"{item}.detail", None, item) if path[2:] == (_SHOWN_RELATION_TEXT[path[0]],) else None
+        if linked is not None:
+            item = f"work_links[{linked[1].id}]"
+            return (linked[0], f"{item}.reason", None, item) if path[4] == "reason" else None
+        if field == ("resources", "workReason") and (resource := self.resources.get(path[1])) is not None:
+            return resource, "described_by.reason", None, "described_by"
+        work = self.work(path)
+        if work is None:
+            return None
+        if len(path) == 4 and path[0::2] == ("papers", "conservation") and path[3] in self.columns:  # noqa: PLR2004 - a matrix cell
+            return work, f"{_CELL}{self.columns[path[3]]}", EMPTY_CELL, None
+        if field in (("drumEvidence", "description"), ("drumEvidence", "role")) and len(work.application_evidence) == 1:
+            evidence = f"application_evidence[{work.application_evidence[0].id}]"
+            return work, f"{evidence}.{field[1]}", None, evidence if field[1] == "description" else None
+        statement = _STATEMENTS.get(field)
+        decides = statement[0].format(row=path[1]) if statement is not None else None
+        if field in _MERGED:
+            return work, _MERGED[field][0].format(row=path[1]), _MERGED[field][1], decides
+        return (work, statement[1].format(row=path[1]) + ".text", None, decides) if statement is not None else None
 
     def normalisation(self, difference: Difference) -> bool:
-        return (difference.reference, difference.projected) in _EQUAL
+        return _paired(difference.reference, difference.projected, _EQUAL)
 
     def empty_anchor(self, difference: Difference) -> bool:
-        path, relation = difference.path, self.relation(difference.path)
-        anchor = path[0] == "edges" and path[2:] == ("sourceAnchor",) and difference.reference == _EMPTY_ANCHOR
-        return anchor and difference.projected is _ABSENT and relation is not None and relation.cited is None
+        path, found = difference.path, self.relation(difference.path)
+        anchor = path[0] == "edges" and path[2:] == ("sourceAnchor",) and _same(difference.reference, _EMPTY_ANCHOR)
+        return anchor and difference.projected is _ABSENT and found is not None and found[1].cited is None
 
     def null_work(self, difference: Difference) -> bool:
         resource = self.resources.get(difference.path[1]) if _field(difference.path) == ("resources", "work") else None
         return resource is not None and resource.described_by is None and difference.reference is None and difference.projected is _ABSENT
 
     def null_page(self, difference: Difference) -> bool:
-        link = self.link(difference.path)
-        page = link is not None and difference.path[4] == "pg" and link.locator.page is None
+        linked = self.link(difference.path)
+        page = linked is not None and difference.path[4] == "pg" and linked[1].locator.page is None
         return page and difference.reference is None and difference.projected is _ABSENT
 
     def d2_marker(self, difference: Difference) -> bool:
-        found = self.statement(difference.path)
-        if found is None or found[1]:
+        found = self.record_field(difference.path)
+        if found is None:
             return False
-        return difference.reference == found[0] and difference.projected == found[0] + self.marker
+        owner, field, _, item = found
+        text = _resolve(owner, field)
+        if item is None or not isinstance(text, str) or self.checked(owner, item):
+            return False
+        return _same(difference.reference, text) and _same(difference.projected, text + self.marker)
 
     def pdf_target(self, difference: Difference) -> bool:
         path, work = difference.path, self.work(difference.path)
@@ -249,52 +346,80 @@ class _Rules:
         if pdf is None or len(path) < 3:  # noqa: PLR2004 - payload key, row and field
             return False
         if path[0] == "papers" and path[2:] == ("pdf",):
-            return difference.projected == self.pdf_base + pdf.name
+            return _same(difference.projected, self.pdf_base + pdf.name)
         if path[0] != "ideas" or path[2] != "target":
             return False
         before, after = (side.get(path[1], {}).get("target", _ABSENT) for side in self.ideas)
         derived = {"url": self.pdf_base + pdf.name, "kind": "pdf", "label": PDF_LABEL}
-        return after == derived and (before is _ABSENT or (isinstance(before, dict) and before.get("kind") == "pdf"))
+        return _same(after, derived) and (before is _ABSENT or (isinstance(before, dict) and _same(before.get("kind"), "pdf")))
 
     def access_union(self, difference: Difference) -> bool:
-        path = difference.path
-        if len(path) != 2 or path[0] not in ("publicationAccess", "paperWebAccess"):  # noqa: PLR2004
-            return False
-        union: dict[str, Any] = {}
-        for row in [*self.reference.dataset.get("publicationAccess", {}).get(path[1], []), *self.reference.web_access.get(path[1], [])]:
-            union.setdefault(row["url"], row)
-        return difference.projected == list(union.values())
+        return _access(difference.path) and _same(difference.projected, self.template(difference))
 
     def canonical_merge(self, difference: Difference) -> bool:
-        path, work = difference.path, self.work(difference.path)
+        path, work, template = difference.path, self.work(difference.path), self.template(difference)
         cell = len(path) == 4 and path[0::2] == ("papers", "conservation") and path[3] in self.columns  # noqa: PLR2004 - a matrix cell
-        merged: tuple[str, object] | None = (f"matrix.cells.{self.columns[path[3]]}", EMPTY_CELL) if cell else _MERGED.get(_field(path))
+        merged: tuple[str, object] | None = (f"{_CELL}{self.columns[path[3]]}", EMPTY_CELL) if cell else _MERGED.get(_field(path))
         if work is None or merged is None:
             return False
         field = merged[0].format(row=path[1])
-        graph = (item.source.artifact == "graph" and item.field == field and item.value == difference.reference for item in work.alternatives)
-        return any(graph) and difference.projected == self.canonical(work, field, merged[1])
+        graph = (item.source.artifact == "graph" and item.field == field and _same(item.value, template) for item in work.alternatives)
+        statement = _STATEMENTS.get(_field(path))  # a cell path has no (payload key, row field), so no statement
+        item = statement[0].format(row=path[1]) if statement is not None else None
+        return any(graph) and _same(difference.projected, self.canonical(work, field, merged[1], item))
+
+    def migration_rule(self, difference: Difference) -> bool:
+        found = self.record_field(difference.path)
+        if found is None:
+            return False
+        owner, field, default, item = found
+        template = self.template(difference)
+        resolved = [entry for entry in owner.audit if (entry.run, entry.action, entry.field) == (migration_rules.RUN, "alternative_resolved", field)]
+        readings = [reading for entry in resolved for reading in entry.readings]
+        graph = (reading.source.artifact == "graph" and reading.field == field and _same(reading.value, template) for reading in readings)
+        held = any(_paired(template, _page(field, entry.previous), _EMPTY) for entry in resolved) or any(graph)
+        current = self.canonical(owner, field, default, item)
+        return held and current is not _ABSENT and _same(difference.projected, current)
 
     def legend_rebuild(self, difference: Difference) -> bool:
         path = difference.path
-        return path[0] == "evidenceNames" and len(path) == 2 and difference.projected == self.legend.get(path[1], _ABSENT)  # noqa: PLR2004
+        return path[0] == "evidenceNames" and len(path) == 2 and _same(difference.projected, self.legend.get(path[1], _ABSENT))  # noqa: PLR2004
 
     def explain(self, difference: Difference) -> str | None:
         return next((name for name, rule in self.rules if rule(difference)), None)
 
 
-def _resolve(work: schema.Work, field: str) -> object:
+def _resolve(owner: _Owner, field: str) -> object:
     """Return the record value at a field path, `(absent)` when the path names nothing."""
     try:
-        return schema.resolve_field(work, field)
+        return schema.resolve_field(owner, field)
     except LookupError:
         return _ABSENT
 
 
-def compare(
-    reference: PagePayloads, projected: PagePayloads, project: store.Project, *, graph_columns: Mapping[str, str], pdf_base: str
+def applies(project: store.Project) -> bool:
+    """Return whether the round trip applies: no work or resource carries a check or an audit entry of another run than the migration.
+
+    The round trip is the migration's acceptance on the migration snapshot; checks come only from the review, and an
+    entry of another run marks a review's changes, which no rule explains (module notes).
+    """
+    owners: list[_Owner] = [*project.works.values(), *project.resources.values()]
+    return not any(owner.checks for owner in owners) and all(entry.run == migration_rules.RUN for owner in owners for entry in owner.audit)
+
+
+def compare(  # noqa: PLR0913 - the two payloads, the project and the projection's three inputs
+    reference: PagePayloads,
+    projected: PagePayloads,
+    project: store.Project,
+    *,
+    graph_columns: Mapping[str, str],
+    pdf_base: str,
+    bindings: Mapping[str, schema.EvidenceBinding],
 ) -> RoundTripReport:
     """Compare a template's payloads with the projected ones and explain each difference by a named rule.
+
+    The round trip is the migration's acceptance: its callers compare a project only where `applies` holds, since a
+    review's changes stay unexplained.
 
     Parameters
     ----------
@@ -308,6 +433,8 @@ def compare(
         The projection's map of page conservation key to matrix column.
     pdf_base : str
         The projection's prefix of a filed PDF's name.
+    bindings : Mapping[str, schema.EvidenceBinding]
+        The projection's current binding of each work's PDF by work key, so the D2 rule judges as the projection marked.
 
     Returns
     -------
@@ -317,7 +444,7 @@ def compare(
     Raises
     ------
     ValueError
-        If rows of a list table repeat an identity or a relation of the project has no legacy kind and index.
+        If rows of a list table repeat an identity.
 
     """
     found: list[Difference] = []
@@ -341,7 +468,7 @@ def compare(
         ("evidenceNames", reference.legend, projected.legend),
     ):
         _walk((name,), dict(old), dict(new), found)
-    rules, counts, unexplained = _Rules(reference, projected, project, graph_columns, pdf_base), Counter[tuple[str, str]](), list(fixed)
+    rules, counts, unexplained = _Rules(reference, projected, project, graph_columns, pdf_base, bindings), Counter[tuple[str, str]](), list(fixed)
     for difference in found:
         if (rule := rules.explain(difference)) is None:
             unexplained.append(difference)

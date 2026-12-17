@@ -4,6 +4,7 @@ Responsibilities:
   - Check the summary counts, the grouping of alternatives by field kind (list selectors folded) and of issues by kind,
     the deterministic order by record key and then field, the canonical value beside each alternative, the alternatives
     of resources and long values rendered in full
+  - Check the count of readings resolved by migration rules per rule and field kind, and its empty form
   - Check that every entry stays on one line when a source reference or an issue subject holds a line break
 
 Design principles:
@@ -18,6 +19,7 @@ from types import MappingProxyType
 
 from src.migration import migration_records as records
 from src.migration import migration_report as report
+from src.migration import migration_rules as rules
 from src.project import project_schema as schema
 from src.project import project_store as store
 
@@ -86,6 +88,20 @@ def test_report_groups_and_orders() -> None:
     missing = [line for line in lines if line.startswith("- 20") and "does not exist" in line]
     assert missing == ["- 2020_alpha: a.pdf does not exist", "- 2021_beta: b.pdf does not exist"]
     assert text == report.render_report(_project())
+
+
+def test_report_counts_the_readings_resolved_by_rules() -> None:
+    section = "## Readings resolved by migration rules"
+    unresolved = report.render_report(_project()).splitlines()
+    assert unresolved[unresolved.index(section) + 2] == "None."
+    project = _project()
+    beta, alpha = project.works.values()
+    empty = [_alternative(f"implementations[{legacy_id}].physics", []) for legacy_id in ("B1", "A9")]  # two fields of one kind
+    alpha = alpha.model_copy(update={"alternatives": [*alpha.alternatives, *empty]})
+    lines = report.render_report(rules.resolve(replace(project, works=MappingProxyType({beta.key: beta, alpha.key: alpha})))).splitlines()
+    at = lines.index(section)
+    assert lines[at + 2 : at + 5] == ["- empty_reading · implementations[].physics: 2", "- publication_url · metadata.url: 1", ""]
+    assert "- alternatives: 4" in lines  # the resolved readings left the alternatives
 
 
 def test_report_renders_long_values_in_full() -> None:

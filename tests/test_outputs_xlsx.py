@@ -1,25 +1,29 @@
-"""Tests of the workbook output: the row grain of the six sheets, the marking of unverified statements, headers and writing.
+"""Tests of the workbook output: the row grain of the six sheets, the marking of unchecked statements, headers and writing.
 
 Responsibilities:
   - Build one small synthetic project (two works, three implementations, a block in two method groups, a group without a guiding
-    question, a question that equals a guiding question and one that does not) and read the built workbook back with openpyxl;
-    single tests first edit one work or taxonomy file of their own copy
-  - Check what each sheet holds, in order: overview with its links and counts (an unverified matrix scope included),
-    implementations with the labels of all assignments, method tree in block order, approach comparison, research questions with
-    one group per guiding-question name and the group of the other questions, and original physics
-  - Check the D2 marking on every statement-bearing sheet (italic grey text and the status word next to it, none on verified
-    text), texts that look like a formula or an error value staying strings, XML-invalid characters dropped from texts and link
-    targets, the refusal of a text beyond the cell limit, the headers in both project languages, equal content and fixed
-    document times from two builds, and the refusal of an existing output without a stray temporary file
+    question, a question that equals a guiding question and one that does not, Alpha's PDF filed and its implementation I1
+    checked against it) and read the built workbook back with openpyxl; single tests first edit one work or taxonomy file of
+    their own copy
+  - Check what each sheet holds, in order: overview with its links and counts (an unchecked matrix scope included, a checked one
+    not), implementations with the labels of all assignments, method tree in block order, approach comparison, research
+    questions with one group per guiding-question name and the group of the other questions, and original physics
+  - Check the D2 marking on every statement-bearing sheet (italic grey text and the locator's status word next to it, none and
+    the word for checked on the text of a checked implementation, also when a check no longer recomputes), texts that look like
+    a formula or an error value staying strings, XML-invalid characters dropped from texts and link targets, the refusal of a
+    text beyond the cell limit, the headers in both project languages, equal content and fixed document times from two builds,
+    and the refusal of an existing output without a stray temporary file
 
 Design principles:
-  - The project folder is written by `write_record` from validated dictionaries, so the build reads what the store loads
+  - The project folder is written by `write_record` from validated dictionaries, so the build reads what the store loads; the
+    page-text cache lies next to the project folder
   - Assertions name sheet names and cell values by language table entries only where the language is the tested contract
 
 This module does NOT:
   - Test the project store, the record schema or the column widths
 """
 
+import hashlib
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +35,9 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pydantic import BaseModel
 
+from src.evidence import evidence_text as text
 from src.outputs import outputs_xlsx as xlsx
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 
@@ -88,6 +94,32 @@ STATEMENT_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _pdf(page_texts: tuple[str, ...]) -> bytes:
+    """Build a PDF with one Helvetica line per page (the builder of test_evidence_text)."""
+    count = len(page_texts)
+    kids = " ".join(f"{3 + i} 0 R" for i in range(count))
+    font = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode()]
+    objects.extend(
+        f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 300] /Contents {3 + count + i} 0 R /Resources {font} >>".encode() for i in range(count)
+    )
+    for content in page_texts:
+        stream = f"BT /F1 10 Tf 20 150 Td ({content}) Tj ET".encode()
+        objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    body = b"%PDF-1.4\n"
+    offsets = []
+    for number, obj in enumerate(objects, start=1):
+        offsets.append(len(body))
+        body += b"%d 0 obj\n" % number + obj + b"\nendobj\n"
+    xref = len(body)
+    body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return body + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+
+
+_PDF = _pdf(("Alpha",))
+
+
 def _implementation(legacy_id: str, name: str, question: str, how: dict[str, Any], blocks: list[str], **fields: object) -> dict[str, Any]:
     return {
         "legacy_id": legacy_id,
@@ -118,8 +150,11 @@ def _write_taxonomy(folder: Path, name: str, entries: list[dict[str, Any]]) -> N
 
 
 def _write_project(folder: Path, language: str = "en", second_name: str = "Impl two") -> Path:
-    for name in ("taxonomy", "works", "resources"):
+    """Write the project folder, file Alpha's PDF, create the cache next to the folder and check implementation I1."""
+    for name in ("taxonomy", "works", "resources", "pdfs"):
         (folder / name).mkdir(parents=True)
+    (folder.parent / "cache").mkdir(exist_ok=True)
+    (folder / "pdfs" / f"{ALPHA}.pdf").write_bytes(_PDF)
     store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate({**SETTINGS, "language": language}))
     for name, (_, entries) in TAXONOMY.items():
         _write_taxonomy(folder, name, entries)
@@ -136,11 +171,22 @@ def _write_project(folder: Path, language: str = "en", second_name: str = "Impl 
             "weights": [{"label": "Weights", "url": "https://example.org/weights"}],
         },
     )
-    alpha["metadata"].update(doi="10.1000/x", pdf={"name": f"{ALPHA}.pdf"})
+    alpha["metadata"].update(doi="10.1000/x", pdf={"name": f"{ALPHA}.pdf", "sha256": hashlib.sha256(_PDF).hexdigest()})
     beta = _work(BETA, "Beta 2021", [_implementation("I3", "Impl three", "Question two", NEEDS_REVIEW, ["A2"], physics=["P1", "P2"])])
     for key, data in ((ALPHA, alpha), (BETA, beta)):
         store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(data))
+    _check(folder, "implementations[I1]")
     return folder
+
+
+def _check(folder: Path, path: str) -> None:
+    """Record a check of Alpha's item at the path against the current binding of its PDF, replacing one of the same path."""
+    binding = checks.binding(text.load_page_texts(folder / "pdfs" / f"{ALPHA}.pdf", folder.parent / "cache"))
+    work_path = folder / "works" / f"{ALPHA}.yaml"
+    work = schema.Work.model_validate(store.read_yaml(work_path))
+    data = {"field": path, "outcome": "confirmed", "digest": checks.item_digest(work, path, binding), "worker": "w", "checker": "c", "run": "run1"}
+    check = schema.Check.model_validate(data | {"evidence": binding.model_dump()})
+    store.write_record(work_path, work.model_copy(update={"checks": [*(item for item in work.checks if item.field != path), check]}))
 
 
 def _edit_work(folder: Path, key: str, edit: Callable[[dict[str, Any]], object]) -> None:
@@ -153,18 +199,18 @@ def _edit_work(folder: Path, key: str, edit: Callable[[dict[str, Any]], object])
 
 
 def _build(folder: Path) -> Workbook:
-    """Build the workbook of a project folder next to the folder and return it reopened."""
+    """Build the workbook of a project folder next to the folder, with the cache next to it, and return it reopened."""
     out = folder.parent / "demo.xlsx"
-    xlsx.build_xlsx(folder, out)
+    xlsx.build_xlsx(folder, out, folder.parent / "cache")
     return load_workbook(out)
 
 
 @pytest.fixture(scope="module")
 def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[xlsx.XlsxSummary, Workbook]:
     """Return the summary and the reopened workbook of the English project."""
-    folder = _write_project(tmp_path_factory.mktemp("project"))
+    folder = _write_project(tmp_path_factory.mktemp("built") / "project")
     out = tmp_path_factory.mktemp("out") / "demo.xlsx"
-    return xlsx.build_xlsx(folder, out), load_workbook(out)
+    return xlsx.build_xlsx(folder, out, folder.parent / "cache"), load_workbook(out)
 
 
 def _rows(sheet: Worksheet, *columns: int) -> list[tuple[Any, ...]]:
@@ -194,11 +240,13 @@ def test_overview_has_a_row_per_work_with_links_and_counts(built: tuple[xlsx.Xls
     assert [sheet[f"{column}4"].value for column in "HIJK"] == [None] * 4
 
 
-def test_overview_counts_an_unverified_matrix_scope(tmp_path: Path) -> None:
+def test_overview_counts_an_unchecked_matrix_scope_and_not_a_checked_one(tmp_path: Path) -> None:
     folder = _write_project(tmp_path / "project")
-    _edit_work(folder, BETA, lambda work: work["implementations"][0]["how"].update(locator=VERIFIED))
-    _edit_work(folder, BETA, lambda work: work["matrix"].update(scope={"text": "Scope.", "locator": UNVERIFIED}))
-    assert _build(folder)["Overview"]["M4"].value == 1  # the scope is the only unverified statement of Beta
+    _edit_work(folder, ALPHA, lambda work: work["matrix"].update(scope={"text": "Scope.", "locator": VERIFIED}))
+    assert _build(folder)["Overview"]["M3"].value == 4  # I2 how and transfer, the claim and the unchecked scope
+    (tmp_path / "demo.xlsx").unlink()
+    _check(folder, "matrix.scope")
+    assert _build(folder)["Overview"]["M3"].value == 3
 
 
 def test_implementations_have_a_row_each(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
@@ -305,21 +353,32 @@ def test_physics_has_a_row_per_implementation_with_a_tag(built: tuple[xlsx.XlsxS
     assert _rows(workbook["Original physics"], 1, 3, 4) == [("Mass", "Impl one", "Section 3"), ("Mass; Energy", "Impl three", None)]
 
 
-def test_unverified_statements_are_marked_with_their_status(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+def test_unchecked_statements_are_marked_with_their_status(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
     summary, workbook = built
     sheet = workbook["Implementations"]
-    assert (_marked(sheet, "F3"), sheet["G3"].value) == (False, "verified")  # I1 how
+    assert (_marked(sheet, "F3"), sheet["G3"].value) == (False, "checked")  # I1 how, checked
     assert (_marked(sheet, "F4"), sheet["G4"].value, _marked(sheet, "H4"), sheet["I4"].value) == (True, "unverified", True, "unverified")  # I2
     assert (_marked(sheet, "F5"), sheet["G5"].value) == (True, "needs review")  # I3 how
     assert (sheet["H3"].value, sheet["I3"].value, _marked(sheet, "H3")) == (None, None, False)  # no transfer, nothing to mark
     assert summary.marked_cells == 14  # implementations 3, tree 5, comparison 3, questions 2, physics 1, overview none
 
 
-@pytest.mark.parametrize(("status", "word", "marked"), [("verified_normalized", "verified (normalized)", False), ("no_text", "no text", True)])
-def test_every_statement_sheet_marks_by_status_with_the_status_next_to_it(tmp_path: Path, status: str, word: str, *, marked: bool) -> None:
+@pytest.mark.parametrize(
+    ("rechecked", "status", "word", "marked"),
+    [
+        (True, "verified_normalized", "checked", False),
+        (False, "verified_normalized", "verified (normalized)", True),
+        (False, "no_text", "no text", True),
+    ],
+)
+def test_every_statement_sheet_marks_unless_the_implementation_is_checked(
+    tmp_path: Path, status: str, word: str, *, rechecked: bool, marked: bool
+) -> None:
     folder = _write_project(tmp_path / "project")
     statement = {"text": "Stated.", "locator": {**VERIFIED, "status": status}}
-    _edit_work(folder, ALPHA, lambda work: work["implementations"][0].update(how=statement, transfer=statement))  # I1
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][0].update(how=statement, transfer=statement))  # I1: its check no longer recomputes
+    if rechecked:
+        _check(folder, "implementations[I1]")
     workbook = _build(folder)
     for name, pairs in STATEMENT_COLUMNS.items():
         sheet = workbook[name]
@@ -344,7 +403,7 @@ def test_characters_outside_xml_are_dropped_from_texts_and_link_targets(tmp_path
 @pytest.mark.parametrize("text", ["x" * 32_768, "\U0001f600" * 16_384], ids=["ascii", "astral"])  # 32,768 UTF-16 code units each
 def test_a_text_beyond_the_cell_limit_refuses_the_build(tmp_path: Path, text: str) -> None:
     folder = _write_project(tmp_path / "project")
-    _edit_work(folder, ALPHA, lambda work: work["implementations"][0]["how"].update(text=text))  # I1, verified
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][0]["how"].update(text=text))  # I1
     with pytest.raises(ValueError, match=rf"sheet 'Implementations', cell F3 \(work {ALPHA}, implementation I1\)"):
         _build(folder)
     assert not (tmp_path / "demo.xlsx").exists()
@@ -355,15 +414,16 @@ def test_headers_and_status_words_follow_the_project_language(tmp_path: Path) ->
     assert workbook.sheetnames == ["Übersicht", "Umsetzungen", "Methodenbaum", "Ansatzvergleich", "Forschungsfragen", "Originalphysik"]
     sheet = workbook["Umsetzungen"]
     assert [sheet["A2"].value, sheet["F2"].value, sheet["G2"].value] == ["Schlüssel", "Wie", "Status Wie"]
-    assert sheet["G4"].value == "ungeprüft"
-    assert "nicht verifiziert" in workbook["Übersicht"]["A1"].value
+    assert (sheet["G3"].value, sheet["G4"].value) == ("geprüft", "ungeprüft")  # I1 checked, I2 by its locator status
+    assert "aktuelle PDF" in workbook["Übersicht"]["A1"].value
+    assert workbook["Übersicht"]["M2"].value == "Ungeprüfte Aussagen"
     assert [row[0] for row in workbook["Forschungsfragen"].iter_rows(min_row=3, values_only=True)][-1] == "(andere)"
 
 
 def test_two_builds_have_equal_content_and_fixed_document_times(tmp_path: Path) -> None:
     folder = _write_project(tmp_path / "project")
-    first, second = tmp_path / "first.xlsx", tmp_path / "second.xlsx"
-    assert xlsx.build_xlsx(folder, first) == xlsx.build_xlsx(folder, second)
+    first, second, cache = tmp_path / "first.xlsx", tmp_path / "second.xlsx", tmp_path / "cache"
+    assert xlsx.build_xlsx(folder, first, cache) == xlsx.build_xlsx(folder, second, cache)
     one, two = load_workbook(first), load_workbook(second)
     assert one.sheetnames == two.sheetnames
     for name in one.sheetnames:
@@ -378,6 +438,6 @@ def test_an_existing_output_is_refused_and_leaves_no_temporary_file(tmp_path: Pa
     out.parent.mkdir()
     out.write_text("keep", encoding="utf-8")
     with pytest.raises(FileExistsError):
-        xlsx.build_xlsx(folder, out)
+        xlsx.build_xlsx(folder, out, tmp_path / "cache")
     assert out.read_text(encoding="utf-8") == "keep"
     assert [path.name for path in out.parent.iterdir()] == ["demo.xlsx"]

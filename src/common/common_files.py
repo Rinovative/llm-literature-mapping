@@ -2,13 +2,18 @@
 
 Responsibilities:
   - Write a text (UTF-8) or bytes through a temporary file in the target folder and publish it in one step: `write_new_text`
-    and `write_new_bytes` link it to a path that does not exist yet, `replace_text` renames a text over a path that may exist
+    and `write_new_bytes` link it to a path that does not exist yet, `replace_text` renames a text over a path that may exist,
+    through a temporary file of a random name or of the name its caller gives
+  - Flush a folder's entries to disk (`sync_folder`), for callers that order several publications against a crash
 
 Design principles:
   - `write_new_text` and `write_new_bytes` never overwrite: the hard link fails when the path exists, unlike a rename
   - A reader sees the old or the new content of the path, never a partial text
+  - Durable on return: the temporary file is fsynced before its publication and the folder after it, so a crash after
+    the call never loses the new name or finds it with partial content
   - Leaves no temporary file behind: SIGTERM (a Slurm cancellation or time limit) is deferred while one exists, and a
-    deferred SIGTERM ends the process after the cleanup also when the write or the publication failed
+    deferred SIGTERM ends the process after the cleanup also when the write or the publication failed; a temporary
+    name the caller gives is created exclusively, so an existing file or symbolic link of that name is never written
 
 This module does NOT:
   - Create folders, choose paths or keep a backup of the replaced file
@@ -19,18 +24,38 @@ import signal
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import IO
 
 
-def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], object]) -> None:
-    """Write the text (as UTF-8) or bytes to a temporary file next to the path and publish it with the given step (a link or a rename)."""
+def sync_folder(folder: Path) -> None:
+    """Flush the entries of a folder to disk (`fsync` of the directory), so a created, renamed or removed name survives a crash."""
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], object], temporary: str | None = None) -> None:
+    """Write the text (UTF-8) or bytes to a fsynced temporary file next to the path, publish it (a link or a rename), fsync the folder.
+
+    The temporary file has the given name, created exclusively, else a fresh random one.
+    """
     noted: list[int] = []
     previous = signal.signal(signal.SIGTERM, lambda signum, _frame: noted.append(signum))
     try:
-        handle = tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)  # noqa: SIM115 - closed below, before the publication
+        handle: IO[bytes] = (
+            tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)  # noqa: SIM115 - closed below, before the publication
+            if temporary is None
+            else (path.parent / temporary).open("xb")  # exclusive: an existing name, a symbolic link included, refuses
+        )
         try:
             with handle:
                 handle.write(data.encode("utf-8") if isinstance(data, str) else data)
+                handle.flush()
+                os.fsync(handle.fileno())  # the content is durable before its name is
             publish(handle.name, path)
+            sync_folder(path.parent)
         finally:
             Path(handle.name).unlink(missing_ok=True)  # a rename already moved it
     except Exception as error:
@@ -96,7 +121,7 @@ def write_new_bytes(path: Path, data: bytes) -> None:
     _publish(path, data, os.link)
 
 
-def replace_text(path: Path, text: str) -> None:
+def replace_text(path: Path, text: str, *, temporary: str | None = None) -> None:
     """Publish the text atomically under a path that may exist; an existing file is replaced.
 
     Parameters
@@ -105,9 +130,14 @@ def replace_text(path: Path, text: str) -> None:
         New or existing file; its folder must exist.
     text : str
         Content, written as UTF-8.
+    temporary : str | None
+        Name of the temporary file in the path's folder, created exclusively, so a caller that names it can find and
+        remove what a killed process left there; None draws a fresh random name.
 
     Raises
     ------
+    FileExistsError
+        If a file or symbolic link of the temporary name exists; it stays untouched.
     SystemExit
         With 128 plus the signal number when SIGTERM arrived during the write, after the temporary file is gone; also when the
         write or the rename failed, then chained from that error.
@@ -118,4 +148,4 @@ def replace_text(path: Path, text: str) -> None:
     The new file has the permissions of a temporary file (owner only), not those of the file it replaces.
 
     """
-    _publish(path, text, os.replace)
+    _publish(path, text, os.replace, temporary)

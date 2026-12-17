@@ -1,0 +1,824 @@
+"""Tests of the review runner: agent calls through a fake launcher, parallel groups, resume from files, failures and the derived files.
+
+Responsibilities:
+  - Check a full run of two groups with overlapping calls that reaches the outcome in both, the exact argv of both
+    CLIs, each call's stem reserved by its `.out` before the launch, the answer linked from the run folder, the call
+    evidence and a skipped stage; a disputed unit that reaches correction with the worker's model and then the
+    arbiter with its own; absolute codex paths for a relative run folder; the removal of exactly one enclosing fence
+    (three backticks inside a content line are content, a line that starts with them keeps the message as it is)
+  - Check each resume state (no folder, a stage's record, a gated file without record moved aside, an answer without
+    gated file, a task without answer, no task after a done stage, an outcome without record, a finished group), the
+    durable order of a move aside, a preparation interrupted before its group existed (prepared again, its hidden
+    folder kept and listed), and the refusal of a start with other works, group size or models, of a first plan in a
+    run folder that holds a group and of a group whose works or models differ from its plan
+  - Check a failed call then success, a refused answer moved aside and retried with its reason, also after a restart,
+    a project that stops loading during a call stopping the start, exhausted attempts in one group while the other
+    finishes, a timeout, a codex call without final message and one whose message cannot be read, and SIGTERM between a
+    launch and its registration, while a timed-out call is killed and while calls run (every call killed and recorded,
+    no answer); a SIGTERM noted while a call's evidence is written (one evidence per call), and a failed recording or a
+    second SIGTERM at the end of a start (every other call still killed, reaped and recorded); an unknown model id and a
+    start off the main thread refused before anything is written
+  - Check the run lock shared with apply (a start refuses while another process holds it; an apply in another process
+    and in this one refuses while a start holds it), an apply after the runner finished every planned group, which
+    applies them all, `identification_proposals.yaml` and `report.md` (exact sums,
+    unknown and partial figures), `read_proposals` refusing a repeated work and each malformed field, and that the
+    script's three subcommands parse and delegate
+
+Design principles:
+  - The launcher runs a small Python fake that prints canned claude JSON or codex events and writes the final message;
+    claude and codex never run
+  - The answers are built from the tasks the stages wrote, as in test_review_stages; the demo project, its PDFs and
+    page-text cache come from its `_write_project`
+  - One full run is built once per module; each resume state is that run with the files of the later steps removed
+  - The mount table is a test file naming the root as ext4 for the whole module, so the run lock's file system check
+    passes wherever tests run
+
+This module does NOT:
+  - Check the stage functions or apply themselves (test_review_stages, test_review_apply)
+"""
+
+import concurrent.futures
+import dataclasses
+import errno
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import IO, Any
+
+import pytest
+import yaml
+from test_review_apply import _held
+from test_review_manifest import BETA, EPSILON, GAMMA
+from test_review_stages import IDENTITY, WORKER, _write_project
+
+from src.common import common_files
+from src.project import project_store as store
+from src.review import review_apply, review_run
+from src.review import review_manifest as manifest
+from src.review import review_model as model
+from src.review import review_stages as stages
+
+MODELS = {
+    "worker": model.ModelConfig(model="claude-test-worker", effort="high"),
+    "checker": model.ModelConfig(model="gpt-test-checker", effort="max"),
+    "arbiter": model.ModelConfig(model="claude-test-arbiter", effort="high"),
+}
+CODEX_WORKER = {**MODELS, "worker": model.ModelConfig(model="gpt-test-worker", effort="high")}
+OTHER = model.ModelConfig(model="claude-other", effort="high")
+FAKE = """
+import json, os, sys, time
+spec = json.loads(open(sys.argv[1]).read())
+cli = sys.argv[2:]
+open(sys.argv[1] + ".pid", "w").write(str(os.getpid()))
+start = time.time()
+time.sleep(spec["sleep"])
+if cli[0] == "claude":
+    sys.stdin.read()
+    print(json.dumps({"type": "result", "is_error": False, "result": spec["message"], "session_id": "s", **spec["claude"]}))
+else:
+    target = cli[cli.index("-o") + 1]
+    if spec["folder"]:
+        os.mkdir(target)
+    elif spec["message"] is not None:
+        open(target, "w").write(spec["message"])
+    print(json.dumps({"type": "thread.started"}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 7}}))
+open(sys.argv[1] + ".times", "w").write(json.dumps([start, time.time()]))
+sys.exit(spec["exit"])
+"""
+USAGE = {"input_tokens": 10, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 3, "output_tokens": 2}
+CLAUDE_REPORT = {"total_cost_usd": 0.25, "usage": USAGE}  # what the fake claude reports besides its result
+CLAUDE = ["claude", "-p", "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob"]
+APPLY = (  # an apply in another process, with the test's mount table
+    "import sys; from pathlib import Path; from src.review import review_apply; "
+    "review_apply.MOUNTS = Path(sys.argv[1]); review_apply.apply(*map(Path, sys.argv[2:]))"
+)
+
+
+def _yaml(path: Path) -> Any:  # noqa: ANN401 - parsed YAML
+    return store.read_yaml(path)
+
+
+def _worker(folder: Path) -> dict[str, Any]:
+    keys = [entry["key"] for entry in _yaml(folder / "manifest.yaml")]
+    return {"candidates": {key: WORKER[key] for key in keys if key in WORKER}}
+
+
+def _checker(folder: Path) -> dict[str, Any]:
+    """Return ok for every position and complete slots for every in-scope work."""
+    task, manifests = _yaml(folder / "checker.task.yaml"), _yaml(folder / "manifest.yaml")
+    verdicts = [
+        {"work": entry["work"], "item": entry["item"], "ref": entry["ref"], "verdict": "ok", "reason": "holds"} for entry in task["positions"]
+    ]
+    slots = [{"work": entry["key"], "slot": slot, "proposals": []} for entry in manifests if entry["in_scope"] for slot in manifest.SLOTS]
+    return {"verdicts": verdicts, "completeness": slots}
+
+
+def _objecting(folder: Path) -> dict[str, Any]:
+    """Return the checker's answer with an objection without proposal to BETA's mass cell, which disputes it."""
+    answer = _checker(folder)
+    for verdict in answer["verdicts"]:
+        if verdict["item"] == "matrix.cells.mass":
+            verdict.update(verdict="objection", reason="the code is missing")
+    return answer
+
+
+def _correction(folder: Path) -> dict[str, Any]:
+    """Return a keep of the worker's position for every dispute."""
+    disputes = _yaml(folder / "correction.task.yaml")["disputes"]
+    return {
+        "replies": [
+            {"work": entry["work"], "item": entry["item"], "ref": entry["worker"]["ref"], "reply": "keep", "reason": "no code fits"}
+            for entry in disputes
+        ]
+    }
+
+
+def _arbiter(folder: Path) -> dict[str, Any]:
+    """Return a decline of every case."""
+    cases = _yaml(folder / "arbiter.task.yaml")["cases"]
+    return {"decisions": [{"work": entry["work"], "item": entry["item"], "choice": "decline", "reason": "no code fits"} for entry in cases]}
+
+
+ANSWERS: dict[str, Callable[[Path], dict[str, Any]]] = {"worker": _worker, "checker": _checker, "correction": _correction, "arbiter": _arbiter}
+
+
+@dataclasses.dataclass
+class Fake:
+    """The injected launcher: records each call and runs the fake with the default answer, changed per call by `change`."""
+
+    folder: Path
+    change: Callable[[str, str, int], Mapping[str, Any]] = lambda _group, _stage, _index: {}
+    calls: list[tuple[str, str, list[str], str]] = dataclasses.field(default_factory=list)
+    outs: list[str] = dataclasses.field(default_factory=list)  # the file name of each call's stdout
+
+    def __call__(self, argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        """Record the call, write its spec and start the fake with the CLI's argv in a new session."""
+        if isinstance(stdin, int):
+            prompt = argv[-1]
+        else:
+            prompt = stdin.read().decode("utf-8")
+            stdin.seek(0)
+        found = re.search(r"(\w+)\.task\.yaml", prompt)
+        assert found is not None
+        stage = found[1]
+        index = sum(1 for group, done, *_ in self.calls if (group, done) == (cwd.name, stage))
+        self.calls.append((cwd.name, stage, list(argv), prompt))
+        self.outs.append(Path(stdout.name).name if isinstance(stdout.name, str) else "")
+        message = yaml.safe_dump(ANSWERS[stage](cwd), sort_keys=False)
+        spec = {"message": message, "sleep": 0, "exit": 0, "claude": CLAUDE_REPORT, "folder": False} | dict(self.change(cwd.name, stage, index))
+        path = self.folder / f"call-{len(self.calls)}.json"
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        script = self.folder / "fake.py"
+        return subprocess.Popen(  # noqa: S603 - the test's own fake script
+            [sys.executable, str(script), str(path), *argv], cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True
+        )
+
+    def stages(self) -> list[tuple[str, str]]:
+        """Return the group and stage of every call."""
+        return [(group, stage) for group, stage, *_ in self.calls]
+
+
+@dataclasses.dataclass(frozen=True)
+class Root:
+    """A project, its cache, a run folder and the fake's folder under one root."""
+
+    path: Path
+
+    @property
+    def project(self) -> Path:
+        """The project folder."""
+        return self.path / "demo"
+
+    @property
+    def cache(self) -> Path:
+        """The page-text cache folder."""
+        return self.path / "cache"
+
+    @property
+    def run(self) -> Path:
+        """The run folder."""
+        return self.path / "runs" / "run-1"
+
+    def fake(self, change: Callable[[str, str, int], Mapping[str, Any]] | None = None) -> Fake:
+        """Return a fresh fake launcher writing its specs into the root."""
+        return Fake(self.path / "fake") if change is None else Fake(self.path / "fake", change)
+
+    def start(self, launcher: review_run.Launcher, **given: Any) -> review_run.RunResult:  # noqa: ANN401 - the keyword arguments of run
+        """Start the runner on the root with the launcher and the test models unless given."""
+        return review_run.run(self.project, self.run, self.cache, launcher=launcher, **({"models": MODELS} | given))
+
+
+def _pid_gone(spec: Path) -> bool:
+    try:
+        os.kill(int(Path(f"{spec}.pid").read_text(encoding="utf-8")), 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _evidence(root: Root, stem: str) -> dict[str, Any]:
+    """Return the call evidence `<run>/<stem>.json`."""
+    found = json.loads((root.run / f"{stem}.json").read_text(encoding="utf-8"))
+    assert isinstance(found, dict)
+    return found
+
+
+@pytest.fixture(scope="module", autouse=True)
+def local_mounts(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Point the mount table at a test file naming the root as ext4, for the whole module."""
+    mounts = tmp_path_factory.mktemp("mounts") / "mounts"
+    mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(review_apply, "MOUNTS", mounts)
+        yield mounts
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Write the demo project, its cache and the fake once."""
+    root = tmp_path_factory.mktemp("base")
+    (root / "cache").mkdir()
+    (root / "fake").mkdir()
+    _write_project(root, root / "cache")
+    (root / "fake" / "fake.py").write_text(FAKE, encoding="utf-8")
+    return root
+
+
+@pytest.fixture
+def fresh(base: Path, tmp_path: Path) -> Root:
+    """Copy the demo project without run."""
+    return Root(shutil.copytree(base, tmp_path / "root"))
+
+
+@pytest.fixture(scope="module")
+def finished(base: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Root, Fake, review_run.RunResult]:
+    """Run two groups once: g001 (BETA, EPSILON) through worker and checker, g002 (GAMMA, no items) through the worker only.
+
+    Both worker calls sleep, so they overlap; g001's worker answer comes in a code fence and reports a large input count.
+    """
+    root = Root(shutil.copytree(base, tmp_path_factory.mktemp("finished") / "root"))
+
+    def change(group: str, stage: str, _index: int) -> dict[str, Any]:
+        if stage != "worker":
+            return {}
+        if group != "g001":
+            return {"sleep": 0.5}
+        fenced = f"```yaml\n{yaml.safe_dump(_worker(root.run / group), sort_keys=False)}```\n"
+        return {"sleep": 0.5, "message": fenced, "claude": {**CLAUDE_REPORT, "usage": USAGE | {"input_tokens": 1234567}}}
+
+    fake = root.fake(change)
+    result = root.start(fake, works=[BETA, EPSILON, GAMMA], group_size=2)
+    return root, fake, result
+
+
+@pytest.fixture
+def at(finished: tuple[Root, Fake, review_run.RunResult], tmp_path: Path) -> Root:
+    """Copy the finished run."""
+    return Root(shutil.copytree(finished[0].path, tmp_path / "root"))
+
+
+# ---------------------------------------------------------------- a full run
+def test_a_full_run_of_two_groups_reaches_the_outcome_with_overlapping_calls(finished: tuple[Root, Fake, review_run.RunResult]) -> None:
+    root, fake, result = finished
+    assert result.stopped == {}
+    assert all((root.run / group / "outcome.record.json").is_file() for group in ("g001", "g002"))
+    assert fake.stages() == [("g001", "worker"), ("g002", "worker"), ("g001", "checker")]
+    assert fake.outs == ["g001.worker.call.1.out", "g002.worker.call.1.out", "g001.checker.call.1.out"]  # reserved before the launch
+    first, second = (json.loads((root.path / "fake" / f"call-{n}.json.times").read_text(encoding="utf-8")) for n in (1, 2))
+    assert second[0] < first[1]  # g002's worker started before g001's ended
+    claude, codex = fake.calls[0], fake.calls[2]
+    assert claude[2] == [*CLAUDE, "--model", "claude-test-worker", "--effort", "high", "--output-format", "json"]
+    message = root.run / "g001.checker.call.1.message"
+    expected = ["codex", "exec", "-m", "gpt-test-checker", "-c", "model_reasoning_effort=max", "--sandbox", "read-only", "--skip-git-repo-check"]
+    assert codex[2] == [*expected, "--ephemeral", "-C", str(root.run / "g001"), "--json", "-o", str(message), codex[3]]
+    assert ("worker.task.yaml" in claude[3], "write no file" in claude[3], "refused" in claude[3]) == (True, True, False)
+    answer = root.run / "g001" / "worker.answer.yaml"
+    assert answer.read_text(encoding="utf-8") == yaml.safe_dump(_worker(root.run / "g001"), sort_keys=False)  # the fence removed, nothing else
+    assert (root.run / "g001.worker.call.1.answer.yaml").samefile(answer)  # written in the run folder, linked into the group
+    evidence = _evidence(root, "g001.checker.call.1")
+    assert (evidence["model"], evidence["effort"], evidence["attempt"], evidence["exit_status"], evidence["timed_out"], evidence["interrupted"]) == (
+        "gpt-test-checker",
+        "max",
+        1,
+        0,
+        False,
+        False,
+    )
+    assert evidence["tokens"] == {"input": 100, "cached_input": 40, "cache_creation": None, "output": 7, "cost_usd": None}
+    assert _evidence(root, "g002.worker.call.1")["tokens"] == {"input": 10, "cached_input": 5, "cache_creation": 3, "output": 2, "cost_usd": 0.25}
+    assert json.loads((root.run / "g001.worker.call.1.out").read_bytes())["result"].startswith("```yaml")
+
+
+def test_a_skipped_stage_writes_nothing_and_the_group_goes_on(finished: tuple[Root, Fake, review_run.RunResult]) -> None:
+    root = finished[0]
+    names = {group: sorted(path.name for path in (root.run / group).iterdir()) for group in ("g001", "g002")}
+    assert not any(name.startswith(("correction.", "arbiter.")) for name in names["g001"])  # no objection: both skipped
+    assert not any(name.startswith(("checker.", "correction.", "arbiter.")) for name in names["g002"])  # no position: all skipped
+
+
+def test_a_disputed_unit_reaches_correction_with_the_worker_model_and_then_the_arbiter(fresh: Root) -> None:
+    fake = fresh.fake(
+        lambda group, stage, _index: {"message": yaml.safe_dump(_objecting(fresh.run / group), sort_keys=False)} if stage == "checker" else {}
+    )
+    result = fresh.start(fake, works=[BETA])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", stage) for stage in ("worker", "checker", "correction", "arbiter")])
+    chosen = [argv[argv.index("--model" if argv[0] == "claude" else "-m") + 1] for _, _, argv, _ in fake.calls]
+    assert chosen == ["claude-test-worker", "gpt-test-checker", "claude-test-worker", "claude-test-arbiter"]
+    outcome = model.GroupOutcome.model_validate(store.read_yaml(fresh.run / "g001" / "outcome.yaml"))
+    assert [entry.state for entry in outcome.items if entry.item == "matrix.cells.mass"] == ["declined"]
+
+
+def test_a_relative_run_folder_gives_the_codex_call_absolute_paths(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(fresh.path)
+    fake = fresh.fake()
+    result = review_run.run(Path("demo"), Path("runs/run-1"), Path("cache"), works=[GAMMA], models=CODEX_WORKER, launcher=fake)
+    assert result.stopped == {}
+    argv, run = fake.calls[0][2], fresh.run.resolve()
+    assert (argv[argv.index("-C") + 1], argv[argv.index("-o") + 1]) == (str(run / "g001"), str(run / "g001.worker.call.1.message"))
+
+
+@pytest.mark.parametrize(
+    ("message", "answer"),
+    [
+        pytest.param("```yaml\na: 1\n```", "a: 1\n", id="one-fence"),
+        pytest.param("```\na: 1\n```\n", "a: 1\n", id="a-newline-after-the-closing-fence"),
+        pytest.param("```yaml\n```", "", id="empty-and-no-newline-added"),
+        pytest.param("```yaml\na: 1```", None, id="closing-fence-on-a-content-line"),
+        pytest.param('```yaml\nquote: "a ``` b"\n```\n', 'quote: "a ``` b"\n', id="three-backticks-inside-a-content-line"),
+        pytest.param("```yaml\n```quoted\n```", None, id="a-content-line-that-starts-with-three-backticks"),
+        pytest.param("```yaml\na: 1\n```\nprose\n```yaml\nb: 2\n```", None, id="two-fenced-blocks"),
+        pytest.param("a: 1\n", None, id="no-fence"),
+    ],
+)
+def test_only_one_fence_around_the_whole_message_is_removed(message: str, answer: str | None) -> None:
+    assert review_run._unfenced(message) == (message if answer is None else answer)
+
+
+def test_the_proposals_and_report_list_one_accepted_identity_unit(finished: tuple[Root, Fake, review_run.RunResult]) -> None:
+    root, _, result = finished
+    outcome = model.GroupOutcome.model_validate(store.read_yaml(root.run / "g001" / "outcome.yaml"))
+    proposals = store.read_yaml(result.proposals)
+    entry = {"work": EPSILON, **IDENTITY, "group": "g001", "ref": outcome.identity[0].ref}
+    assert proposals == {"run": "run-1", "proposals": [entry]}
+    report = result.report.read_text(encoding="utf-8")
+    units = re.search(r"## Units by terminal state.*?\n\n(.*?)\n\n", report, re.DOTALL)
+    assert units is not None
+    rows = {line.split(" | ")[0].strip("| "): line for line in units[1].splitlines()[2:]}
+    accepted = sum(entry.state == "accepted" for entry in outcome.items)
+    assert rows["total"] == f"| total | {accepted} | 0 | 0 | 2 | 1 |"  # EPSILON and GAMMA unresolved, GAMMA in g002
+    assert "| claude-test-worker | 2 | 1234577 | 10 | 6 | 4 | 0.50 |" in report  # exact integers and decimals
+    assert "| gpt-test-checker | 1 | 100 | 40 | unknown | 7 | unknown |" in report  # a figure no call reported
+    assert "## Stopped groups\n\nnone" in report
+
+
+def test_read_proposals_reads_what_the_run_wrote_and_refuses_a_repeated_work(
+    finished: tuple[Root, Fake, review_run.RunResult], tmp_path: Path
+) -> None:
+    written = finished[2].proposals
+    assert review_run.read_proposals(written) == {EPSILON: model.IdentityValue(**IDENTITY)}
+    data = store.read_yaml(written)
+    assert isinstance(data, dict)
+    repeated = tmp_path / "repeated.yaml"
+    repeated.write_text(yaml.safe_dump({**data, "proposals": data["proposals"] * 2}), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"work keys repeated: \['{EPSILON}'\]"):
+        review_run.read_proposals(repeated)
+
+
+@pytest.mark.parametrize(("field", "value"), [("work", ""), ("group", "apply"), ("ref", "bogus")])
+def test_read_proposals_refuses_each_malformed_field(
+    finished: tuple[Root, Fake, review_run.RunResult], tmp_path: Path, field: str, value: str
+) -> None:
+    data = store.read_yaml(finished[2].proposals)
+    assert isinstance(data, dict)
+    data["proposals"][0][field] = value
+    path = tmp_path / "malformed.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"proposals\.0\.{field}"):
+        review_run.read_proposals(path)
+
+
+# ---------------------------------------------------------------- resume
+_LATER = ("g001/outcome.yaml", "g001/outcome.record.json")
+# per state: the files removed from the finished run, the calls the restart makes and the group file it moves aside
+RESUME: dict[str, tuple[tuple[str, ...], list[tuple[str, str]], str | None]] = {
+    "no group folder: prepare the worker": (("g002",), [("g002", "worker")], None),
+    "record present, task without answer: call the agent": (
+        (*(f"g001/checker.{suffix}" for suffix in ("answer.yaml", "gated.yaml", "record.json")), *_LATER),
+        [("g001", "checker")],
+        None,
+    ),
+    "answer without gated file: ingest": (("g001/checker.gated.yaml", "g001/checker.record.json", *_LATER), [], None),
+    "gated file without record: moved aside, ingested again": (("g001/checker.record.json", *_LATER), [], "checker.gated.yaml"),
+    "no task after a done stage: prepare it": (
+        (*(f"g001/checker.{suffix}" for suffix in ("task.yaml", "answer.yaml", "gated.yaml", "record.json")), *_LATER),
+        [("g001", "checker")],
+        None,
+    ),
+    "outcome without record: moved aside, finished again": (("g001/outcome.record.json",), [], "outcome.yaml"),
+    "finished: nothing runs": ((), [], None),
+}
+
+
+@pytest.mark.parametrize(("removed", "expected", "moved"), list(RESUME.values()), ids=list(RESUME))
+def test_a_restart_resumes_each_group_from_its_files(at: Root, removed: tuple[str, ...], expected: list[tuple[str, str]], moved: str | None) -> None:
+    original = (at.run / "g001" / moved).read_bytes() if moved else b""
+    for name in removed:
+        path = at.run / name
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    fake = at.fake()
+    result = at.start(fake, works=[BETA, EPSILON, GAMMA], group_size=2)
+    assert (fake.stages(), result.stopped) == (expected, {})
+    assert all((at.run / group / "outcome.record.json").is_file() for group in ("g001", "g002"))
+    aside = {path.name: path.read_bytes() for path in at.run.glob("g001.*.gated.*.yaml")}
+    assert aside == ({f"g001.{moved.split('.')[0]}.gated.1.yaml": original} if moved else {})
+
+
+def test_a_file_moved_aside_is_linked_and_synced_before_its_old_name_goes(at: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("g001/checker.record.json", *_LATER):
+        (at.run / name).unlink()
+    events: list[tuple[str, str]] = []
+    link, unlink, sync = os.link, os.unlink, common_files.sync_folder
+
+    def linked(source: Any, target: Any, **options: Any) -> None:  # noqa: ANN401 - os.link's arguments
+        events.append(("link", Path(target).name))
+        link(source, target, **options)
+
+    def unlinked(path: Any, **options: Any) -> None:  # noqa: ANN401 - os.unlink's arguments
+        events.append(("unlink", Path(path).name))
+        unlink(path, **options)
+
+    def synced(folder: Path) -> None:
+        events.append(("sync", folder.name))
+        sync(folder)
+
+    monkeypatch.setattr(os, "link", linked)
+    monkeypatch.setattr(os, "unlink", unlinked)
+    monkeypatch.setattr(common_files, "sync_folder", synced)
+    assert at.start(at.fake(), works=[BETA, EPSILON, GAMMA], group_size=2).stopped == {}
+    index = events.index(("link", "g001.checker.gated.1.yaml"))
+    assert events[index + 1 : index + 4] == [("sync", "run-1"), ("unlink", "checker.gated.yaml"), ("sync", "g001")]
+
+
+def test_a_preparation_interrupted_before_its_group_existed_is_prepared_again_and_its_folder_kept(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = common_files.write_new_text
+
+    def interrupted(path: Path, text: str) -> None:
+        if path.name == "worker.task.yaml":
+            raise SystemExit(128 + signal.SIGTERM)  # a cancellation while the preparation writes its last file
+        write(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(common_files, "write_new_text", interrupted)
+        with pytest.raises(SystemExit):
+            fresh.start(fresh.fake(), works=[GAMMA])
+    leftovers = sorted(path.name for path in fresh.run.glob(".prepare-*"))
+    assert (len(leftovers), (fresh.run / "g001").exists()) == (1, False)
+    fake = fresh.fake()
+    result = fresh.start(fake, works=[GAMMA])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "worker")])
+    assert sorted(path.name for path in fresh.run.glob(".prepare-*")) == leftovers  # kept, never deleted
+    assert f"- {leftovers[0]}" in result.report.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("given", [{"works": [BETA, EPSILON]}, {"models": {**MODELS, "arbiter": OTHER}}])
+def test_a_start_with_other_works_or_models_is_refused(at: Root, given: dict[str, Any]) -> None:
+    plan = (at.run / model.PLAN).read_bytes()
+    fake = at.fake()
+    with pytest.raises(ValueError, match="plans other works, group size, groups or models"):
+        at.start(fake, **({"works": [BETA, EPSILON, GAMMA], "group_size": 2} | given))
+    assert (fake.calls, (at.run / model.PLAN).read_bytes()) == ([], plan)
+
+
+def test_a_start_with_another_group_size_and_the_same_groups_is_refused(fresh: Root) -> None:
+    assert fresh.start(fresh.fake(), works=[GAMMA], group_size=1).stopped == {}
+    plan = (fresh.run / model.PLAN).read_bytes()
+    fake = fresh.fake()
+    with pytest.raises(ValueError, match="plans other works, group size, groups or models"):
+        fresh.start(fake, works=[GAMMA], group_size=2)
+    assert (fake.calls, (fresh.run / model.PLAN).read_bytes()) == ([], plan)
+
+
+def test_a_first_plan_in_a_run_folder_that_holds_a_group_is_refused(at: Root) -> None:
+    (at.run / model.PLAN).unlink()
+    fake = at.fake()
+    with pytest.raises(ValueError, match="holds groups"):
+        at.start(fake, works=[BETA, EPSILON, GAMMA], group_size=2)
+    assert (fake.calls, (at.run / model.PLAN).exists()) == ([], False)
+
+
+@pytest.mark.parametrize(
+    ("given", "edit"),
+    [
+        ({"works": [EPSILON, BETA, GAMMA]}, lambda plan: plan["groups"][0].update(works=[EPSILON, BETA])),
+        ({"models": {**MODELS, "arbiter": OTHER}}, lambda plan: plan["models"].update(arbiter=OTHER.model_dump())),
+    ],
+    ids=["works", "models"],
+)
+def test_a_group_whose_works_or_models_differ_from_its_plan_is_refused(
+    at: Root, given: dict[str, Any], edit: Callable[[dict[str, Any]], object]
+) -> None:
+    path = at.run / model.PLAN
+    plan = store.read_yaml(path)
+    assert isinstance(plan, dict)
+    edit(plan)  # run.yaml rewritten to the start's plan, the group folders left as they are
+    path.write_text(yaml.safe_dump(plan, sort_keys=False), encoding="utf-8")
+    fake = at.fake()
+    with pytest.raises(ValueError, match="other works or models than its group"):
+        at.start(fake, **({"works": [BETA, EPSILON, GAMMA], "group_size": 2} | given))
+    assert fake.calls == []
+
+
+# ---------------------------------------------------------------- failures
+def test_a_failed_call_costs_an_attempt_and_the_retry_succeeds(fresh: Root) -> None:
+    fake = fresh.fake(lambda _group, _stage, index: {"exit": 1, "claude": {}} if index == 0 else {})  # the failed call reports no usage
+    result = fresh.start(fake, works=[GAMMA])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "worker"), ("g001", "worker")])
+    failed, counted = (_evidence(fresh, f"g001.worker.call.{n}") for n in (1, 2))
+    assert (failed["exit_status"], failed["reason"], counted["exit_status"], counted["reason"]) == (1, "exited with status 1", 0, None)
+    assert (fresh.run / "g001" / "outcome.record.json").is_file()
+    partial = " (partial: 1 of 2 calls unknown)"
+    report = result.report.read_text(encoding="utf-8")
+    assert f"| claude-test-worker | 2 | 10{partial} | 5{partial} | 3{partial} | 2{partial} | 0.25{partial} |" in report
+
+
+def test_a_refused_answer_is_moved_aside_and_retried_with_the_refusal(fresh: Root) -> None:
+    invented = yaml.safe_dump({"candidates": {GAMMA: [{"item": "claims.result", "action": "keep", "search": "none"}]}})
+    fake = fresh.fake(lambda _group, _stage, index: {"message": invented} if index == 0 else {})
+    result = fresh.start(fake, works=[GAMMA])
+    assert (result.stopped, fake.stages()) == ({}, [("g001", "worker"), ("g001", "worker")])
+    assert (fresh.run / "g001.worker.answer.1.yaml").read_text(encoding="utf-8") == invented
+    assert "Your previous answer was refused" not in fake.calls[0][3]
+    assert re.search(r"Your previous answer was refused: .*unknown \[\('2019_Gamma_Flow', 'claims.result'\)\]", fake.calls[1][3])
+    assert (fresh.run / "g001" / "outcome.record.json").is_file()
+
+
+def test_a_restart_retries_a_refused_answer_with_the_reason_kept_beside_it(fresh: Root) -> None:
+    invented = yaml.safe_dump({"candidates": {GAMMA: [{"item": "claims.result", "action": "keep", "search": "none"}]}})
+    first = fresh.start(fresh.fake(lambda _group, _stage, _index: {"message": invented}), works=[GAMMA], attempts=1)
+    assert first.stopped["g001"].startswith("worker: refused answer")
+    reason = (fresh.run / "g001.worker.answer.1.reason.txt").read_text(encoding="utf-8")
+    assert "unknown [('2019_Gamma_Flow', 'claims.result')]" in reason
+    fake = fresh.fake()
+    assert fresh.start(fake, works=[GAMMA], attempts=1).stopped == {}
+    assert f"Your previous answer was refused: {reason}" in fake.calls[0][3]
+
+
+def test_a_project_that_stops_loading_during_a_call_stops_the_start_and_keeps_the_answer(fresh: Root) -> None:
+    def break_project(_group: str, _stage: str, _index: int) -> dict[str, Any]:
+        (fresh.project / "project.yaml").write_text("{", encoding="utf-8")  # while the agent works
+        return {}
+
+    fake = fresh.fake(break_project)
+    with pytest.raises(ValueError, match="project") as stopped:
+        fresh.start(fake, works=[GAMMA])
+    assert not isinstance(stopped.value, stages.AnswerRefusedError)
+    assert (len(fake.calls), (fresh.run / "g001" / "worker.answer.yaml").is_file(), list(fresh.run.glob("g001.worker.answer.*"))) == (1, True, [])
+
+
+def test_exhausted_attempts_stop_one_group_and_the_other_finishes(fresh: Root) -> None:
+    fake = fresh.fake(lambda group, _stage, _index: {"exit": 3} if group == "g001" else {})
+    result = fresh.start(fake, works=[GAMMA, EPSILON], group_size=1)
+    assert result.stopped == {"g001": "worker: exited with status 3"}
+    assert fake.stages().count(("g001", "worker")) == 2
+    assert not (fresh.run / "g001" / "worker.answer.yaml").exists()
+    assert (fresh.run / "g002" / "outcome.record.json").is_file()
+    assert "## Stopped groups\n\n- g001: worker: exited with status 3" in result.report.read_text(encoding="utf-8")
+
+
+def test_a_call_beyond_its_time_limit_is_killed_and_fails(fresh: Root) -> None:
+    fake = fresh.fake(lambda _group, _stage, _index: {"sleep": 30})
+    result = fresh.start(fake, works=[GAMMA], attempts=1, timeout_min=0.01)
+    assert result.stopped["g001"].startswith("worker: timed out")
+    assert _pid_gone(fresh.path / "fake" / "call-1.json")
+    evidence = _evidence(fresh, "g001.worker.call.1")
+    assert (evidence["timed_out"], evidence["interrupted"], evidence["exit_status"]) == (True, False, -signal.SIGKILL)  # the reaped status
+    assert evidence["tokens"]["input"] is None
+    assert not (fresh.run / "g001" / "worker.answer.yaml").exists()
+
+
+def test_a_codex_call_without_final_message_fails(fresh: Root) -> None:
+    fake = fresh.fake(lambda _group, _stage, _index: {"message": None})
+    result = fresh.start(fake, works=[GAMMA], attempts=1, models=CODEX_WORKER)
+    assert result.stopped == {"g001": "worker: gave no final message"}
+
+
+def test_a_codex_message_that_cannot_be_read_stops_the_start(fresh: Root) -> None:
+    fake = fresh.fake(lambda _group, _stage, _index: {"folder": True})  # a folder where codex writes its final message
+    with pytest.raises(IsADirectoryError):
+        fresh.start(fake, works=[GAMMA], models=CODEX_WORKER)
+    assert (len(fake.calls), _evidence(fresh, "g001.worker.call.1")["interrupted"]) == (1, True)
+
+
+def test_sigterm_between_a_launch_and_its_registration_still_kills_the_call(fresh: Root) -> None:
+    fake, launched = fresh.fake(lambda _group, _stage, _index: {"sleep": 30}), []
+
+    def launcher(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        launched.append(fake(argv, cwd, stdin, stdout, stderr))
+        signal.raise_signal(signal.SIGTERM)  # after the launch, before the runner registers the call
+        return launched[-1]
+
+    with pytest.raises(SystemExit) as stopped:
+        fresh.start(launcher, works=[GAMMA])
+    assert (stopped.value.code, launched[0].poll()) == (128 + signal.SIGTERM, -signal.SIGKILL)
+    evidence = _evidence(fresh, "g001.worker.call.1")
+    assert (evidence["interrupted"], evidence["timed_out"], evidence["exit_status"]) == (True, False, -signal.SIGKILL)
+    assert (fresh.run / "g001.worker.call.1.out").is_file()
+    assert not (fresh.run / "g001" / "worker.answer.yaml").exists()
+
+
+def test_a_timed_out_call_stays_registered_until_it_is_killed_and_reaped(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    killpg, signalled = os.killpg, []
+
+    def terminating(group: int, number: int) -> None:  # SIGTERM reaches the runner as it kills the timed-out call
+        if not signalled:
+            signalled.append(group)
+            signal.raise_signal(signal.SIGTERM)
+        killpg(group, number)
+
+    monkeypatch.setattr(os, "killpg", terminating)
+    fake = fresh.fake(lambda _group, _stage, _index: {"sleep": 30})
+    with pytest.raises(SystemExit):
+        fresh.start(fake, works=[GAMMA], timeout_min=0.01)
+    assert _pid_gone(fresh.path / "fake" / "call-1.json")
+    evidence = _evidence(fresh, "g001.worker.call.1")
+    assert (evidence["timed_out"], evidence["interrupted"], evidence["exit_status"]) == (True, True, -signal.SIGKILL)
+
+
+def test_sigterm_kills_every_running_call_and_records_it_without_answer(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    specs = [fresh.path / "fake" / f"call-{n}.json" for n in (1, 2)]
+    killpg, reported = os.killpg, []
+
+    def reporting(group: int, number: int) -> None:  # the first kill reports an error after it killed its group
+        killpg(group, number)
+        if not reported:
+            reported.append(group)
+            raise OSError(errno.EIO, "kill reported an error")
+
+    def terminate() -> None:
+        deadline = time.monotonic() + 20
+        while not all(Path(f"{spec}.pid").exists() for spec in specs) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(os, "killpg", reporting)
+    before = signal.getsignal(signal.SIGTERM)
+    fake = fresh.fake(lambda _group, _stage, _index: {"sleep": 30})
+    sender = threading.Thread(target=terminate)
+    sender.start()
+    with pytest.raises(SystemExit) as stopped:
+        fresh.start(fake, works=[GAMMA, EPSILON], group_size=1)
+    sender.join()
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert all(_pid_gone(spec) for spec in specs)
+    for group in ("g001", "g002"):
+        evidence = _evidence(fresh, f"{group}.worker.call.1")
+        assert (evidence["interrupted"], evidence["exit_status"], evidence["reason"]) == (True, -signal.SIGKILL, "interrupted")
+        assert (fresh.run / f"{group}.worker.call.1.out").is_file()
+    assert not list(fresh.run.glob("*/*.answer.yaml"))
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_sigterm_noted_while_a_call_evidence_is_written_leaves_one_evidence_per_call(fresh: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    link = os.link
+
+    def terminating(source: Any, target: Any, **options: Any) -> None:  # noqa: ANN401 - os.link's arguments
+        link(source, target, **options)
+        if Path(target).name == "g001.worker.call.1.json":
+            signal.raise_signal(signal.SIGTERM)  # noted by the write, which ends the start right after it published the evidence
+
+    monkeypatch.setattr(os, "link", terminating)
+    fake = fresh.fake(lambda group, _stage, _index: {"sleep": 30} if group == "g002" else {})
+    with pytest.raises(SystemExit) as stopped:
+        fresh.start(fake, works=[GAMMA, EPSILON], group_size=1)
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert sorted(path.name for path in fresh.run.glob("*.call.*.json")) == ["g001.worker.call.1.json", "g002.worker.call.1.json"]
+    ended, running = (_evidence(fresh, f"{group}.worker.call.1") for group in ("g001", "g002"))
+    assert (ended["interrupted"], ended["exit_status"], running["interrupted"], running["exit_status"]) == (False, 0, True, -signal.SIGKILL)
+
+
+@pytest.mark.parametrize("failure", ["recording", "second-sigterm"])
+def test_a_failure_at_the_end_of_a_start_still_kills_reaps_and_records_every_other_call(
+    fresh: Root, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    fake, launched = fresh.fake(lambda _group, _stage, _index: {"sleep": 30}), []
+    write, killpg = common_files.write_new_text, os.killpg
+
+    def launcher(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        launched.append(fake(argv, cwd, stdin, stdout, stderr))
+        if len(launched) == 2:
+            signal.raise_signal(signal.SIGTERM)  # the start ends with both calls registered
+        return launched[-1]
+
+    def failing(path: Path, text: str) -> None:  # the recording of the first call fails
+        if path.name == "g001.worker.call.1.json":
+            raise OSError(errno.EIO, "recording failed")
+        write(path, text)
+
+    def signalling(group: int, number: int) -> None:  # a second SIGTERM while the end of the start kills the first call
+        if group == launched[0].pid:
+            signal.raise_signal(signal.SIGTERM)
+        killpg(group, number)
+
+    if failure == "recording":
+        monkeypatch.setattr(common_files, "write_new_text", failing)
+    else:
+        monkeypatch.setattr(os, "killpg", signalling)
+    with pytest.raises(OSError if failure == "recording" else SystemExit):
+        fresh.start(launcher, works=[GAMMA, EPSILON], group_size=1)
+    assert [process.poll() for process in launched] == [-signal.SIGKILL, -signal.SIGKILL]  # both killed and reaped
+    recorded = {"g002.worker.call.1.json"} | ({"g001.worker.call.1.json"} if failure == "second-sigterm" else set())
+    assert {path.name for path in fresh.run.glob("*.call.*.json")} == recorded
+
+
+def test_an_unknown_model_id_is_refused_before_anything_runs(fresh: Root) -> None:
+    fake = fresh.fake()
+    with pytest.raises(ValueError, match="must start with claude- or gpt-"):
+        fresh.start(fake, models={**MODELS, "checker": model.ModelConfig(model="llama-3", effort="high")})
+    assert (fake.calls, fresh.run.exists()) == ([], False)
+
+
+def test_a_start_off_the_main_thread_is_refused_before_it_writes(fresh: Root) -> None:
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        error = pool.submit(fresh.start, fresh.fake(), works=[GAMMA]).exception()
+    assert isinstance(error, RuntimeError)
+    assert not fresh.run.exists()
+
+
+# ---------------------------------------------------------------- the run lock
+def test_a_start_refuses_while_another_process_holds_the_run_lock(fresh: Root) -> None:
+    fresh.run.mkdir(parents=True)
+    fake = fresh.fake()
+    with _held(fresh.run / review_apply.RUN_LOCK), pytest.raises(RuntimeError, match=r"\.apply\.lock is held"):
+        fresh.start(fake, works=[GAMMA])
+    assert (fake.calls, [path.name for path in fresh.run.iterdir()]) == ([], [review_apply.RUN_LOCK])
+
+
+def test_an_apply_refuses_while_a_start_holds_the_run_lock(fresh: Root, local_mounts: Path) -> None:
+    refusals: list[str] = []
+
+    def apply_meanwhile(_group: str, _stage: str, _index: int) -> dict[str, Any]:
+        other = subprocess.run(  # noqa: S603 - the test's own interpreter and code
+            [sys.executable, "-c", APPLY, str(local_mounts), str(fresh.project), str(fresh.run), str(fresh.cache)],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        refusals.append(other.stderr)
+        with pytest.raises(RuntimeError, match="already runs in this process"):
+            review_apply.apply(fresh.project, fresh.run, fresh.cache)
+        return {}
+
+    assert fresh.start(fresh.fake(apply_meanwhile), works=[GAMMA]).stopped == {}
+    assert re.search(r"\.apply\.lock is held", refusals[0])
+
+
+def test_an_apply_after_the_runner_finished_every_planned_group_applies_them_all(at: Root) -> None:
+    report = review_apply.apply(at.project, at.run, at.cache)
+    assert [group.group for group in report.groups] == ["g001", "g002"]
+
+
+# ---------------------------------------------------------------- the script
+def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("run_review", Path(__file__).parents[1] / "scripts" / "run_review.py")
+    assert spec is not None
+    assert spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    seen: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    report = tmp_path / "report.md"
+
+    def record(name: str, result: object) -> Callable[..., object]:
+        def called(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - recorded as given
+            seen.append((name, args, kwargs))
+            return result
+
+        return called
+
+    monkeypatch.setattr(review_run, "run", record("run", review_run.RunResult(report=report, proposals=tmp_path / "p.yaml", stopped={})))
+    monkeypatch.setattr(review_apply, "apply", record("apply", None))
+    monkeypatch.setattr(review_apply, "recover", record("recover", None))
+    places = ["--project", "P", "--run", "R"]
+    assert script.main(["run", *places, "--cache", "C", "--works", "a", "b", "--group-size", "3", "--checker", "gpt-x:low"]) == 0
+    assert script.main(["apply", *places, "--cache", "C"]) == 0
+    assert script.main(["recover", *places]) == 0
+    paths = (Path("P"), Path("R"), Path("C"))
+    models = {**review_run.DEFAULT_MODELS, "checker": model.ModelConfig(model="gpt-x", effort="low")}
+    options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models}
+    assert seen == [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {})]

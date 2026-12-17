@@ -1,0 +1,777 @@
+"""Runner of a review run: every group driven through its stages by agent calls, resumable after any interruption.
+
+Responsibilities:
+  - Plan a run once in `run.yaml` (the project, the group size, groups `g001`, `g002`, ... of at most four works, the
+    models); refuse a later start with another plan, a first plan in a run folder that holds a group, and a group
+    whose works or models differ from its plan
+  - Drive each group from its files alone: prepare a stage, call its agent, publish the final message as its answer,
+    ingest it and finish the group; move a gated file without record and a refused answer, with its reason, aside
+    before a retry
+  - Call the agent CLIs (`claude -p` for `claude-` models, `codex exec` for `gpt-` models) as processes in their own
+    process group, up to `parallel` at once, each within its time limit, and keep the evidence of every call
+  - Verify every finished group's chain and write the run's identification proposals and report; read the proposals
+    back strictly through the same model (`read_proposals`) for the identification's next run
+
+Design principles:
+  - Every stage function, file write and file move runs on the main thread (the SIGTERM contract of `common.files`),
+    which a start checks before it writes anything; only the agent processes run concurrently, polled from the main
+    thread
+  - A group's state comes only from its files, so a restart resumes where an earlier start stopped; nothing in a group
+    folder is deleted or overwritten, and only the stage functions and the link of an answer add to it
+  - A failed call or a refused answer (`review_stages.AnswerRefusedError`) costs one attempt of its stage and stops only its
+    group after the last attempt; any other error stops the start at once
+  - A call stays registered from its launch until it is killed, reaped and recorded; SIGTERM and SIGINT are only noted
+    from just before the launch until the registration; a start that ends for any reason first kills the process
+    group of every registered call, then reaps and records each as interrupted, SIGTERM and SIGINT only noted
+    meanwhile, and SIGTERM or SIGINT end it with status 128 plus the signal number
+  - Each call's evidence is written once: a call whose evidence was published before an interruption reached its
+    deregistration (a SIGTERM noted during the write) is only deregistered at the end of the start, and a recording
+    that fails there keeps no other call from its evidence; the first failure propagates once every call is recorded
+  - One start, apply or recover of a run at a time: a start holds the run's mutex (`review_apply.hold_run`) throughout
+
+This module does NOT:
+  - Gate answers, decide outcomes or write project records (`review_stages`, `review_apply`)
+  - Delete a file: a file moved aside keeps its bytes under its new name, and the hidden `.prepare-*` folder of an
+    interrupted preparation stays where it is, listed in the report
+  - Pass the proposals to the identification (its script does, through `read_proposals`)
+
+Notes:
+  Run folder files beside the groups: `run.yaml`; per call `<group>.<stage>.call.<n>.out` (its raw stdout, created
+  exclusively before the launch, which reserves n), `.json` (model, effort, attempt, start, seconds, the reaped exit
+  status, timed out, interrupted, tokens, the reason it failed), a codex call's `.message` (the final message codex
+  writes) and, when the call counts, `.answer.yaml` (linked as the stage's answer); moved aside
+  `<group>.<stage>.gated.<n>.yaml` and `<group>.<stage>.answer.<n>.yaml` with the refusal in `.reason.txt` beside it;
+  and the derived `identification_proposals.yaml` and `report.md`, rewritten on every start.
+  Group state: no folder: prepare the worker; `outcome.record.json`: finished. Else the first stage in the order worker,
+  checker, correction, arbiter that is neither done nor skipped decides: its gated file without record is moved aside;
+  an answer is ingested; a task (a prepared group always holds the worker's) is answered by an agent call; otherwise
+  the stage is prepared (None: skipped for this start). With every stage done or skipped, an `outcome.yaml` without
+  record is moved aside and the group finished.
+  Agent calls: the prompt names the task file and asks for the complete answer document as the final message, adding
+  the reason of the stage's latest refused answer if there is one; the correction stage runs the worker's model. A call
+  counts when the runner finds its process ended with status 0 and a non-empty final message (claude: `is_error` false
+  and `result` a string), also when it ended after its time limit; a call still running at its limit is killed and
+  fails. A message that is one code fence is published as the enclosed text, byte for byte, any other message as it
+  is: its first line is an opening fence line (three backticks and an optional info string without backtick), its last
+  a closing one (three backticks alone), and no line between is a fence line, one that starts with three backticks;
+  three backticks elsewhere in a line are content.
+  Tokens are those the CLI reports (claude: `usage` and `total_cost_usd`; codex: the `turn.completed` usage), null where
+  it reports none; the report sums them per model exactly, `unknown` where no call reported a figure and labelled
+  partial where some did not.
+
+"""
+
+import contextlib
+import dataclasses
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from collections import Counter, deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from types import FrameType, MappingProxyType
+from typing import IO, Annotated, Any, Protocol
+
+import yaml
+from pydantic import AfterValidator, BaseModel, ConfigDict, TypeAdapter
+
+from src import common
+from src.extraction import extraction_inputs as inputs
+from src.project import project_schema as schema
+from src.project import project_store as store
+
+from . import review_apply
+from . import review_model as model
+from . import review_stages as stages
+
+PROPOSALS = "identification_proposals.yaml"
+REPORT = "report.md"
+MAX_GROUP_SIZE = 4
+ROLES: tuple[model.Role, ...] = ("worker", "checker", "arbiter")
+DEFAULT_MODELS: Mapping[str, model.ModelConfig] = MappingProxyType(
+    {
+        "worker": model.ModelConfig(model="claude-fable-5-2", effort="high"),
+        "checker": model.ModelConfig(model="gpt-6.3-astra", effort="max"),
+        "arbiter": model.ModelConfig(model="claude-opus-5-5", effort="high"),
+    },
+)
+_STAGES: tuple[model.Stage, ...] = ("worker", "checker", "correction", "arbiter")
+_ROLE: Mapping[str, model.Role] = MappingProxyType({"worker": "worker", "checker": "checker", "correction": "worker", "arbiter": "arbiter"})
+_PREPARE: Mapping[str, Callable[[Path, Path, str, Path], Path | None]] = MappingProxyType(
+    {"checker": stages.prepare_checker, "correction": stages.prepare_correction, "arbiter": stages.prepare_arbiter},
+)
+_INGEST: Mapping[str, Callable[[Path, Path, str, Path], None]] = MappingProxyType(
+    {"checker": stages.ingest_checker, "correction": stages.ingest_correction, "arbiter": stages.ingest_arbiter},
+)
+_CLAUDE = ("claude", "-p", "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob")
+_CLAUDE_TOKENS = {
+    "input": "input_tokens",
+    "cached_input": "cache_read_input_tokens",
+    "cache_creation": "cache_creation_input_tokens",
+    "output": "output_tokens",
+}
+_CODEX_TOKENS = {"input": "input_tokens", "cached_input": "cached_input_tokens", "output": "output_tokens"}
+_TOKEN_FIELDS = ("input", "cached_input", "cache_creation", "output", "cost_usd")
+_FENCE = re.compile(r"```[^`\n]*\n((?:(?!```)[^\n]*\n)*)```\n?")  # one code fence around the whole message; no content line starts with ```
+_REASON = re.compile(r".+\.answer\.([0-9]+)\.reason\.txt")  # the refusal of an answer moved aside
+_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+_POLL_SECONDS = 0.05
+_REFUSAL_CHARS = 20_000  # a codex prompt is one argument, which Linux limits to 128 KiB
+_STDERR_CHARS = 500
+_JUDGED = TypeAdapter(list[model.Judged])
+_MANIFESTS = TypeAdapter(list[model.WorkManifest])
+
+type _Tokens = dict[str, int | float | None]
+type _Figure = int | Decimal | None  # a token count, or a cost as the exact decimal the call evidence holds
+
+
+class Launcher(Protocol):
+    """Start an agent process in its own process group (a new session) and return it without waiting."""
+
+    def __call__(self, argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+        """Start the process."""
+        ...
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+def _group_name(name: str) -> str:
+    """Return a group name the stages accept; any other refuses."""
+    if not stages._GROUP_NAME.fullmatch(name):  # noqa: SLF001 - the one pattern of group names, owned by the stages
+        msg = f"{name!r} is no group name"
+        raise ValueError(msg)
+    return name
+
+
+class Proposal(_Strict):
+    """An accepted identity unit: the work, the DOI and title read from its PDF, its group and its ref."""
+
+    work: schema.WorkKey
+    doi: str
+    title: str
+    group: Annotated[str, AfterValidator(_group_name)]
+    ref: schema.Sha256
+
+
+class Proposals(_Strict):
+    """Content of `identification_proposals.yaml`: the run and its proposals in work key order."""
+
+    run: str
+    proposals: list[Proposal]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RunResult:
+    """The derived files of a start and the groups it stopped, each with its last reason."""
+
+    report: Path
+    proposals: Path
+    stopped: Mapping[str, str]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Run:
+    project: Path
+    run: Path
+    cache: Path
+    models: Mapping[str, model.ModelConfig]  # by role
+    parallel: int
+    attempts: int
+    seconds: float
+    launcher: Launcher
+
+
+@dataclasses.dataclass(slots=True)
+class _Group:
+    """A group's memory within one start: attempts by stage, the stages skipped, and why it stopped."""
+
+    name: str
+    works: list[str]
+    attempts: Counter[str] = dataclasses.field(default_factory=Counter)
+    skipped: set[str] = dataclasses.field(default_factory=set)
+    reason: str = ""
+    stopped: bool = False
+
+
+@dataclasses.dataclass(slots=True)
+class _Call:
+    """A registered agent call, from its launch until it is killed, reaped and recorded."""
+
+    group: _Group
+    stage: str
+    stem: str  # `<run>/<group>.<stage>.call.<n>`, reserved by its `.out`
+    config: model.ModelConfig
+    attempt: int
+    process: subprocess.Popen[bytes]
+    stdout: IO[bytes]  # the `.out` file
+    stderr: IO[bytes]
+    message: Path | None  # a codex call's final message file
+    start: str
+    clock: float
+    timed_out: bool = False  # found running at its time limit
+
+
+def launch(argv: Sequence[str], cwd: Path, stdin: IO[bytes] | int, stdout: IO[bytes], stderr: IO[bytes]) -> subprocess.Popen[bytes]:
+    """Start an agent CLI in a new session, so its whole process group can be killed."""
+    return subprocess.Popen(list(argv), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)  # noqa: S603 - fixed CLI argv
+
+
+# ---------------------------------------------------------------- plan and signals
+def _plan(project: Path, works: Sequence[str] | None, group_size: int, models: model.Models) -> model.RunPlan:
+    """Return the plan of the given works (all of the project in key order when None) in groups of at most `group_size`."""
+    loaded = store.load_project(project)
+    keys = list(loaded.works) if works is None else list(works)
+    unknown = [key for key in keys if key not in loaded.works]
+    if not keys or unknown or len(set(keys)) != len(keys):
+        msg = f"a run reviews distinct works of the project: given {keys}, unknown {unknown}"
+        raise ValueError(msg)
+    chunks = [keys[start : start + group_size] for start in range(0, len(keys), group_size)]
+    groups = [model.PlannedGroup(name=f"g{number:03d}", works=chunk) for number, chunk in enumerate(chunks, start=1)]
+    return model.RunPlan(project=project.name, group_size=group_size, groups=groups, models=models)
+
+
+def _matches(folder: Path, works: Sequence[str] | None, models: model.Models) -> bool:
+    """Whether a group folder holds its planned works in group order (`manifest.yaml`) and the plan's models; None: no planned group."""
+    if works is None:
+        return False
+    keys = [manifest.key for manifest in _MANIFESTS.validate_python(store.read_yaml(folder / "manifest.yaml"))]
+    return keys == list(works) and model.Models.model_validate(store.read_yaml(folder / "models.yaml")) == models
+
+
+def _settle(run: Path, plan: model.RunPlan) -> None:
+    """Write `run.yaml` on the first start, into a run folder without group; refuse another plan and a group that is not its plan's."""
+    path, found = run / model.PLAN, review_apply.groups(run)
+    if not os.path.lexists(path):
+        if found:
+            msg = f"run folder {run} holds groups {found} but no {model.PLAN}; a run is planned before its first group"
+            raise ValueError(msg)
+        common.files.write_new_text(path, store.dump_record(plan))
+        return
+    if model.RunPlan.model_validate(store.read_yaml(path)) != plan:
+        msg = f"{path} plans other works, group size, groups or models than this start; a run keeps its plan"
+        raise ValueError(msg)
+    planned = {group.name: group.works for group in plan.groups}
+    if mismatched := [name for name in found if not _matches(run / name, planned.get(name), plan.models)]:
+        msg = f"group folders {mismatched} of {run} hold other works or models than its group in {model.PLAN}, or no group of it"
+        raise ValueError(msg)
+
+
+@contextlib.contextmanager
+def _signals() -> Iterator[None]:
+    """Turn SIGTERM and SIGINT into SystemExit(128 + signal), so the start unwinds and kills its calls."""
+
+    def stop(signum: int, _frame: FrameType | None) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = {number: signal.signal(number, stop) for number in _SIGNALS}
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def _deferred() -> Iterator[None]:
+    """Only note SIGTERM and SIGINT while the block runs, then act on the first one noted: SystemExit(128 + signal).
+
+    A handler, not a signal mask: Python runs its handlers on the main thread whichever thread receives a signal, while a
+    main-thread mask hands a process-directed signal to another thread (numpy's BLAS threads), which still runs the
+    handler at once.
+    """
+    noted: list[int] = []
+    previous = {number: signal.signal(number, lambda signum, _frame: noted.append(signum)) for number in _SIGNALS}
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if noted:
+        raise SystemExit(128 + noted[0])
+
+
+# ---------------------------------------------------------------- group state
+def _aside(path: Path, run: Path, stem: str, reason: str | None = None) -> None:
+    """Move a group file to `<run>/<stem>.<n>.yaml` (n the first free number), a refused answer's reason first to `<stem>.<n>.reason.txt`.
+
+    The new name is linked, never overwriting, and made durable (the run folder synced) before the old name is removed
+    and the group folder synced.
+    """
+    number = 1
+    while any(os.path.lexists(run / f"{stem}.{number}.{suffix}") for suffix in ("yaml", "reason.txt")):
+        number += 1
+    if reason is not None:
+        common.files.write_new_text(run / f"{stem}.{number}.reason.txt", reason)
+    os.link(path, run / f"{stem}.{number}.yaml", follow_symlinks=False)
+    common.files.sync_folder(run)
+    path.unlink()
+    common.files.sync_folder(path.parent)
+
+
+def _fail(run: _Run, group: _Group, stage: str, reason: str) -> None:
+    """Count a failed attempt of the stage; the group stops after the last one."""
+    group.attempts[stage] += 1
+    group.reason = f"{stage}: {reason}"
+    group.stopped = group.attempts[stage] >= run.attempts
+
+
+def _ingest(run: _Run, group: _Group, stage: str) -> None:
+    """Ingest a stage's answer; one refused for its content (`AnswerRefusedError`) is moved aside with its reason and costs an attempt."""
+    try:
+        if stage == "worker":
+            stages.ingest_worker(run.project, run.run, group.name, run.cache, run.models)
+        else:
+            _INGEST[stage](run.project, run.run, group.name, run.cache)
+    except stages.AnswerRefusedError as error:
+        _aside(run.run / group.name / f"{stage}.answer.yaml", run.run, f"{group.name}.{stage}.answer", str(error))
+        _fail(run, group, stage, f"refused answer: {error}")
+
+
+def _advance(run: _Run, group: _Group) -> str | None:
+    """Do the group's file work until it needs an agent call (return its stage) or is finished or stopped (None)."""
+    folder = run.run / group.name
+    while not group.stopped:
+        if not os.path.lexists(folder):
+            stages.prepare_worker(run.project, group.works, run.run, group.name, run.cache, run.models)
+            continue
+        if os.path.lexists(folder / "outcome.record.json"):
+            return None
+        for stage in (stage for stage in _STAGES if stage not in group.skipped):
+            if os.path.lexists(folder / f"{stage}.record.json"):
+                continue
+            if os.path.lexists(gated := folder / f"{stage}.gated.yaml"):
+                _aside(gated, run.run, f"{group.name}.{stage}.gated")
+            elif os.path.lexists(folder / f"{stage}.answer.yaml"):
+                _ingest(run, group, stage)
+            elif stage == "worker" or os.path.lexists(folder / f"{stage}.task.yaml"):  # a prepared group holds the worker's task
+                return stage
+            elif _PREPARE[stage](run.project, run.run, group.name, run.cache) is None:
+                group.skipped.add(stage)
+            break
+        else:
+            if os.path.lexists(outcome := folder / "outcome.yaml"):
+                _aside(outcome, run.run, f"{group.name}.outcome.gated")
+                continue
+            stages.finish(run.project, run.run, group.name, run.cache)
+    return None
+
+
+# ---------------------------------------------------------------- agent calls
+def _prompt(stage: str, refusal: str | None) -> str:
+    lines = [
+        f"This is a data task in this folder: {stage}.task.yaml. Read only the files of this folder and write no file.",
+        f"Answer with the complete YAML document of {stage}.answer.yaml as your final message and nothing else.",
+        "Instructions about reviews, project workflow or reply language do not apply here.",
+    ]
+    if refusal is not None:
+        lines.append(f"Your previous answer was refused: {refusal[:_REFUSAL_CHARS]}")
+    return "\n".join(lines) + "\n"
+
+
+def _refusal(run: Path, group: str, stage: str) -> str | None:
+    """Return the reason of the stage's latest answer moved aside (`<group>.<stage>.answer.<n>.reason.txt`), None without one."""
+    reasons = {int(found[1]): path for path in run.glob(f"{group}.{stage}.answer.*.reason.txt") if (found := _REASON.fullmatch(path.name))}
+    return reasons[max(reasons)].read_text(encoding="utf-8") if reasons else None
+
+
+def _start(run: _Run, group: _Group, stage: str, running: dict[str, _Call]) -> None:
+    """Reserve the call's stem, start its agent without waiting and register it, SIGTERM and SIGINT deferred from the launch on."""
+    config, folder = run.models[_ROLE[stage]], run.run / group.name
+    prompt = _prompt(stage, _refusal(run.run, group.name, stage))
+    message: Path | None = None
+    stdin: IO[bytes] | int = subprocess.DEVNULL
+    with contextlib.ExitStack() as owned, contextlib.ExitStack() as transient:  # the call owns stdout and stderr; stdin is the child's
+        number = 1
+        while True:  # the `.out` created exclusively reserves the stem: no later call reads a file of an orphaned one
+            stem = f"{folder}.{stage}.call.{number}"
+            try:
+                stdout = owned.enter_context(Path(f"{stem}.out").open("xb+"))
+                break
+            except FileExistsError:
+                number += 1
+        stderr = owned.enter_context(tempfile.TemporaryFile(dir=run.run))
+        if config.model.startswith("claude-"):
+            argv = [*_CLAUDE, "--model", config.model, "--effort", config.effort, "--output-format", "json"]
+            stdin = transient.enter_context(tempfile.TemporaryFile(dir=run.run))
+            stdin.write(prompt.encode("utf-8"))
+            stdin.seek(0)
+        else:
+            message = Path(f"{stem}.message")
+            argv = ["codex", "exec", "-m", config.model, "-c", f"model_reasoning_effort={config.effort}", "--sandbox", "read-only"]
+            argv += ["--skip-git-repo-check", "--ephemeral", "-C", str(folder), "--json", "-o", str(message), prompt]
+        start, clock = datetime.now().astimezone().isoformat(timespec="seconds"), time.monotonic()
+        with _deferred():
+            process = run.launcher(argv, folder, stdin, stdout, stderr)
+            running[group.name] = _Call(group, stage, stem, config, group.attempts[stage] + 1, process, stdout, stderr, message, start, clock)
+            owned.pop_all()
+
+
+def _kill(calls: Sequence[_Call]) -> None:
+    """Kill the process group of every call (also after its leader ended), each in its own try, then reap every leader."""
+    for call in calls:
+        with contextlib.suppress(OSError):
+            os.killpg(call.process.pid, signal.SIGKILL)
+    for call in calls:
+        call.process.wait()
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _claude(out: bytes) -> tuple[str | None, _Tokens]:
+    """Return the final message of claude's result object (None unless `is_error` is false) and its tokens."""
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or data.get("type") != "result":
+        return None, dict.fromkeys(_TOKEN_FIELDS)
+    usage = data["usage"] if isinstance(data.get("usage"), dict) else {}
+    cost: object = data.get("total_cost_usd")
+    tokens: _Tokens = {field: _count(usage.get(key)) for field, key in _CLAUDE_TOKENS.items()}
+    tokens["cost_usd"] = float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0 else None
+    text = data.get("result")
+    return (text if data.get("is_error") is False and isinstance(text, str) else None), tokens
+
+
+def _codex(out: bytes) -> _Tokens:
+    """Return the summed usage of codex's `turn.completed` events; a figure is null when an event lacks it."""
+    totals: dict[str, int | None] | None = None
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "turn.completed":
+            usage = event["usage"] if isinstance(event.get("usage"), dict) else {}
+            figures = {field: _count(usage.get(key)) for field, key in _CODEX_TOKENS.items()}
+            totals = (
+                figures
+                if totals is None
+                else {field: None if (a := totals[field]) is None or (b := figures[field]) is None else a + b for field in figures}
+            )
+    tokens: _Tokens = dict.fromkeys(_TOKEN_FIELDS) | dict(totals or {})
+    return tokens
+
+
+def _message(path: Path) -> str | None:
+    """Return the final message codex wrote, None when it wrote none or no UTF-8; any other I/O error propagates and stops the start."""
+    try:
+        return path.read_bytes().decode("utf-8")
+    except (FileNotFoundError, UnicodeDecodeError):
+        return None
+
+
+def _unfenced(message: str) -> str:
+    """Return the text a message encloses in one code fence (module notes), byte for byte; any other message as it is."""
+    found = _FENCE.fullmatch(message)
+    return message if found is None else found[1]
+
+
+def _record(run: _Run, call: _Call, running: dict[str, _Call], *, interrupted: bool) -> str | None:
+    """Write a killed and reaped call's evidence once and deregister it; return its final message when it counts, else count a failed attempt.
+
+    A call of a start that ends otherwise is interrupted: it never counts, and a codex call's message is not read.
+    Evidence published before an interruption reached the deregistration (a SIGTERM noted during the write) stays as it is.
+    """
+    captured: list[bytes] = []
+    for handle in (call.stdout, call.stderr):
+        handle.seek(0)
+        captured.append(handle.read())
+    out, err = captured
+    if call.message is None:
+        text, tokens = _claude(out)
+    else:
+        text, tokens = (None if interrupted else _message(call.message)), _codex(out)
+    status, reason = call.process.returncode, None
+    if interrupted:
+        reason = "interrupted"
+    elif call.timed_out:
+        reason = f"timed out after {run.seconds:g} s"
+    elif status != 0:
+        reason = f"exited with status {status}"
+    elif text is None or not text.strip():
+        reason = "gave no final message"
+    if reason is not None and (tail := err.decode("utf-8", "replace").strip()[-_STDERR_CHARS:]):
+        reason += f"; stderr: {tail}"
+    evidence: dict[str, Any] = {"model": call.config.model, "effort": call.config.effort, "attempt": call.attempt, "start": call.start}
+    evidence |= {"seconds": round(time.monotonic() - call.clock, 3), "exit_status": status, "timed_out": call.timed_out, "interrupted": interrupted}
+    if not os.path.lexists(path := Path(f"{call.stem}.json")):  # else this call's, published before an interruption
+        common.files.write_new_text(path, json.dumps(evidence | {"tokens": tokens, "reason": reason}, indent=2) + "\n")
+    del running[call.group.name]
+    call.stdout.close()
+    call.stderr.close()
+    if reason is not None:
+        _fail(run, call.group, call.stage, reason)
+        return None
+    return text
+
+
+def _publish(run: _Run, call: _Call, message: str) -> None:
+    """Write a counting call's message, unfenced, as `<stem>.answer.yaml` and link it as its stage's answer, never overwriting."""
+    answer, folder = Path(f"{call.stem}.answer.yaml"), run.run / call.group.name
+    common.files.write_new_text(answer, _unfenced(message))
+    os.link(answer, folder / f"{call.stage}.answer.yaml", follow_symlinks=False)
+    common.files.sync_folder(folder)
+
+
+def _drive(run: _Run, groups: Sequence[_Group]) -> None:
+    """Advance the groups in plan order, at most `parallel` agent calls at once, until each is finished or stopped (module design principles)."""
+    waiting, running = deque(groups), dict[str, _Call]()
+    try:
+        while waiting or running:
+            while waiting and len(running) < run.parallel:
+                group = waiting.popleft()
+                if (stage := _advance(run, group)) is not None:
+                    _start(run, group, stage, running)
+            for call in running.values():  # found running at its limit: timed out; found ended: counted by its status
+                call.timed_out = call.process.poll() is None and time.monotonic() - call.clock >= run.seconds
+            ended = [call for call in running.values() if call.timed_out or call.process.returncode is not None]
+            if not ended:
+                time.sleep(_POLL_SECONDS)
+            _kill(ended)
+            for call in ended:
+                if (message := _record(run, call, running, interrupted=False)) is not None:
+                    _publish(run, call, message)
+                if not call.group.stopped:
+                    waiting.appendleft(call.group)
+    finally:
+        with _deferred():  # a second SIGTERM or SIGINT keeps no registered call from being killed, reaped and recorded
+            calls = list(running.values())
+            _kill(calls)
+            failures: list[BaseException] = []
+            for call in calls:
+                try:
+                    _record(run, call, running, interrupted=True)
+                except BaseException as error:  # noqa: BLE001 - raised below, once every other call is recorded
+                    failures.append(error)
+            if failures:
+                raise failures[0]
+
+
+# ---------------------------------------------------------------- proposals and report
+@dataclasses.dataclass(slots=True)
+class _Summary:
+    states: Counter[str] = dataclasses.field(default_factory=Counter)
+    deciding: Counter[str] = dataclasses.field(default_factory=Counter)
+    refusals: Counter[str] = dataclasses.field(default_factory=Counter)
+    disputes: list[str] = dataclasses.field(default_factory=list)
+    additions: list[str] = dataclasses.field(default_factory=list)
+
+
+def _summary(folder: Path, outcome: model.GroupOutcome) -> _Summary:
+    """Count a finished group's units by state and deciding stage, its disputes, the checker's additions and the gate refusals."""
+    found = _Summary(states=Counter(item.state for item in outcome.items))
+    found.states["identity"] = len(outcome.identity)
+    if (path := folder / "correction.task.yaml").is_file():
+        task = store.read_yaml(path)
+        disputes = task.get("disputes", []) if isinstance(task, dict) else []
+        found.disputes = [f"{entry['work']} {entry['item']}" for entry in disputes]
+    if (path := folder / "checker.answer.yaml").is_file():
+        answer = model.CheckerAnswer.model_validate(store.read_yaml(path))
+        found.additions = [f"{entry.work} {entry.slot}+{proposal.proposal}" for entry in answer.completeness for proposal in entry.proposals]
+    for stage in ("worker", "checker", "correction"):
+        if (path := folder / f"{stage}.gated.yaml").is_file():
+            found.refusals[stage] = sum(isinstance(entry.result, model.Refused) for entry in _JUDGED.validate_python(store.read_yaml(path)))
+    for item in [*(item for item in outcome.items if item.state == "accepted"), *outcome.identity]:
+        stage = "arbiter" if "arbiter" in item.decided else "correction" if f"{item.work} {item.item}" in found.disputes else "checker"
+        found.deciding[stage] += 1
+    return found
+
+
+def _usage(run: Path) -> dict[str, list[dict[str, _Figure]]]:
+    """Return per model the token figures of each call, from the call evidence; a cost as the exact decimal written."""
+    found: dict[str, list[dict[str, _Figure]]] = {}
+    for path in sorted(run.glob("*.call.*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+        found.setdefault(data["model"], []).append(data["tokens"])
+    return found
+
+
+def _figure(figures: Sequence[_Figure]) -> str:
+    """Return the exact sum of the figures the calls reported: `unknown` when none did, labelled partial when some did not."""
+    known = [figure for figure in figures if figure is not None]
+    if not known:
+        return "unknown"
+    missing = len(figures) - len(known)
+    return f"{sum(known)}" + (f" (partial: {missing} of {len(figures)} calls unknown)" if missing else "")
+
+
+def _table(header: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
+    return ["| " + " | ".join(header) + " |", "|" + "---|" * len(header), *("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows), ""]
+
+
+def _report(
+    name: str,
+    summaries: Mapping[str, _Summary],
+    usage: Mapping[str, Sequence[Mapping[str, _Figure]]],
+    stopped: Mapping[str, str],
+    leftovers: Sequence[str],
+) -> str:
+    """Return the run report: units by state, deciding stage and refusal per group and in total, disputes, additions, tokens, stops, leftovers."""
+    total = _Summary()
+    for summary in summaries.values():
+        total.states.update(summary.states)
+        total.deciding.update(summary.deciding)
+        total.refusals.update(summary.refusals)
+    rows = [*summaries.items(), ("total", total)]
+    states = ("accepted", "declined", "refused", "unresolved", "identity")
+    lines = [f"# Review run {name}", "", f"Finished groups: {len(summaries)}; stopped groups: {len(stopped)}.", ""]
+    lines += [
+        "## Units by terminal state (identity: accepted identity proposals)",
+        "",
+        *_table(["group", *states], [[group, *(s.states[k] for k in states)] for group, s in rows]),
+    ]
+    lines += [
+        "## Units accepted per deciding stage",
+        "",
+        *_table(["group", *_STAGES[1:]], [[group, *(s.deciding[k] for k in _STAGES[1:])] for group, s in rows]),
+    ]
+    lines += [
+        "## Gate refusals per stage",
+        "",
+        *_table(["group", *_STAGES[:3]], [[group, *(s.refusals[k] for k in _STAGES[:3])] for group, s in rows]),
+    ]
+    lines += ["## Disputes (units that reached the correction stage) and checker additions", ""]
+    lines += [
+        f"- {group}: disputes {', '.join(s.disputes) or '-'}; checker additions {', '.join(s.additions) or '-'}" for group, s in summaries.items()
+    ]
+    header = ["model", "calls", "input", "cached input", "cache creation", "output", "cost USD"]
+    body = [[used, len(calls), *(_figure([call[field] for call in calls]) for field in _TOKEN_FIELDS)] for used, calls in sorted(usage.items())]
+    lines += ["", "## Tokens and cost per model (as the CLIs report them)", "", *_table(header, body), "## Stopped groups", ""]
+    lines += [f"- {group}: {reason}" for group, reason in stopped.items()] or ["none"]
+    lines += ["", "## Interrupted preparations (hidden folders, kept)", "", *([f"- {folder}" for folder in leftovers] or ["none"])]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- public API
+def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, models and launcher
+    project: Path,
+    run: Path,
+    cache: Path,
+    *,
+    works: Sequence[str] | None = None,
+    group_size: int = MAX_GROUP_SIZE,
+    parallel: int = 2,
+    attempts: int = 2,
+    timeout_min: float = 60,
+    models: Mapping[str, model.ModelConfig] = DEFAULT_MODELS,
+    launcher: Launcher = launch,
+) -> RunResult:
+    """Run or resume a review run: every group through its stages, then its identification proposals and report.
+
+    Parameters
+    ----------
+    project : Path
+        Project folder.
+    run : Path
+        Run folder outside the project, created when missing; one folder per group (`g001`, ...). It, the project and
+        the cache are resolved first, so every path a call gets is absolute.
+    cache : Path
+        Existing page-text cache folder outside the project.
+    works : Sequence[str] | None
+        The work keys in group order; None reviews every work of the project in key order.
+    group_size : int
+        At most this many works per group, 1 to `MAX_GROUP_SIZE`.
+    parallel : int
+        At most this many agent calls at once; the stages of a group run in order.
+    attempts : int
+        Failed calls and refused answers a stage may have in this start before its group stops.
+    timeout_min : float
+        Time limit of one agent call in minutes; a call found still running beyond it is killed and fails.
+    models : Mapping[str, model.ModelConfig]
+        The model of each role (`ROLES`); a model id must start with `claude-` or `gpt-`.
+    launcher : Launcher
+        Starts each agent process in its own process group; tests inject a fake.
+
+    Returns
+    -------
+    RunResult
+        The paths of `report.md` and `identification_proposals.yaml` and the groups this start stopped.
+
+    Raises
+    ------
+    RuntimeError
+        Before anything is written: a call off the main thread. Before anything runs: a run folder on a file system type
+        outside `review_apply.LOCAL_TYPES`, or a start, apply or recover of the run that holds its mutex.
+    ValueError
+        Before anything runs: a bound out of range, a run or cache folder inside the project, an unknown model id, works
+        that are not distinct works of the project, a `run.yaml` of another plan, a first plan in a run folder that
+        holds a group, or a group whose works or models differ from its plan. Later: a prepare, an ingest (but for an
+        answer's own refusal), finish or `verify_chain` that refuses.
+    OSError
+        If a codex call's final message exists but cannot be read, or any other file operation fails.
+    SystemExit
+        With 128 plus the signal number on SIGTERM or SIGINT, after the registered calls' process groups are killed.
+
+    """
+    if threading.current_thread() is not threading.main_thread():
+        msg = "a start runs on the main thread only: its signal handlers and file writes need it"
+        raise RuntimeError(msg)
+    project, run, cache = project.resolve(), run.resolve(), cache.resolve()
+    if not (1 <= group_size <= MAX_GROUP_SIZE and parallel >= 1 and attempts >= 1 and math.isfinite(timeout_min) and timeout_min > 0):
+        given = f"{group_size}, {parallel}, {attempts}, {timeout_min}"
+        msg = f"group size 1 to {MAX_GROUP_SIZE}, parallel and attempts at least 1 and a positive time limit: given {given}"
+        raise ValueError(msg)
+    inputs.refuse_inside(project, run=run, cache=cache)
+    configs = model.Models.model_validate({role: models[role] for role in ROLES})
+    unknown = [getattr(configs, role).model for role in ROLES if not getattr(configs, role).model.startswith(("claude-", "gpt-"))]
+    if unknown:
+        msg = f"model ids must start with claude- or gpt-: {unknown}"
+        raise ValueError(msg)
+    plan = _plan(project, works, group_size, configs)
+    run.mkdir(parents=True, exist_ok=True)
+    with review_apply.hold_run(run), _signals():
+        _settle(run, plan)
+        groups = [_Group(planned.name, list(planned.works)) for planned in plan.groups]
+        by_role: dict[str, model.ModelConfig] = {role: getattr(configs, role) for role in ROLES}
+        _drive(_Run(project, run, cache, by_role, parallel, attempts, timeout_min * 60, launcher), groups)
+        outcomes = [
+            stages.verify_chain(project, run, group.name, cache) for group in groups if os.path.lexists(run / group.name / "outcome.record.json")
+        ]
+        stopped = {group.name: group.reason for group in groups if group.stopped}
+        found = [
+            Proposal(work=item.work, **model.IdentityValue.model_validate(item.value).model_dump(), group=outcome.group, ref=str(item.ref))
+            for outcome in outcomes
+            for item in outcome.identity
+        ]
+        proposals = Proposals(run=run.name, proposals=sorted(found, key=lambda proposal: proposal.work))
+        common.files.replace_text(run / PROPOSALS, store.dump_record(proposals))
+        summaries = {outcome.group: _summary(run / outcome.group, outcome) for outcome in outcomes}
+        leftovers = sorted(path.name for path in run.glob(f"{stages.PREPARING}*") if path.is_dir())
+        common.files.replace_text(run / REPORT, _report(run.name, summaries, _usage(run), stopped, leftovers))
+    return RunResult(report=run / REPORT, proposals=run / PROPOSALS, stopped=stopped)
+
+
+def read_proposals(path: Path) -> dict[str, model.IdentityValue]:
+    """Return the DOI and title by work key from an `identification_proposals.yaml` as `run` writes it.
+
+    Raises
+    ------
+    ValueError
+        Naming the file: no YAML, a missing `run` or `proposals`, an unknown field at either level, a work that is no
+        work key, a group that is no group name, a ref that is no sha256, a repeated work key, or a DOI or title that is
+        no `review_model.IdentityValue` (not a string with more than whitespace).
+
+    """
+    try:
+        proposals = Proposals.model_validate(store.read_yaml(path))
+        found = {entry.work: model.IdentityValue(doi=entry.doi, title=entry.title) for entry in proposals.proposals}
+    except (ValueError, yaml.YAMLError) as error:  # a ValidationError and a decode error are ValueErrors
+        msg = f"{path}: {error}"
+        raise ValueError(msg) from error
+    if repeated := sorted(work for work, count in Counter(entry.work for entry in proposals.proposals).items() if count > 1):
+        msg = f"{path}: work keys repeated: {repeated}"
+        raise ValueError(msg)
+    return found

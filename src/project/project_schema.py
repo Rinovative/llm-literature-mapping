@@ -4,7 +4,8 @@ Responsibilities:
   - Declare one frozen pydantic model per record of the project folder (docs/PLAN.md sections 4.2 and 4.4)
   - Validate each record on its own: closed vocabularies, key, implementation-id, list-item-id and OpenAlex-id patterns,
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
-    check's field path against its own record, unique item ids and check paths, and supporting quotes only for held cells
+    check's field path against its own record, unique item ids and check paths, supporting quotes only for held cells,
+    and the project's claim slots as distinct `Claims` field names
   - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
     item and the PDF text) and the append-only audit of what a correction replaced
   - Resolve a dotted field path on a record (`resolve_field`, a malformed path refused before resolving), the one rule for
@@ -49,6 +50,7 @@ RelationRole = Literal["cites", "compares", "uses", "extends", "adopts", "uses_b
 LegacyEdgeKind = Literal["edge", "additional_role", "inheritance", "component_use"]
 ResourceKind = Literal["dataset", "software", "benchmark", "industrial"]
 ResourceLinkRole = Literal["uses", "describes", "implements", "method_reference"]
+ClaimName = Literal["result", "limit", "use", "setup", "hardware", "release", "role", "takeaway", "deck_use"]  # the fields of Claims
 WeightKey = Literal["cites", "compares", "uses", "extends", "hierarchy", "block", "describes", "refers"]
 
 # Edge-type weight that draws an edge of the role (docs/PLAN.md section 4.4).
@@ -312,12 +314,21 @@ class ProjectSettings(_Record):
     edge_type_weights: EdgeTypeWeights
     tiers: list[Tier] = []
     matrix: MatrixSpec | None = None
+    claims: list[ClaimName] = ["result", "limit"]  # the claim slots the project uses, each a review item of every work
 
     @field_validator("schema_version")
     @classmethod
     def _refuse_version_1(cls, value: int) -> int:
         if value == 1:
             msg = "schema_version 1 is the format before checks and audit; migrate the legacy project again"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("claims")
+    @classmethod
+    def _refuse_repeated_claims(cls, value: list[ClaimName]) -> list[ClaimName]:
+        if repeated := sorted({name for name in value if value.count(name) > 1}):
+            msg = f"claims repeat names: {repeated}"
             raise ValueError(msg)
         return value
 

@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check on a tiny synthetic page (two works, one resource) that `migrate` and `write_project` publish a folder that
-    `load_project` accepts, with the report and the PDF source list
+    `load_project` accepts, with the report, the PDF source list and the audit entry of a reading the rules resolved
   - Check the publication refusals: an existing output (a dangling symlink included) before anything is written, a
     destination that appears during the run and a folder `load_project` refuses (output absent or untouched, partial
     folder kept)
@@ -68,7 +68,7 @@ def _write(tmp_path: Path, *, cell: str = "V", **changes: Any) -> Path:  # noqa:
         (legacy / name).touch()
     dataset = {
         "papers": [_paper("P1", "Alpha (2020)", 2020, "sub/p1.pdf", cell), _paper("P2", "Beta (2021)", 2021, "", "V")],
-        "paperLabels": {"P1": {"title": "One"}, "P2": {"title": "Two"}},
+        "paperLabels": {"P1": {"title": "One", "slides": [3, 4]}, "P2": {"title": "Two"}},  # P1's slide list: a reading a rule resolves
         "ideas": [],
         "resources": [{"id": "R1", "resource": "Data Set", "kind": "dataset", "description": "D", "work": "P1", "workReason": "r"}],
     }
@@ -106,6 +106,11 @@ def test_migration_writes_a_folder_that_loads(tmp_path: Path) -> None:
     loaded = store.load_project(out)
     assert set(loaded.works) == set(project.works)
     assert len(loaded.works) == 2
+    first = loaded.works[next(iter(project.works))]  # the migration resolved the slide list last, into its audit entry
+    assert first.alternatives == []
+    assert [(entry.field, entry.decided_by, entry.readings[0].value) for entry in first.audit] == [
+        ("display.deck_slide", "migration rule deck_slide", [3, 4])
+    ]
     assert list(loaded.resources) == ["data-set"]
     assert (out / "reports" / "migration.md").read_text(encoding="utf-8").startswith("# Migration report: synthetic")
     rows = [line.split("\t") for line in (out / "reports" / "pdf_sources.tsv").read_text(encoding="utf-8").splitlines()]

@@ -1,0 +1,785 @@
+"""Tests of the apply of a review run: composition, checks and audit, the mutex, the crash marker, the journal and recover.
+
+Responsibilities:
+  - Check the apply of a chain with an accepted keep, a correction, an addition (its final id after a removed id), a
+    removal, a declined unit with an earlier check (withdrawn) and a refused unit: records, checks, audit and report,
+    that the report lists the alternatives of a resource that names no work, and that a hidden folder in the run folder
+    (an interrupted preparation's) is no group
+  - Check that apply refuses, writing nothing: a work in two groups of the run, an owner path decided twice, an owner
+    record or a group file changed during the verification (before any staging), a group file aliasing the project or
+    the run lock file (before `verify_chain` runs), an edited outcome, a target, another record or a group file
+    changed during the staging, a page text the chain used that no longer loads, an applied value other than the
+    verified one, a project lock held by another process or by a call in the same process, a run lock held by another
+    process (apply and recover, the staging untouched), a file system type outside the list (of the project or only of
+    the run folder), an existing crash marker or temporary file, a journal of the run that names another project
+    (that staging kept), and a plan of the runner that names a group without folder (an earlier attempt's staging not
+    moved aside); and that an apply after an attempt that died before its marker moves that attempt's staging
+    and journal aside into `<run>/apply.abandoned.1/` and completes, while a further apply moves the completed staging
+    into `<run>/apply.abandoned.2/` and is refused, the records left as applied
+  - Check the durable order of apply and of a recover that finds a target already new (the marker's folder synced
+    before the first replacement, every target's folder after its replacement and before the marker's removal); that a
+    crash after the marker, before any replacement, after one of two or between a temporary file and its rename, leaves
+    every record at its old or new content and the marker, and that `recover` completes the run into a project that loads
+  - Check that `recover` refuses before any replacement: a journal whose sha256 differs from the marker's or that names
+    another project, a target outside the project or aliasing the lock file (symbolic or hard link), a staged path
+    outside `<run>/apply/` or a staging reached through a symbolic link, and a staged payload that no longer matches
+    its journaled sha256, is no UTF-8 or is no record
+
+Design principles:
+  - The project and page cache of test_review_stages (fake PDFs, hand-written page texts), with a claim to correct, a
+    relation to remove, an earlier check of a cell and a resource link of the reviewed work added before the chains
+  - The chains are built once per module through the stage functions; each test copies them
+  - The mount table is a test file naming the root as ext4, so the local file system check passes wherever tests run
+  - A crash is an exception injected at a publication step; a killed process is one whose cleanup is suppressed as well
+
+This module does NOT:
+  - Judge candidates (test_review_gate) or test the stages and `verify_chain` themselves (test_review_stages)
+"""
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from test_review_manifest import ALPHA, BETA, BINDING, GRAPH, UNVERIFIED
+from test_review_stages import ADDITION, CONTACT, MODELS, SEARCH, _write_project
+
+from src.common import common_files
+from src.project import project_checks as checks
+from src.project import project_schema as schema
+from src.project import project_store as store
+from src.review import review_apply, review_gate
+from src.review import review_manifest as manifest
+from src.review import review_model as model
+from src.review import review_stages as stages
+
+RUN = "run-1"
+SLOTS = [{"item": slot, "action": "keep"} for slot in manifest.SLOTS]
+DISPUTED: list[dict[str, Any]] = [
+    {"item": "claims.result", "action": "correct", "value": {"text": "Every collision resolved"}, "quotes": [CONTACT]},
+    {"item": "claims.limit", "action": "keep", "search": SEARCH},
+    {"item": "matrix.scope", "action": "keep"},  # refused: an absence needs its search; the checker has no proposal
+    *({"item": item, "action": "keep", "search": SEARCH} for item in ("matrix.cells.mass", "matrix.cells.energy")),
+    {"item": "implementations[B2]", "action": "keep", "quotes": [CONTACT]},
+    {"item": "relations[r1]", "action": "remove"},
+    {"item": "@rig:work_links[l2]", "action": "keep", "quotes": [CONTACT]},
+    *SLOTS,
+]
+PLAIN: list[dict[str, Any]] = [
+    {"item": "claims.result", "action": "keep", "quotes": [CONTACT]},
+    *({"item": item, "action": "keep", "search": SEARCH} for item in ("claims.limit", "matrix.scope", "matrix.cells.mass", "matrix.cells.energy")),
+    *({"item": item, "action": "keep", "quotes": [CONTACT]} for item in ("implementations[B2]", "relations[r1]", "@rig:work_links[l2]")),
+    *SLOTS,
+]
+OLD_CHECK = {"field": "matrix.cells.mass", "outcome": "confirmed", "digest": "d" * 64, "evidence": BINDING.model_dump(), "worker": "w"}
+TARGETS = [f"works/{BETA}.yaml", "resources/rig.yaml"]  # in journal order
+
+
+class Root:
+    """A test root: the project, page cache and run folders under one folder."""
+
+    def __init__(self, root: Path) -> None:
+        """Name the folders under the root."""
+        self.root = root
+        self.project, self.cache, self.run = root / "demo", root / "cache", root / "runs" / RUN
+
+    def apply(self) -> review_apply.ApplyReport:
+        """Apply the run."""
+        return review_apply.apply(self.project, self.run, self.cache)
+
+    def recover(self) -> review_apply.ApplyReport:
+        """Recover the run."""
+        return review_apply.recover(self.project, self.run)
+
+    def records(self) -> list[bytes]:
+        """Return the bytes of the records the run replaces, in journal order."""
+        return [(self.project / path).read_bytes() for path in TARGETS]
+
+    def staged(self) -> list[bytes]:
+        """Return the staged payloads of the records the run replaces, in journal order."""
+        return [(self.run / "apply" / f"{path}.new").read_bytes() for path in TARGETS]
+
+    def marker(self) -> Path:
+        """Return the crash marker of the run."""
+        return self.project / f".review.pending.{RUN}"
+
+    def stage(self, group: str, stage: str, answer: Callable[[Mapping[str, Any]], dict[str, Any]]) -> None:
+        """Prepare a stage of the group, write the answer built from its task and ingest it."""
+        folder = self.run / group
+        if stage == "worker":
+            stages.prepare_worker(self.project, [BETA], self.run, group, self.cache, MODELS)
+        else:
+            getattr(stages, f"prepare_{stage}")(self.project, self.run, group, self.cache)
+        task = store.read_yaml(folder / f"{stage}.task.yaml")
+        assert isinstance(task, dict)
+        (folder / f"{stage}.answer.yaml").write_text(yaml.safe_dump(answer(task), allow_unicode=True, sort_keys=False), encoding="utf-8")
+        if stage == "worker":
+            stages.ingest_worker(self.project, self.run, group, self.cache, MODELS)
+        else:
+            getattr(stages, f"ingest_{stage}")(self.project, self.run, group, self.cache)
+
+
+def _edit_project(project: Path) -> None:
+    """Give BETA a claim to correct, a relation to remove and a checked empty cell, and the rig a link to BETA."""
+    path = project / "works" / f"{BETA}.yaml"
+    work = store.read_yaml(path)
+    assert isinstance(work, dict)
+    work["claims"]["result"] = {"text": "Contacts", "locator": UNVERIFIED}
+    work["matrix"]["cells"] = {"mass": None}
+    work["relations"] = [{"id": "r1", "role": "uses", "target": ALPHA, "detail": "uses it", "citing": UNVERIFIED}]
+    work["checks"] = [OLD_CHECK | {"checker": "c", "run": "old"}]
+    store.write_record(path, schema.Work.model_validate(work))
+    path = project / "resources" / "rig.yaml"
+    rig = store.read_yaml(path)
+    assert isinstance(rig, dict)
+    rig["work_links"].append({"id": "l2", "work": BETA, "role": "uses", "reason": "uses it", "locator": UNVERIFIED})
+    store.write_record(path, schema.Resource.model_validate(rig))
+
+
+def _verdicts(task: Mapping[str, Any], objected: str | None, additions: list[dict[str, Any]]) -> dict[str, Any]:
+    verdicts = [
+        {"work": entry["work"], "item": entry["item"], "ref": entry["ref"], "verdict": "ok", "reason": "holds"}
+        | ({"verdict": "objection", "reason": "the code is missing"} if entry["item"] == objected else {})
+        for entry in task["positions"]
+    ]
+    completeness = [{"work": BETA, "slot": slot, "proposals": additions if slot == "relations" else []} for slot in manifest.SLOTS]
+    return {"verdicts": verdicts, "completeness": completeness}
+
+
+def _replies(task: Mapping[str, Any]) -> dict[str, Any]:
+    disputes = {entry["item"]: entry for entry in task["disputes"]}
+    cell, added = disputes["matrix.cells.mass"]["worker"]["ref"], disputes["relations+n1"]["checker"]["ref"]
+    return {
+        "replies": [
+            {"work": BETA, "item": "matrix.cells.mass", "ref": cell, "reply": "keep", "reason": "no code fits"},
+            {"work": BETA, "item": "relations+n1", "ref": added, "reply": "adopt"},
+        ],
+    }
+
+
+def _decline(_task: Mapping[str, Any]) -> dict[str, Any]:
+    return {"decisions": [{"work": BETA, "item": "matrix.cells.mass", "choice": "decline", "reason": "no code fits"}]}
+
+
+@pytest.fixture(scope="module")
+def templates(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Build the disputed chain `g1` (`single`) and add the plain chain `g2` over the same works (`double`)."""
+    base = tmp_path_factory.mktemp("apply")
+    built = Root(base / "build")
+    built.cache.mkdir(parents=True)
+    _write_project(built.root, built.cache)
+    _edit_project(built.project)
+    built.stage("g1", "worker", lambda _: {"candidates": {BETA: DISPUTED}})
+    built.stage("g1", "checker", lambda task: _verdicts(task, "matrix.cells.mass", [ADDITION]))
+    built.stage("g1", "correction", _replies)
+    built.stage("g1", "arbiter", _decline)
+    stages.finish(built.project, built.run, "g1", built.cache)
+    saved = {"single": shutil.copytree(built.root, base / "single")}
+    built.stage("g2", "worker", lambda _: {"candidates": {BETA: PLAIN}})
+    built.stage("g2", "checker", lambda task: _verdicts(task, None, []))
+    stages.finish(built.project, built.run, "g2", built.cache)
+    saved["double"] = shutil.copytree(built.root, base / "double")
+    return saved
+
+
+@pytest.fixture
+def at(templates: Mapping[str, Path], tmp_path: Path) -> Callable[[str], Root]:
+    return lambda name: Root(shutil.copytree(templates[name], tmp_path / name))
+
+
+@pytest.fixture(autouse=True)
+def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the mount table at a test file naming the root as ext4."""
+    mounts = tmp_path / "mounts"
+    mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
+    monkeypatch.setattr(review_apply, "MOUNTS", mounts)
+    return mounts
+
+
+def _unchanged(root: Root, before: list[bytes]) -> None:
+    assert root.records() == before
+    assert not list(root.project.glob(".review.pending.*"))
+
+
+def _after_verification(monkeypatch: pytest.MonkeyPatch, change: Callable[[model.GroupOutcome], model.GroupOutcome]) -> list[bool]:
+    """Let every `verify_chain` return its outcome through the change; the list returned holds one entry per call done."""
+    verify, done = stages.verify_chain, []
+
+    def verified(*args: Path | str) -> model.GroupOutcome:
+        found = change(verify(*args))  # type: ignore[arg-type]
+        done.append(True)
+        return found
+
+    monkeypatch.setattr(stages, "verify_chain", verified)
+    return done
+
+
+# ---------------------------------------------------------------- the apply
+def test_apply_writes_the_accepted_outcomes_with_checks_audit_and_report(at: Callable[[str], Root]) -> None:
+    root = at("single")
+    report = root.apply()
+    assert report.replaced == sorted(TARGETS)
+    project = store.load_project(root.project)
+    beta, rig = project.works[BETA], project.resources["rig"]
+    written = {check.field: check.outcome for check in beta.checks}
+    assert written == {
+        "claims.result": "corrected",
+        "claims.limit": "confirmed",
+        "matrix.cells.energy": "confirmed",
+        "implementations[B2]": "confirmed",
+        "relations[r2]": "added",  # r1 was removed in the same run and is never reused
+        "implementations": "confirmed",
+        "relations": "confirmed",
+        "application_evidence": "confirmed",
+    }
+    assert {check.field: check.outcome for check in rig.checks} == {"work_links[l2]": "confirmed"}
+    for owner in (beta, rig):
+        assert all(check.digest == checks.item_digest(owner, check.field, check.evidence) for check in owner.checks)
+        assert all((check.worker, check.checker, check.arbiter, check.run) == ("worker-model", "checker-model", None, RUN) for check in owner.checks)
+    assert ([relation.id for relation in beta.relations], beta.claims.result and beta.claims.result.text) == (["r2"], "Every collision resolved")
+    audit = [(entry.field, entry.action, entry.decided_by) for entry in beta.audit]
+    assert audit == [
+        ("claims.result", "corrected", "checker:checker-model"),
+        ("matrix.cells.mass", "check_withdrawn", "arbiter:arbiter-model"),
+        ("implementations[B2]", "corrected", "checker:checker-model"),  # kept, its evidence replaced by the verified quote
+        ("relations[r1]", "removed", "checker:checker-model"),
+    ]
+    assert beta.audit[1].previous == OLD_CHECK | {"checker": "c", "run": "old", "arbiter": None}
+    (group,) = report.groups
+    states = {unit.item: unit.state for unit in group.units}
+    assert (states["matrix.scope"], states["matrix.cells.mass"], states["relations+n1"]) == ("refused", "declined", "accepted")
+    assert group.checks_withdrawn == [f"works/{BETA}.yaml: matrix.cells.mass (confirmed)"]
+    assert "resources/rig.yaml: work_links[l2] (confirmed)" in group.checks_written
+    assert (root.run / "apply_report.md").read_text(encoding="utf-8") == report.markdown()
+    assert not root.marker().exists()
+    assert (root.project / ".review.lock").exists()  # permanent
+
+
+def test_the_report_lists_the_alternatives_of_a_resource_that_names_no_work(at: Callable[[str], Root]) -> None:
+    root = at("single")
+    path = root.project / "resources" / "shop-rig.yaml"  # no describing work, no work link: in no manifest
+    shop = store.read_yaml(path)
+    assert isinstance(shop, dict)
+    shop["alternatives"] = [{"field": "name", "value": "Shop", "source": GRAPH}]
+    store.write_record(path, schema.Resource.model_validate(shop))
+    assert "@shop-rig:alternatives[0]: name" in root.apply().not_reviewed
+
+
+def test_a_hidden_folder_in_the_run_folder_is_no_group(at: Callable[[str], Root]) -> None:
+    root = at("single")
+    hidden = root.run / ".prepare-left"  # what an interrupted preparation leaves
+    hidden.mkdir()
+    (hidden / "manifest.yaml").write_text("[]\n", encoding="utf-8")
+    assert [group.group for group in root.apply().groups] == ["g1"]
+    assert (hidden / "manifest.yaml").read_text(encoding="utf-8") == "[]\n"
+
+
+def test_a_work_in_two_groups_refuses_the_run(at: Callable[[str], Root]) -> None:
+    root = at("double")
+    before = root.records()
+    with pytest.raises(ValueError, match=r"are in more than one group of run"):
+        root.apply()
+    _unchanged(root, before)
+
+
+def test_an_owner_path_decided_twice_refuses_the_run(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two units deciding one owner path, as two works' manifests sharing a resource setup by a PDF name would give."""
+    root = at("single")
+    before = root.records()
+
+    def twice(outcome: model.GroupOutcome) -> model.GroupOutcome:
+        unit = next(entry for entry in outcome.items if entry.item == "claims.result")
+        declined = unit.model_copy(update={"state": "declined", "ref": None, "candidate": None, "value": None, "binding": None, "reasons": ["no"]})
+        return outcome.model_copy(update={"items": [*outcome.items, declined]})
+
+    _after_verification(monkeypatch, twice)
+    with pytest.raises(ValueError, match=rf"decides works/{BETA}\.yaml: claims\.result more than once"):
+        root.apply()
+    _unchanged(root, before)
+
+
+def _edit(path: str, old: str, new: str) -> Callable[[Root], None]:
+    """Return a change that replaces a text in a file below the test root."""
+
+    def change(root: Root) -> None:
+        file = root.root / path
+        text = file.read_text(encoding="utf-8")
+        assert old in text
+        file.write_text(text.replace(old, new), encoding="utf-8")
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (_edit("demo/resources/rig.yaml", "name: Rig", "name: Changed"), r"changed since the stages.*resources/rig\.yaml"),
+        (_edit(f"runs/{RUN}/g1/worker.answer.yaml", SEARCH, f"{SEARCH} again"), r"files of group g1 .* changed during its verification"),
+    ],
+    ids=["owner-record", "group-file"],
+)
+def test_a_file_changed_during_the_verification_refuses_before_the_staging(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, change: Callable[[Root], None], message: str
+) -> None:
+    """The change follows the real `verify_chain` of the group: an owner record the stages saw, or a file of that group."""
+    root = at("single")
+    verify, changed = stages.verify_chain, []
+
+    def changing(*args: Path | str) -> object:
+        found = verify(*args)  # type: ignore[arg-type]
+        change(root)
+        changed.append(root.records())
+        return found
+
+    monkeypatch.setattr(stages, "verify_chain", changing)
+    with pytest.raises(ValueError, match=message):
+        root.apply()
+    assert (root.records(), root.marker().exists(), list(root.run.glob("apply*"))) == (changed[0], False, [])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _edit("demo/resources/rig.yaml", "name: Rig", "name: Changed"),
+        _edit(f"demo/works/{ALPHA}.yaml", "Graph network for granular flow", "Graph network changed"),
+        _edit(f"runs/{RUN}/g1/worker.answer.yaml", SEARCH, f"{SEARCH} again"),
+    ],
+    ids=["target", "other-record", "group-answer"],
+)
+def test_a_file_changed_during_the_staging_refuses_before_the_marker(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, change: Callable[[Root], None]
+) -> None:
+    root = at("single")
+    stage, changed = review_apply._stage, []
+
+    def staging(*args: object) -> object:
+        staged = stage(*args)  # type: ignore[arg-type]
+        change(root)
+        changed.append(root.records())
+        return staged
+
+    monkeypatch.setattr(review_apply, "_stage", staging)
+    with pytest.raises(ValueError, match="changed since"):
+        root.apply()
+    assert (root.records(), root.marker().exists()) == (changed[0], False)
+
+
+def test_a_page_text_the_chain_used_that_no_longer_loads_refuses(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
+    root = at("single")
+    before = root.records()
+
+    def removed(outcome: model.GroupOutcome) -> model.GroupOutcome:
+        (root.project / "pdfs" / f"{ALPHA}.pdf").unlink()  # the PDF of the target of the relations the chain judged
+        return outcome
+
+    _after_verification(monkeypatch, removed)
+    with pytest.raises(ValueError, match=f"page texts of {ALPHA}"):
+        root.apply()
+    _unchanged(root, before)
+
+
+def test_an_applied_value_other_than_the_verified_one_refuses(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
+    root = at("single")
+    before, materialize = root.records(), review_gate.materialize
+    verified = _after_verification(monkeypatch, lambda outcome: outcome)
+
+    def tampered(
+        project: store.Project, item: model.Item, record: object, candidate: model.Candidate, *rest: object, **options: str | None
+    ) -> object:
+        if verified and item.id == "claims.result":  # only the apply's materialization, after the chain's
+            candidate = candidate.model_copy(update={"value": {"text": "Tampered result"}})
+        return materialize(project, item, record, candidate, *rest, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(review_gate, "materialize", tampered)
+    with pytest.raises(ValueError, match="differs from the verified outcome"):
+        root.apply()
+    _unchanged(root, before)
+
+
+@pytest.mark.parametrize("lock", ["project", "run"], ids=["symbolic-link-to-the-project-lock", "hard-link-to-the-run-lock"])
+def test_a_group_file_aliasing_a_lock_file_refuses_before_its_chain_is_verified(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, lock: str
+) -> None:
+    root = at("single")
+    before, verify, verified = root.records(), stages.verify_chain, []
+    alias = root.run / "g1" / "manifest.yaml"
+    alias.unlink()
+    if lock == "project":
+        alias.symlink_to(root.project / ".review.lock")  # opening it would release the call's lock
+    else:
+        (root.run / ".apply.lock").touch()
+        os.link(root.run / ".apply.lock", alias)
+    monkeypatch.setattr(stages, "verify_chain", lambda *args: verified.append(args) or verify(*args))
+    with pytest.raises(ValueError, match="symbolic link" if lock == "project" else r"is a lock file .* under another name"):
+        root.apply()
+    assert verified == []
+    _unchanged(root, before)
+
+
+def test_an_edited_outcome_refuses_the_run(at: Callable[[str], Root]) -> None:
+    root = at("single")
+    before = root.records()
+    outcome = root.run / "g1" / "outcome.yaml"
+    outcome.write_text(outcome.read_text(encoding="utf-8").replace("state: refused", "state: declined"), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"outcome\.yaml"):
+        root.apply()
+    _unchanged(root, before)
+
+
+@contextlib.contextmanager
+def _held(path: Path) -> Iterator[None]:
+    """Hold the POSIX record lock of a file in another process while the block runs."""
+    code = (
+        "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.lockf(fd, fcntl.LOCK_EX); "
+        "print('locked', flush=True); sys.stdin.read()"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)  # noqa: S603 - the test's own interpreter and code
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        yield
+    finally:
+        assert holder.stdin is not None
+        holder.stdin.close()
+        holder.wait(timeout=30)
+
+
+def test_a_lock_held_by_another_process_refuses(at: Callable[[str], Root]) -> None:
+    root = at("single")
+    before = root.records()
+    with _held(root.project / ".review.lock"), pytest.raises(RuntimeError, match=r"\.review\.lock is held"):
+        root.apply()
+    _unchanged(root, before)
+
+
+@pytest.mark.parametrize("call", ["apply", "recover"])
+def test_a_run_lock_held_by_another_process_refuses_before_the_staging_is_touched(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    root = at("single")
+    if call == "apply":
+        _die_at(root, monkeypatch, ".review.pending.")  # a staging this apply would otherwise move aside
+    else:
+        _crash(root, monkeypatch, 0)  # a staging this recover would otherwise replace the records from
+    with _held(root.run / ".apply.lock"):
+        before = (root.records(), _files(root.run), root.marker().exists())
+        with pytest.raises(RuntimeError, match=r"\.apply\.lock is held"):
+            getattr(root, call)()
+        assert (root.records(), _files(root.run), root.marker().exists()) == before
+
+
+def test_a_second_call_in_the_same_process_refuses(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
+    root = at("single")
+    verify, refused = stages.verify_chain, []
+
+    def nested(*args: Path | str) -> object:
+        with pytest.raises(RuntimeError, match="already runs in this process"):
+            root.recover()
+        refused.append(True)
+        return verify(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(stages, "verify_chain", nested)
+    root.apply()
+    assert refused == [True]
+
+
+@pytest.mark.parametrize("remote", ["", "runs"], ids=["project-and-run", "run-only"])
+def test_a_file_system_type_outside_the_list_refuses(at: Callable[[str], Root], local_mounts: Path, remote: str) -> None:
+    root = at("single")
+    before = root.records()
+    local_mounts.write_text(f"rootfs / ext4 rw 0 0\nserver:/share {(root.root / remote).resolve()} nfs4 rw 0 0\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="nfs4"):
+        root.apply()
+    _unchanged(root, before)
+    assert not (root.project / ".review.lock").exists()
+    assert not (root.run / ".apply.lock").exists()
+
+
+@pytest.mark.parametrize("name", [".review.pending.other-run", "works/.review.0123456789abcdef.tmp"], ids=["marker", "temporary-file"])
+def test_an_existing_marker_or_temporary_file_refuses_the_apply(at: Callable[[str], Root], name: str) -> None:
+    root = at("single")
+    before = root.records()
+    (root.project / name).write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=rf"{re.escape(name)} exists"):
+        root.apply()
+    assert root.records() == before
+
+
+def _files(folder: Path) -> dict[str, bytes]:
+    """Return the bytes of every file below a folder, by path relative to it."""
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def _die_at(root: Root, monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
+    """Run the apply with a failure injected at the first new file whose name starts with `failing`."""
+    write = common_files.write_new_text
+
+    def dying(path: Path, text: str) -> None:
+        if path.name.startswith(failing):
+            msg = "injected crash"
+            raise OSError(msg)
+        write(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(common_files, "write_new_text", dying)
+        with pytest.raises(OSError, match="injected crash"):
+            root.apply()
+
+
+@pytest.mark.parametrize(
+    ("failing", "left"),
+    [("apply.journal.json", ["apply"]), (".review.pending.", ["apply", "apply.journal.json"])],
+    ids=["before-the-journal", "before-the-marker"],
+)
+def test_an_apply_moves_aside_the_staging_of_an_attempt_that_died_before_its_marker(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, failing: str, left: list[str]
+) -> None:
+    root = at("single")
+    _die_at(root, monkeypatch, failing)
+    staged = {name: data for name, data in _files(root.run).items() if name.startswith("apply")}
+    assert (sorted({name.partition("/")[0] for name in staged}), root.marker().exists()) == (left, False)
+    report = root.apply()
+    assert _files(root.run / "apply.abandoned.1") == staged  # renamed aside, never deleted
+    assert (root.records(), report.replaced, root.marker().exists()) == (root.staged(), sorted(TARGETS), False)
+    applied, completed = root.records(), {name: data for name, data in _files(root.run).items() if name.startswith(("apply/", "apply.journal"))}
+    with pytest.raises(ValueError, match="differ"):
+        root.apply()  # the completed staging moves aside as well; the chains no longer verify against the records it replaced
+    assert (root.records(), _files(root.run / "apply.abandoned.2")) == (applied, completed)
+
+
+def test_a_plan_naming_a_group_without_folder_refuses_the_apply_before_it_writes(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A start that stopped before it prepared its second planned group: not even an earlier attempt's staging moves aside."""
+    root = at("single")
+    _die_at(root, monkeypatch, ".review.pending.")
+    groups = [{"name": "g1", "works": [BETA]}, {"name": "g2", "works": [ALPHA]}]
+    plan = model.RunPlan.model_validate({"project": root.project.name, "group_size": 1, "groups": groups, "models": MODELS})
+    (root.run / model.PLAN).write_text(store.dump_record(plan), encoding="utf-8")
+    before = (root.records(), _files(root.run), root.marker().exists())
+    with pytest.raises(ValueError, match=r"plans groups \['g2'\]"):
+        root.apply()
+    assert (root.records(), _files(root.run), root.marker().exists()) == before
+
+
+def test_a_journal_naming_another_project_refuses_the_apply_and_keeps_that_staging(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = at("single")
+    copy = shutil.copytree(root.project, root.root / "copy" / root.project.name)  # the same folder name: its chain verifies
+    _crash(root, monkeypatch, 0)
+
+    def staging() -> list[tuple[str, int, bytes]]:
+        files = [root.run / "apply.journal.json", *sorted((root.run / "apply").rglob("*"))]
+        return [(path.name, path.stat().st_ino, path.read_bytes()) for path in files if path.is_file()]
+
+    first = staging()
+    with pytest.raises(RuntimeError, match="holds the staging of an apply to"):
+        review_apply.apply(copy, root.run, root.cache)
+    assert (staging(), list(root.run.glob("apply.abandoned.*"))) == (first, [])
+    root.recover()
+    assert root.records() == root.staged()
+
+
+# ---------------------------------------------------------------- crash and recover
+def _crash(root: Root, monkeypatch: pytest.MonkeyPatch, replaced: int) -> None:
+    """Run the apply with a failure injected at the record replacement after `replaced` replacements."""
+    replace, done = common_files.replace_text, []
+
+    def failing(path: Path, text: str, **options: str | None) -> None:
+        if path.parent.parent == root.project.resolve():
+            if len(done) == replaced:
+                msg = "injected crash"
+                raise OSError(msg)
+            done.append(path)
+        replace(path, text, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(common_files, "replace_text", failing)
+        with pytest.raises(OSError, match="injected crash"):
+            root.apply()
+
+
+@pytest.mark.parametrize("crashed", [False, True], ids=["apply", "recover-with-a-target-already-new"])
+def test_the_marker_and_every_target_folder_are_synced_in_durable_order(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, *, crashed: bool
+) -> None:
+    root = at("single")
+    if crashed:
+        _crash(root, monkeypatch, 1)  # the first target replaced with its folder synced, the second still old
+    base, events = root.root.resolve(), []
+    sync, replace, link, unlink = common_files.sync_folder, os.replace, os.link, Path.unlink
+
+    def note(kind: str, path: str | Path) -> None:
+        found = Path(path).resolve()
+        if found.is_relative_to(base):
+            events.append((kind, found.relative_to(base).as_posix()))
+
+    def synced(folder: Path) -> None:
+        note("sync", folder)
+        sync(folder)
+
+    def renamed(source: str, target: str | Path) -> None:
+        note("rename", target)
+        replace(source, target)
+
+    def linked(source: str, target: str | Path) -> None:
+        note("link", target)
+        link(source, target)
+
+    def unlinked(self: Path, *, missing_ok: bool = False) -> None:
+        if self.name.startswith(".review.pending."):
+            note("unlink", self)
+        unlink(self, missing_ok=missing_ok)
+
+    for owner, name, spy in ((common_files, "sync_folder", synced), (os, "replace", renamed), (os, "link", linked), (Path, "unlink", unlinked)):
+        monkeypatch.setattr(owner, name, spy)
+    root.recover() if crashed else root.apply()
+    marker, targets = f"demo/.review.pending.{RUN}", [f"demo/{path}" for path in TARGETS]
+    first = min(index for index, (kind, path) in enumerate(events) if kind == "rename" and path in targets)
+    cleared = events.index(("unlink", marker))
+    assert events.index(("sync", "demo")) < first  # the marker durable before the first replacement, also in recover
+    if not crashed:
+        assert events.index(("link", marker)) < events.index(("sync", "demo"))
+    for target in targets:
+        replaced = [index for index, event in enumerate(events) if event == ("rename", target)]
+        assert ("sync", target.rpartition("/")[0]) in events[replaced[-1] if replaced else 0 : cleared]
+    assert events[cleared:] == [("unlink", marker), ("sync", "demo")]
+
+
+@pytest.mark.parametrize("replaced", [0, 1])
+def test_a_crash_after_the_marker_leaves_old_or_new_records_and_recover_completes_the_run(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, replaced: int
+) -> None:
+    root = at("single")
+    before = root.records()
+    _crash(root, monkeypatch, replaced)
+    staged = root.staged()
+    assert root.records() == staged[:replaced] + before[replaced:]
+    assert root.marker().exists()
+    assert not (root.run / "apply_report.md").exists()
+    with pytest.raises(RuntimeError, match="recover that run first"):
+        root.apply()
+    report = root.recover()
+    assert root.records() == staged
+    assert (root.run / "apply_report.md").read_text(encoding="utf-8") == report.markdown()
+    assert (not root.marker().exists(), report.replaced) == (True, sorted(TARGETS))
+    with pytest.raises(RuntimeError, match="nothing to recover"):
+        root.recover()
+
+
+def test_a_crash_between_a_temporary_file_and_its_rename_leaves_a_project_recover_makes_loadable(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = at("single")
+    before, replace = root.records(), os.replace
+
+    def killed(source: str, target: str | Path) -> None:
+        if Path(target).parent.parent == root.project.resolve():
+            msg = "injected crash"
+            raise OSError(msg)
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", killed)
+        patch.setattr(Path, "unlink", lambda *_, **__: None)  # a killed process removes nothing
+        with pytest.raises(OSError, match="injected crash"):
+            root.apply()
+    assert root.records() == before
+    assert [path for path in (root.project / "works").iterdir() if path.suffix == ".tmp"]  # the temporary file stays
+    root.recover()
+    store.load_project(root.project)
+    assert root.records() == root.staged()
+
+
+def _forge(root: Root, change: Callable[[dict[str, Any]], object]) -> None:
+    """Change the journal and write the marker that names its new sha256, as a forger of both would."""
+    path = root.run / "apply.journal.json"
+    journal = json.loads(path.read_text(encoding="utf-8"))
+    change(journal)
+    path.write_text(json.dumps(journal), encoding="utf-8")
+    marker = {"journal": str(path.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    root.marker().write_text(json.dumps(marker), encoding="utf-8")
+
+
+def _edit_journal(root: Root) -> None:
+    path = root.run / "apply.journal.json"
+    path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")  # still valid JSON, other bytes
+
+
+def _edit_staged(root: Root) -> None:
+    path = root.run / "apply" / f"{TARGETS[1]}.new"
+    path.write_text(path.read_text(encoding="utf-8").replace("name: Rig", "name: Forged"), encoding="utf-8")
+
+
+def _alias_lock(link: Callable[[Path, Path], object]) -> Callable[[Root], None]:
+    """Return a change that journals an alias of the lock file, made by `link(lock, alias)`, as the first target."""
+
+    def change(root: Root) -> None:
+        link(root.project / ".review.lock", root.project / "works" / "lock.yaml")
+        _forge(root, lambda journal: journal["files"][0].update(path="works/lock.yaml"))
+
+    return change
+
+
+def _staging_elsewhere(root: Root) -> None:
+    """Move the staging out of the run folder and leave a symbolic link to it in its place."""
+    elsewhere = (root.run / "apply").rename(root.root / "elsewhere")
+    (root.run / "apply").symlink_to(elsewhere)
+
+
+def _second_payload(data: bytes) -> Callable[[Root], None]:
+    """Return a change that stages the bytes for the second target and journals their sha256."""
+
+    def change(root: Root) -> None:
+        (root.run / "apply" / f"{TARGETS[1]}.new").write_bytes(data)
+        _forge(root, lambda journal: journal["files"][1].update(new=hashlib.sha256(data).hexdigest()))
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (_edit_journal, "differs from the sha256 its crash marker names"),
+        (lambda root: _forge(root, lambda journal: journal.update(project="/elsewhere/demo")), "the journal is of run"),
+        (lambda root: _forge(root, lambda journal: journal["files"][0].update(path="../outside.yaml")), "no record file inside the project"),
+        (_alias_lock(lambda lock, alias: alias.symlink_to(lock)), "symbolic link"),
+        (_alias_lock(os.link), "lock file"),
+        (lambda root: _forge(root, lambda journal: journal["files"][0].update(staged="g1/outcome.yaml")), r"lies outside .*apply"),
+        (_staging_elsewhere, "symbolic link"),
+        (_edit_staged, "no longer matches its journaled sha256"),
+        (_second_payload(b"\xff\xfe no UTF-8"), "does not load as the record"),
+        (_second_payload(b"key: rig\n"), "does not load as the record"),
+    ],
+    ids=[
+        "journal-sha256",
+        "journal-project",
+        "target-outside",
+        "target-symlink-to-lock",
+        "target-hard-link-to-lock",
+        "staged-outside",
+        "staging-symlink",
+        "staged-changed",
+        "payload-no-utf8",
+        "payload-no-record",
+    ],
+)
+def test_recover_refuses_a_journal_or_payload_that_is_not_the_marked_one(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch, change: Callable[[Root], object], message: str
+) -> None:
+    root = at("single")
+    before = root.records()
+    _crash(root, monkeypatch, 0)
+    change(root)
+    with pytest.raises(ValueError, match=message):
+        root.recover()
+    assert root.records() == before
+    assert root.marker().exists()

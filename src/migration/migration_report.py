@@ -2,8 +2,9 @@
 
 Responsibilities:
   - Count the migrated works, implementations, relations, resources, alternatives and issues
-  - Render every alternative beside the canonical value it disagrees with, grouped by field kind, and every issue
-    grouped by kind, as one Markdown document
+  - Render every alternative beside the canonical value it disagrees with, grouped by field kind, the count of readings
+    each migration rule resolved per rule and field kind (from the records' audit), and every issue grouped by kind, as
+    one Markdown document
 
 Design principles:
   - Deterministic: kinds sorted by name, entries by record key and field (issues by subject and detail), no timestamps
@@ -19,7 +20,7 @@ This module does NOT:
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 
 from pydantic import BaseModel
@@ -27,6 +28,7 @@ from pydantic import BaseModel
 from src.project import project_schema as schema
 
 from . import migration_records as records
+from . import migration_rules as rules
 
 _SELECTOR = re.compile(r"\[[^\]]*\]")
 
@@ -72,6 +74,17 @@ def _section(title: str, groups: Mapping[str, list[str]]) -> Iterable[str]:
         yield ""
 
 
+def _resolved(holders: Iterable[tuple[str, schema.Work | schema.Resource]]) -> list[str]:
+    """Return the section with the count of readings each migration rule resolved, per rule and field kind."""
+    counts: Counter[tuple[str, str]] = Counter()
+    for _, record in holders:
+        for entry in record.audit:
+            if entry.run == rules.RUN and entry.action == "alternative_resolved" and entry.decided_by.startswith(rules.DECIDED_BY):
+                counts[entry.decided_by.removeprefix(rules.DECIDED_BY), _SELECTOR.sub("[]", entry.field)] += len(entry.readings)
+    lines = [f"- {_line(rule)} · {_line(kind)}: {count}" for (rule, kind), count in sorted(counts.items())]
+    return ["## Readings resolved by migration rules", "", *(lines or ["None."]), ""]
+
+
 def render_report(project: records.MigratedProject) -> str:
     """Return the contradiction report of a migrated project as Markdown.
 
@@ -84,7 +97,8 @@ def render_report(project: records.MigratedProject) -> str:
     -------
     str
         Title with the project name, summary counts, the alternatives grouped by field kind (record key, field, canonical
-        value, alternative value, source, note) and the issues grouped by kind, each kind with its count.
+        value, alternative value, source, note), the readings resolved by migration rules (`<rule> · <field kind>:
+        <count>`) and the issues grouped by kind, each kind with its count.
 
     """
     holders: list[tuple[str, schema.Work | schema.Resource]] = [*project.works.items(), *project.resources.items()]
@@ -104,5 +118,6 @@ def render_report(project: records.MigratedProject) -> str:
     lines += [f"- {name}: {count}" for name, count in counts.items()]
     lines.append("")
     lines += _section("Alternatives by field kind", alternatives)
+    lines += _resolved(holders)
     lines += _section("Issues by kind", issues)
     return "\n".join(lines).rstrip("\n") + "\n"

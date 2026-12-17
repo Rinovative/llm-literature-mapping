@@ -4,33 +4,47 @@ Responsibilities:
   - Check that each named rule recognises one constructed difference and counts it under its payload key, the D2 rule
     for every shown statement kind
   - Check that a difference no rule explains fails the round trip: a projected value that is not the record's at the
-    exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on a verified statement,
-    a table type change and a changed row order of each ordered table
+    exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on the text of an item
+    checked against the current binding (an implementation, a work link), a table type change, a changed row order of
+    each ordered table, a boolean in place of an integer and an evidence note joined from several evidences
+  - Check the migration rule on the audit entries `migration_rules.resolve` writes: a graph reading explains its field,
+    and so does the value before a rule that changed it (a statement extension, appended link targets, a publication
+    URL and a tier filled in); a reading of another source or field, a review's entry, a review's `previous`, an entry
+    above the field and a field without record value explain nothing
+  - Check that the round trip applies only to a project without checks and without audit entries of another run than
+    the migration
   - Check that the Markdown rendering lists the counts and the unexplained differences
 
 Design principles:
   - Hand-built payloads and a one-work project whose records hold every shown statement kind; each case changes one
-    value of the projection
+    value of the projection, or the values a migration rule changed
 
 This module does NOT:
   - Project records or write pages (the projection and writer tests own that)
 """
 
 import copy
+import dataclasses
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
+from src.migration import migration_records as records
+from src.migration import migration_rules
 from src.outputs import outputs_legacy_dataset as dataset
 from src.outputs import outputs_legacy_roundtrip as roundtrip
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 
 _KEY = "2020_Alpha_First"
 _LINK_A, _LINK_B = {"label": "A", "url": "https://a.example"}, {"label": "B", "url": "https://b.example"}
-_INPUTS: dict[str, Any] = {"graph_columns": {"Zahl": "count", "Masse": "mass"}, "pdf_base": "../pdfs/"}
+_BINDING = schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="x")
+_INPUTS: dict[str, Any] = {"graph_columns": {"Zahl": "count", "Masse": "mass"}, "pdf_base": "../pdfs/", "bindings": {_KEY: _BINDING}}
 _SOURCE = schema.SourceRef(artifact="graph", ref="test")
+_WORKBOOK = schema.SourceRef(artifact="workbook", ref="Sheet/row 7")
 _OPEN = schema.Locator(page=3, status="unverified", source=_SOURCE)
 _CHECKED = schema.Locator(page=2, place="Sec. 1", quote="a quote", status="verified", source=_SOURCE)
 _ORDERED = ("papers", "ideas", "resources", "guides", "methodGroups", "componentHierarchy")
@@ -38,6 +52,13 @@ _ORDERED = ("papers", "ideas", "resources", "guides", "methodGroups", "component
 
 def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: str, number: int) -> schema.Relation:
     return schema.Relation(id=f"r{number}", role=role, target=_KEY, detail=detail, citing=_OPEN, legacy=schema.RelationLegacy(kind=kind, index=0))
+
+
+def _checked[R: (schema.Work, schema.Resource)](owner: R, path: str) -> R:
+    """Return the owner with a check of the path against the binding of the one work."""
+    digest = checks.item_digest(owner, path, _BINDING)
+    check = schema.Check(field=path, outcome="confirmed", digest=digest, evidence=_BINDING, worker="w", checker="c", run="run1")
+    return owner.model_copy(update={"checks": [check]})
 
 
 def _project() -> store.Project:
@@ -59,6 +80,14 @@ def _project() -> store.Project:
         how=schema.Statement(text="How", locator=_OPEN),
         transfer=schema.Statement(text="Transfer", locator=_CHECKED),
     )
+    reviewed = schema.Implementation(  # checked below
+        legacy_id="B2",
+        name="Reviewed",
+        question="Q",
+        task="Task",
+        how=schema.Statement(text="How 2", locator=_CHECKED),
+        transfer=schema.Statement(text="Transfer 2", locator=_CHECKED),
+    )
     work = schema.Work(
         key=_KEY,
         legacy_id="P1",
@@ -67,7 +96,7 @@ def _project() -> store.Project:
         display=schema.Display(title="First"),
         claims=schema.Claims(result=schema.Statement(text="Result", locator=_OPEN)),
         matrix=schema.WorkMatrix(scope=schema.Statement(text="Scope", locator=_OPEN), cells={"count": "B", "mass": "B"}),
-        implementations=[implementation],
+        implementations=[implementation, reviewed],
         relations=[
             _relation("edge", "cites", "Cites", 1),
             _relation("additional_role", "compares", "Compares", 2),
@@ -94,7 +123,9 @@ def _project() -> store.Project:
             work_links=[checked],
         ),
     ]
-    return store.Project(settings, store.Taxonomy((), (), (), (), (), (), ()), {_KEY: work}, {item.key: item for item in resources})
+    resources[1] = _checked(resources[1], "work_links[l1]")
+    taxonomy = store.Taxonomy((), (), (), (), (), (), ())
+    return store.Project(settings, taxonomy, {_KEY: _checked(work, "implementations[B2]")}, {item.key: item for item in resources})
 
 
 def _reference() -> dataset.PagePayloads:
@@ -107,7 +138,8 @@ def _reference() -> dataset.PagePayloads:
                 "how": "How",
                 "transfer": "Transfer",
                 "target": {"url": "PDFs/old/first.pdf", "kind": "pdf", "label": "Original-PDF"},
-            }
+            },
+            {"id": "B2", "paperId": "P1", "how": "How 2", "transfer": "Transfer 2"},
         ],
         "edges": [{"f": "P1", "to": "P1", "d": "Cites", "sourceAnchor": {"pg": None, "label": ""}}],
         "additionalPaperRoles": [{"f": "P1", "to": "P1", "d": "Compares"}],
@@ -193,7 +225,7 @@ def test_compare_explains_each_rule(table: str, edit: Callable[[Any], None], rul
             lambda rows: rows[0]["target"].update(url=f"../pdfs/{_KEY}.pdf", label="Other"),
             [("ideas", "B1", "target", "url"), ("ideas", "B1", "target", "label")],
         ),
-        ("ideas", lambda rows: rows[0].update(transfer="Transfer [ungeprüft]"), [("ideas", "B1", "transfer")]),  # verified statement
+        ("ideas", lambda rows: rows[1].update(transfer="Transfer 2 [ungeprüft]"), [("ideas", "B2", "transfer")]),  # checked implementation
         ("guides", lambda rows: rows.reverse(), [("guides", "(row order)")]),
         ("evidenceNames", lambda legend: legend.update(B="Other"), [("evidenceNames", "B")]),
     ],
@@ -219,3 +251,141 @@ def test_compare_fails_on_a_changed_row_order(table: str) -> None:
     reference = dataset.PagePayloads({table: rows}, {}, {}, {})
     report = roundtrip.compare(reference, dataset.PagePayloads({table: rows[::-1]}, {}, {}, {}), _project(), **_INPUTS)
     assert [difference.path for difference in report.unexplained] == [(table, "(row order)")]
+
+
+def test_compare_tells_a_boolean_from_an_integer() -> None:
+    work = _project().works[_KEY]
+    page = schema.Alternative(field="implementations[B1].how.locator.page", value=1, source=_SOURCE)  # the graph read 1, the template holds true
+    reference = _change("papers", lambda rows: rows[0].update(dateRank=1))
+    reference.dataset["ideas"][0]["paperPage"] = True
+    reference = dataclasses.replace(reference, cluster_atlas={"groups": {"c1": {"size": 1}}})
+    projected = copy.deepcopy(reference)
+    projected.dataset["papers"][0]["dateRank"] = True
+    projected.dataset["ideas"][0]["paperPage"] = 3  # the record's page: `canonical_merge` needs a graph reading of true
+    projected.cluster_atlas["groups"]["c1"]["size"] = True
+    report = roundtrip.compare(reference, projected, _with(work.model_copy(update={"alternatives": [*work.alternatives, page]})), **_INPUTS)
+    paths = [("papers", "P1", "dateRank"), ("ideas", "B1", "paperPage"), ("clusterAtlas", "groups", "c1", "size")]
+    assert [difference.path for difference in report.unexplained] == paths
+
+
+@pytest.mark.parametrize("description", ["Drum [ungeprüft]", "Drum [ungeprüft] | Bench [ungeprüft]"])  # its first part, the whole note
+def test_compare_does_not_explain_a_note_joined_from_several_evidences(description: str) -> None:
+    work = _project().works[_KEY]
+    second = schema.ApplicationEvidence(id="e2", role="Simulation", description="Bench", locators=[_OPEN])  # the same role and page
+    work = work.model_copy(update={"application_evidence": [*work.application_evidence, second]})
+    projected = _change("drumEvidence", lambda table: table["P1"].update(description=description))
+    report = roundtrip.compare(_reference(), projected, _with(work), **_INPUTS)
+    assert [difference.path for difference in report.unexplained] == [("drumEvidence", "P1", "description")]
+
+
+def _with(*records: schema.Work | schema.Resource) -> store.Project:
+    """Return the project with the works and resources added or replaced by key."""
+    project = _project()
+    works = {record.key: record for record in records if isinstance(record, schema.Work)}
+    resources = {record.key: record for record in records if isinstance(record, schema.Resource)}
+    return store.Project(project.settings, project.taxonomy, {**project.works, **works}, {**project.resources, **resources})
+
+
+def _audited[R: (schema.Work, schema.Resource)](owner: R, path: str, *readings: schema.Alternative, **entry: object) -> R:
+    """Return the owner with an audit entry at the path appended: a migration rule resolving the readings, unless `entry` says otherwise."""
+    fields = {"run": "migration", "field": path, "action": "alternative_resolved", "readings": list(readings), "reason": "r", "decided_by": "d"}
+    audit = schema.AuditEntry.model_validate(fields | entry)
+    return owner.model_copy(update={"audit": [*owner.audit, audit]})
+
+
+def _migrated(work: schema.Work, readings: dict[str, Any]) -> store.Project:
+    """Return the project with the work whose workbook readings (field path -> value) `migration_rules.resolve` resolved."""
+    project = _project()
+    alternatives = [*work.alternatives, *(schema.Alternative(field=field, value=value, source=_WORKBOOK) for field, value in readings.items())]
+    works = MappingProxyType({_KEY: work.model_copy(update={"alternatives": alternatives})})
+    migrated = records.MigratedProject(project.settings, project.taxonomy, works, MappingProxyType({}), MappingProxyType({}), ())
+    return _with(migration_rules.resolve(migrated).works[_KEY])
+
+
+def _added(web_access: dict[str, object] | None = None, **tables: object) -> dataset.PagePayloads:
+    """Return the reference with dataset tables added or replaced, and its web access where given."""
+    reference = _reference()
+    web = reference.web_access if web_access is None else web_access
+    return dataclasses.replace(reference, dataset={**reference.dataset, **tables}, web_access=web)
+
+
+def _title_resolved(**entry: object) -> store.Project:
+    """Return the project whose graph reading of the title (the template's) `migration_rules.resolve` resolved, its entry changed by `entry`."""
+    work = _migrated(_project().works[_KEY], {}).works[_KEY]
+    audit = [item.model_copy(update=entry) if item.field == "metadata.title" else item for item in work.audit]
+    return _with(work.model_copy(update={"audit": audit}))
+
+
+def test_compare_explains_a_graph_reading_a_migration_rule_resolved() -> None:
+    report = roundtrip.compare(_reference(), _change("papers", lambda rows: rows[0].update(title="Canonical")), _title_resolved(), **_INPUTS)
+    assert report.unexplained == ()
+    assert report.counts == {("migration_rule", "papers"): 1}
+
+
+def test_compare_explains_statements_a_migration_rule_extended() -> None:
+    readings = {"implementations[B1].how.text": "How, and more", "implementations[B1].transfer.text": "Transfer, and more"}
+    projected = _change("ideas", lambda rows: rows[0].update(how="How, and more [ungeprüft]", transfer="Transfer, and more [ungeprüft]"))
+    report = roundtrip.compare(_reference(), projected, _migrated(_project().works[_KEY], readings), **_INPUTS)
+    assert report.unexplained == ()
+    assert report.counts == {("migration_rule", "ideas"): 2}
+
+
+def test_compare_explains_link_targets_a_migration_rule_appended() -> None:
+    code, zenodo = {"label": "Code", "url": "https://code.example"}, {"label": "Z", "url": "https://z.example"}
+    third = {"label": "C", "url": "https://c.example"}
+    links = schema.WorkLinks(code=[schema.Link(**code)], access=[schema.Link(**_LINK_A), schema.Link(**_LINK_B)])  # the union of both tables
+    project = _migrated(_project().works[_KEY].model_copy(update={"links": links}), {"links.code": zenodo, "links.access": third})
+    reference = _added(availability={"P1": {"code": [code]}})
+    access = [_LINK_A, _LINK_B, third]
+    projected = _added({"P1": access}, availability={"P1": {"code": [code, zenodo]}}, publicationAccess={"P1": access, "P2": []})
+    report = roundtrip.compare(reference, projected, project, **_INPUTS)
+    assert report.unexplained == ()
+    assert report.counts == {("migration_rule", table): 1 for table in ("availability", "paperWebAccess", "publicationAccess")}
+
+
+def test_compare_explains_a_publication_url_a_migration_rule_filled_in() -> None:
+    reference = _change("papers", lambda rows: rows[0].update(web=""))  # the page held none, which the migration reads as null
+    projected = _change("papers", lambda rows: rows[0].update(web="https://paper.example"))
+    report = roundtrip.compare(reference, projected, _migrated(_project().works[_KEY], {"metadata.url": "https://paper.example"}), **_INPUTS)
+    assert report.unexplained == ()
+    assert report.counts == {("migration_rule", "papers"): 1}
+
+
+def test_compare_explains_a_tier_a_migration_rule_filled_in() -> None:
+    project = _migrated(_project().works[_KEY], {"classification.tier": "T2"})
+    report = roundtrip.compare(_added(paperTiers={"P1": ""}), _added(paperTiers={"P1": "T2"}), project, **_INPUTS)
+    assert report.unexplained == ()
+    assert report.counts == {("migration_rule", "paperTiers"): 1}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"readings": [schema.Alternative(field="metadata.title", value="First", source=schema.SourceRef(artifact="deck", ref="slide 5"))]},
+        {"readings": [schema.Alternative(field="metadata.url", value="First", source=_SOURCE)]},  # a graph reading of another field
+        {"run": "run2"},  # a review resolved the graph reading
+        {"run": "run2", "action": "corrected", "previous": "First", "readings": []},  # a review corrected the template's value
+        {"field": "metadata"},  # the entry lies above the field
+    ],
+)
+def test_compare_explains_nothing_else_by_the_audit(entry: dict[str, object]) -> None:
+    report = roundtrip.compare(_reference(), _change("papers", lambda rows: rows[0].update(title="Canonical")), _title_resolved(**entry), **_INPUTS)
+    assert [difference.path for difference in report.unexplained] == [("papers", "P1", "title")]
+
+
+def test_compare_explains_no_migration_reading_of_a_field_without_record_value() -> None:
+    reading = schema.Alternative(field="described_by.reason", value="Gone", source=_SOURCE)
+    resource = _audited(_project().resources["r1"], "described_by.reason", reading)  # R1 has no describing work
+    reference = _change("resources", lambda rows: rows[0].update(workReason="Gone"))
+    report = roundtrip.compare(reference, _reference(), _with(resource), **_INPUTS)
+    assert [difference.path for difference in report.unexplained] == [("resources", "R1", "workReason")]
+
+
+def test_applies_only_without_checks_and_audit_entries_of_another_run() -> None:
+    project = _project()  # the review checked an implementation of the work and a work link of r2
+    work, resource = project.works[_KEY].model_copy(update={"checks": []}), project.resources["r2"].model_copy(update={"checks": []})
+    assert roundtrip.applies(_with(_audited(work, "metadata.title"), resource))  # a migration rule's entry
+    assert not roundtrip.applies(_with(resource))  # a check on a work
+    assert not roundtrip.applies(_with(work))  # a check on a resource
+    assert not roundtrip.applies(_with(_audited(work, "metadata.title", run="run2"), resource))  # a review's entry on a work
+    assert not roundtrip.applies(_with(work, _audited(resource, "description", run="run2", action="corrected", previous="Code")))  # on a resource

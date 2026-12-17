@@ -4,13 +4,16 @@ Responsibilities:
   - Project the records of a loaded project onto six sheets: overview (a row per work), implementations (a row per
     implementation), method tree and approach comparison (a row per building-block assignment), research questions and
     original physics (a row per implementation)
-  - Mark every statement whose locator is not verified (D2): italic grey text plus a status word in the next column; a legend
-    row at the top of each sheet explains it
+  - Mark every statement whose item the review has not checked against the current PDF (`outputs_checks.checked`, D2):
+    italic grey text; the next column shows the word for checked or else the locator's status word; a legend row at the
+    top of each sheet explains it
+  - Compute the current binding of each work's PDF from the page-text cache (`outputs_checks.current_bindings`)
   - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet and the
     number of marked cells
 
 Design principles:
-  - The workbook is a pure function of the project: document times are fixed, widths come from one table and no formula or
+  - The workbook is a pure function of the project and the current bindings of its PDFs (marks, status words and counts
+    change with a PDF or its page texts): document times are fixed, widths come from one table and no formula or
     error value is written (every text is a string, also one that starts with `=` or reads `#N/A`)
   - Texts and link targets lose the characters XML 1.0 cannot hold (control characters other than tab and line breaks,
     surrogates, U+FFFE and U+FFFF); a text longer than an Excel cell holds (32,767 UTF-16 code units) refuses the build
@@ -20,6 +23,12 @@ Design principles:
 
 This module does NOT:
   - Show alternatives, issues or relations, verify quotes, overwrite an existing file or create the output folder
+
+Notes:
+  The D2 marker by the item path whose check decides: `how` and `transfer` by `implementations[<legacy_id>]`; the
+  overview counts the claims (`claims.<name>`), the scope (`matrix.scope`) and every `how` and `transfer` whose item is
+  not checked.
+
 """
 
 import re
@@ -42,11 +51,12 @@ from src import common
 from src.project import project_schema as schema
 from src.project import project_store as store
 
+from . import outputs_checks as checks
+
 if TYPE_CHECKING:
     from openpyxl.cell.cell import Cell
 
 _FIXED_TIME = datetime(2000, 1, 1)  # noqa: DTZ001 - a fixed document time, not a clock reading
-_VERIFIED = frozenset({"verified", "verified_normalized"})
 _MAX_TEXT = 32_767  # UTF-16 code units in an Excel cell; openpyxl would cut a longer text without notice
 _NOT_XML = re.compile(r"[^\t\n\r\x20-\U0000D7FF\U0000E000-\U0000FFFD\U00010000-\U0010FFFF]")  # a character outside XML 1.0
 _MARK = Font(italic=True, color="808080")
@@ -57,7 +67,7 @@ _DEFAULT_WIDTH = 20.0
 _SHEETS = ("overview", "implementations", "tree", "comparison", "questions", "physics")
 _COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
-        "overview": ("key", "label", "title", "year", "tier", "cluster", "method", "doi", "pdf", "code", "weights", "implementations", "unverified"),
+        "overview": ("key", "label", "title", "year", "tier", "cluster", "method", "doi", "pdf", "code", "weights", "implementations", "unchecked"),
         "implementations": (
             "key",
             "label",
@@ -118,7 +128,7 @@ _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "code": ("Code", "Code"),
         "weights": ("Gewichte", "Weights"),
         "implementations": ("Umsetzungen", "Implementations"),
-        "unverified": ("Ungeprüfte Aussagen", "Unverified statements"),
+        "unchecked": ("Ungeprüfte Aussagen", "Unchecked statements"),
         "impl_id": ("Umsetzungs-ID", "Implementation id"),
         "name": ("Name", "Name"),
         "blocks": ("Bausteine", "Building blocks"),
@@ -149,9 +159,10 @@ _STATUS_WORDS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "no_text": ("kein Text", "no text"),
     },
 )
+_CHECKED = ("geprüft", "checked")  # status word of a statement whose item is checked
 _LEGEND = (
-    "Kursiv grau: Aussage nicht verifiziert; ihr Status steht in der Spalte daneben.",
-    "Italic grey: statement not verified; its status is in the column next to it.",
+    "Kursiv grau: Aussage von der Prüfung nicht gegen das aktuelle PDF geprüft; ihr Status steht in der Spalte daneben.",
+    "Italic grey: statement not checked by the review against the current PDF; its status is in the column next to it.",
 )
 _OTHER = ("(andere)", "(other)")  # group of the questions that name no guiding question
 _NONE = ("(keine)", "(none)")  # question of the method groups that serve no guiding question
@@ -165,6 +176,7 @@ class _Words:
     sheets: Mapping[str, str]
     headers: Mapping[str, str]
     statuses: Mapping[str, str]
+    checked: str
     legend: str
     other: str
     none: str
@@ -177,6 +189,7 @@ def _words(language: str) -> _Words:
         {key: pair[index] for key, pair in _SHEET_NAMES.items()},
         {key: pair[index] for key, pair in _HEADERS.items()},
         {key: pair[index] for key, pair in _STATUS_WORDS.items()},
+        _CHECKED[index],
         _LEGEND[index],
         _OTHER[index],
         _NONE[index],
@@ -202,7 +215,7 @@ type _Assignments = list[tuple[schema.Work, schema.Implementation, schema.Assign
 
 @dataclass(frozen=True, slots=True)
 class XlsxSummary:
-    """Result of a build: the data rows of each sheet (by sheet name) and the number of marked statement cells."""
+    """Result of a build: the data rows of each sheet (by sheet name) and the number of marked (unchecked) statement cells."""
 
     rows: Mapping[str, int]
     marked_cells: int
@@ -219,10 +232,10 @@ def _urls(links: list[schema.Link]) -> _Link | None:
 
 
 class _View:
-    """The row projections of one project."""
+    """The row projections of one project with the current bindings of its PDFs."""
 
-    def __init__(self, project: store.Project) -> None:
-        self.project = project
+    def __init__(self, project: store.Project, bindings: Mapping[str, schema.EvidenceBinding]) -> None:
+        self.project, self.bindings = project, bindings
         self.words = _words(project.settings.language)
         taxonomy = project.taxonomy
         self._blocks = {block.id: block.name for block in taxonomy.building_blocks}
@@ -244,12 +257,17 @@ class _View:
                 by_block.setdefault(assignment.block, []).append((work, implementation, assignment))
         return by_block
 
-    def statement(self, statement: schema.Statement | None) -> list[_Cell]:
-        """Return the statement cell, marked when unverified, and its status word."""
+    def checked(self, work: schema.Work, path: str) -> bool:
+        """Return whether the work's item at the path is checked against the current PDF."""
+        return checks.checked(self.bindings, work, path)
+
+    def statement(self, statement: schema.Statement | None, work: schema.Work, implementation: schema.Implementation) -> list[_Cell]:
+        """Return the statement cell of an implementation, marked unless the implementation is checked, and its status word."""
         if statement is None:
             return [None, None]
-        status = statement.locator.status
-        return [statement.text if status in _VERIFIED else _Marked(statement.text), self.words.statuses[status]]
+        if self.checked(work, f"implementations[{implementation.legacy_id}]"):
+            return [statement.text, self.words.checked]
+        return [_Marked(statement.text), self.words.statuses[statement.locator.status]]
 
     def blocks(self, implementation: schema.Implementation) -> str:
         blocks = dict.fromkeys(item.block for item in implementation.assignments)  # a block assigned for two tasks shows once
@@ -262,9 +280,10 @@ class _View:
         rows: list[_Row] = []
         for key, work in self.project.works.items():
             metadata, classification, links = work.metadata, work.classification, work.links
-            statements = [work.matrix.scope, *(getattr(work.claims, name) for name in type(work.claims).model_fields)]
+            claims = ((f"claims.{name}", getattr(work.claims, name)) for name in type(work.claims).model_fields)
+            shown = [("matrix.scope", work.matrix.scope), *claims]
             for implementation in work.implementations:
-                statements += [implementation.how, implementation.transfer]
+                shown += [(f"implementations[{implementation.legacy_id}]", item) for item in (implementation.how, implementation.transfer)]
             doi = metadata.doi
             rows.append(
                 (
@@ -282,7 +301,7 @@ class _View:
                         _urls(links.code),
                         _urls(links.weights),
                         len(work.implementations),
-                        sum(1 for item in statements if item is not None and item.locator.status not in _VERIFIED),
+                        sum(1 for path, item in shown if item is not None and not self.checked(work, path)),
                     ],
                 ),
             )
@@ -298,8 +317,8 @@ class _View:
                     implementation.legacy_id,
                     implementation.name,
                     self.blocks(implementation),
-                    *self.statement(implementation.how),
-                    *self.statement(implementation.transfer),
+                    *self.statement(implementation.how, work, implementation),
+                    *self.statement(implementation.transfer, work, implementation),
                     self.physics(implementation.physics),
                     implementation.how.locator.place,
                     implementation.how.locator.page,
@@ -331,7 +350,7 @@ class _View:
                     block.name,
                     work.metadata.citation_label,
                     implementation.name,
-                    *self.statement(implementation.how),
+                    *self.statement(implementation.how, work, implementation),
                 ],
             )
             for question, group, block in placed
@@ -348,8 +367,8 @@ class _View:
                     work.metadata.citation_label,
                     implementation.name,
                     assignment.task,
-                    *self.statement(implementation.how),
-                    *self.statement(implementation.transfer),
+                    *self.statement(implementation.how, work, implementation),
+                    *self.statement(implementation.transfer, work, implementation),
                     self.physics(implementation.physics),
                     self.physics(implementation.transfer_physics),
                 ],
@@ -378,7 +397,7 @@ class _View:
                                 work.metadata.citation_label,
                                 implementation.name,
                                 self.blocks(implementation),
-                                *self.statement(implementation.how),
+                                *self.statement(implementation.how, work, implementation),
                             ],
                         ),
                     )
@@ -393,7 +412,7 @@ class _View:
                     work.metadata.citation_label,
                     implementation.name,
                     implementation.how.locator.place,
-                    *self.statement(implementation.how),
+                    *self.statement(implementation.how, work, implementation),
                 ],
             )
             for work, implementation in self.implementations()
@@ -451,7 +470,7 @@ def _serialize(workbook: Workbook) -> bytes:
     return buffer.getvalue()
 
 
-def build_xlsx(project: Path, out: Path) -> XlsxSummary:
+def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
     """Build the workbook of a project folder and write it to a new file.
 
     Parameters
@@ -460,11 +479,13 @@ def build_xlsx(project: Path, out: Path) -> XlsxSummary:
         Project folder, as `load_project` reads it.
     out : Path
         New workbook; its folder must exist (by convention `<project>/outputs/`, so a PDF link `../pdfs/<name>` reaches the PDFs).
+    cache : Path
+        Existing page-text cache folder, from which the current binding of each work's PDF is computed.
 
     Returns
     -------
     XlsxSummary
-        Data rows per sheet and the number of cells marked as unverified.
+        Data rows per sheet and the number of cells marked as not checked.
 
     Raises
     ------
@@ -473,9 +494,12 @@ def build_xlsx(project: Path, out: Path) -> XlsxSummary:
         and the work or implementation of its row).
     FileExistsError
         If `out` exists.
+    FileNotFoundError
+        If the cache folder does not exist.
 
     """
-    view = _View(store.load_project(project))
+    loaded = store.load_project(project)
+    view = _View(loaded, checks.current_bindings(project, loaded, cache))
     words = view.words
     sheets = {
         "overview": view.overview(),

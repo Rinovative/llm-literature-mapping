@@ -1,18 +1,18 @@
 """Build the workbook of a literature project folder.
 
 Responsibilities:
-  - Call `build_xlsx` of `src.outputs.outputs_xlsx` for one project folder and a new output path
-  - Print the rows per sheet and the number of marked cells
+  - Call `build_xlsx` of `src.outputs.outputs_xlsx` for one project folder, its page-text cache and a new output path
+  - Print the rows per sheet and the number of marked (not checked) cells
 
 Design principles:
   - Thin orchestration: the sheets and their marking live in `src.outputs`; the file is published atomically and never replaces one
 
 This module does NOT:
-  - Change the project, create the output folder or choose the output path
+  - Change the project, create the output or cache folder or choose the output path
 
 Notes:
   Usage (from the checkout):
-    python scripts/build_xlsx.py --project P --out O
+    python scripts/build_xlsx.py --project P --cache K --out O
   By convention O is `<P>/outputs/<name>.xlsx`, so the relative PDF links `../pdfs/<name>` reach the PDFs of the project.
 
 """
@@ -26,6 +26,7 @@ from src import outputs
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build the workbook of a literature project.")
     parser.add_argument("--project", type=Path, required=True, help="project folder (read only)")
+    parser.add_argument("--cache", type=Path, required=True, help="existing page-text cache folder")
     parser.add_argument("--out", type=Path, required=True, help="new workbook path; its folder must exist")
     return parser.parse_args()
 
@@ -33,7 +34,7 @@ def _arguments() -> argparse.Namespace:
 def main() -> None:
     """Build the workbook and print its summary."""
     args = _arguments()
-    summary = outputs.xlsx.build_xlsx(args.project, args.out)
+    summary = outputs.xlsx.build_xlsx(args.project, args.out, args.cache)
     for sheet, rows in summary.rows.items():
         print(f"{sheet}: {rows} rows")
     print(f"marked cells: {summary.marked_cells}; workbook {args.out}")
