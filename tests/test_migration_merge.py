@@ -3,8 +3,13 @@
 Responsibilities:
   - Check each workbook branch (equal and differing text, values over empty page fields with their sources, physics
     labels with an unknown one, block added or kept as alternative, place, page and an uncaptioned page link, tier,
-    links, a differing PDF and one of a work without PDF, the join to a work's only implementation under another name,
-    a row without implementation content joined by its work with its name and block listed as unmapped, unmatched and
+    links (a resolver url compared by its DOI whatever its host form, percent escapes, query and fragment, with ASCII
+    letters case-folded; a resolver url without a DOI and a target spelled like a DOI compared as written; another url
+    case-sensitively, a link over an empty page list as value with the empty reading as alternative, repeated urls added once,
+    another url over a filled list as alternative (a data link with its column note), also beside other readings than
+    the list's own empty page reading), a differing PDF and one of a work without PDF, a links-only row without name joined by citation
+    and title and left unmatched without a title, the join to a work's only implementation under another name, a row
+    without implementation content joined by its work with its name and block listed as unmapped, unmatched and
     heading rows with every cell in their issue, one issue per row)
   - Check each deck branch (canonical cells from the table entry, specific label stored, differing and unrated page
     cells, unknown code, differing detail slide, specific labels that differ from the work's as alternatives, table
@@ -12,9 +17,13 @@ Responsibilities:
     work without entry, one issue per unresolved detail slide with its cells)
   - Check that equal readings of distinct rows or slides stay separate alternatives
   - Check each catalogue branch (slug collision, price amount versus status, currency from the number format, reference
-    matched by label or short form, ambiguous and unmatched, duplicate of a graph resource, a row without model with
-    its cells and their number formats in the issue, model and reference hyperlinks as links after the datasheet link
-    with a repeated target added once)
+    matched by label or short form, a short form narrowed to one work by a method name (also multiword, never one the short
+    form itself spells) or a slide cited after `,` or `(` at the reference's end, or left ambiguous when a fact fits no
+    candidate or the other one (a slide of a list included), when it names only keywords or specific terms or when a
+    slide mention is no citation (a word or a line start before it, more after it or a line break inside it),
+    unmatched, duplicate of a graph resource, a row without model with its cells and their number formats in the issue,
+    model and reference hyperlinks as links after the datasheet link with a repeated target added once, a DOI by its DOI
+    and another target as written)
   - Check the completeness sweep: per sheet, the declared parts and the `cell-unmapped` parts of a row with text,
     target and number format on every role and on an extra header partition all its parts; each conditional part
     without its condition is listed; a fully consumed row, a text format `@` included, gives no issue
@@ -30,7 +39,7 @@ This module does NOT:
 from dataclasses import fields, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
@@ -40,6 +49,9 @@ from src.migration.migration_deck import DeckEntry
 from src.migration.migration_workbook import SheetCell, SheetRow
 from src.project import project_schema as schema
 from src.project import project_store as store
+
+if TYPE_CHECKING:
+    from pydantic import JsonValue
 
 W1, W2, W3 = "2020_Alpha_Network", "2021_Beta_Model", "2020a_Alpha_Other"
 WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
@@ -274,10 +286,78 @@ def test_workbook_links_and_pdf(project: records.MigratedProject) -> None:
     alternatives = _alternatives(result, W1)
     assert alternatives["metadata.url"][0].value == "https://example.org/other"
     assert [a.value for a in alternatives["links.code"]] == [{"label": "new", "url": "https://example.org/code2"}]
-    assert alternatives["links.weights"][0].value == {"label": "weights", "url": "https://example.org/w"}
-    assert alternatives["links.access"][0].note == "column 'Data'"
+    assert [(link.label, link.url) for link in result.works[W1].links.weights] == [("weights", "https://example.org/w")]  # the page had none
+    assert [(link.label, link.url) for link in result.works[W1].links.access] == [("data", "https://example.org/d")]
+    assert [(a.value, a.source) for a in alternatives["links.weights"]] == [([], _graph("availability/P1"))]
+    assert (alternatives["links.access"][0].value, alternatives["links.access"][0].source) == ([], _graph("publicationAccess/P1"))
     assert _issues(result) == [("pdf-differs", W1), ("pdf-workbook-only", W2)]
     assert "Folder/Beta file.pdf" in result.issues[1].detail
+
+
+def test_workbook_doi_targets_compare_by_doi_in_ascii_case(project: records.MigratedProject) -> None:
+    page_links = schema.WorkLinks(code=[schema.Link(label="page", url="dx.doi.org/10.18419/DARUS-2986")])  # no scheme
+    metadata = project.works[W1].metadata.model_copy(update={"url": "https://doi.org/10.18419/DARUS-2986"})
+    seeded = _replaced(project, W1, links=page_links, metadata=metadata)
+    publication = ("open", "//www.doi.org/10.18419/darus-2986?locale=en#top")  # scheme-relative, another host, query and fragment
+    row = _w1(7, how="Original how", publication=publication, code=("c", "https://doi.org/10.18419/%44ARUS-2986"))  # a percent escape
+    result = _workbook(seeded, row)
+    assert _alternatives(result, W1) == {}
+    assert [link.url for link in result.works[W1].links.code] == ["dx.doi.org/10.18419/DARUS-2986"]  # the stored spelling stays
+
+
+def test_workbook_resolver_urls_without_a_doi_compare_as_written(project: records.MigratedProject) -> None:
+    page_links = schema.WorkLinks(code=[schema.Link(label="page", url="doi:10.18419/darus-2986")])  # spelled like a DOI, no resolver url
+    metadata = project.works[W1].metadata.model_copy(update={"url": "https://doi.org/Help"})  # a resolver page without a DOI
+    seeded = _replaced(project, W1, links=page_links, metadata=metadata)
+    links = {"publication": ("open", "https://doi.org/help"), "code": ("c", "https://doi.org/10.18419/darus-2986"), "data": ("d", "[Draft]/d.pdf")}
+    result = _workbook(seeded, _w1(7, how="Original how", **links))  # urllib cannot split the data target as a host and path
+    alternatives = _alternatives(result, W1)
+    assert [a.value for a in alternatives["metadata.url"]] == ["https://doi.org/help"]
+    assert [a.value for a in alternatives["links.code"]] == [{"label": "c", "url": "https://doi.org/10.18419/darus-2986"}]
+    assert [link.url for link in result.works[W1].links.access] == ["[Draft]/d.pdf"]
+
+
+def test_workbook_other_urls_stay_case_sensitive(project: records.MigratedProject) -> None:
+    result = _workbook(project, _w1(7, how="Original how", publication=("open", "https://example.org/PUB")))
+    assert [a.value for a in _alternatives(result, W1)["metadata.url"]] == ["https://example.org/PUB"]
+
+
+def test_workbook_data_link_over_a_filled_page_list(project: records.MigratedProject) -> None:
+    page = schema.WorkLinks(access=[schema.Link(label="page", url="https://example.org/a")])  # the page fills the access list
+    result = _workbook(_replaced(project, W1, links=page), _w1(7, how="Original how", data=("data", "https://example.org/d")))
+    assert [link.url for link in result.works[W1].links.access] == ["https://example.org/a"]
+    (data,) = _alternatives(result, W1)["links.access"]
+    assert (data.value, data.source.ref, data.note) == ({"label": "data", "url": "https://example.org/d"}, "Sheet/row 7", "column 'Data'")
+
+
+def test_workbook_links_fill_an_empty_page_list_once(project: records.MigratedProject) -> None:
+    rows = [  # the page lists a code link only; the weights list is empty
+        _w1(7, how="Original how", code=("c", "https://example.org/c2"), weights=("w1", "https://example.org/w1")),
+        _w1(8, how="Original how", weights=("w2", "https://example.org/w2#top")),
+        _w1(9, how="Original how", weights=("again", "https://example.org/w1#other")),  # the same url as row 7
+    ]
+    result = _workbook(project, *rows)
+    assert [link.url for link in result.works[W1].links.weights] == ["https://example.org/w1", "https://example.org/w2#top"]
+    assert [link.url for link in result.works[W1].links.code] == ["https://example.org/code"]  # a filled list keeps its page value
+    alternatives = _alternatives(result, W1)
+    empty = [(a.value, a.source.ref, a.note) for a in alternatives["links.weights"]]
+    assert empty == [([], "availability/P1", "page had none; value from Sheet/row 7")]
+    assert [(a.value, a.source.ref) for a in alternatives["links.code"]] == [({"label": "c", "url": "https://example.org/c2"}, "Sheet/row 7")]
+    assert result.issues == ()
+
+
+def test_workbook_link_over_a_filled_page_list_ignores_other_readings(project: records.MigratedProject) -> None:
+    readings: list[tuple[JsonValue, schema.SourceRef]] = [  # none is the code list's own empty page reading
+        ([], schema.SourceRef(artifact="workbook", ref="availability/P1")),  # its ref, but not from the graph
+        ([], _graph("publicationAccess/P1")),  # from the graph, but another list's ref
+        ({"label": "old", "url": "https://example.org/old"}, _graph("availability/P1")),  # its source, but not empty
+    ]
+    seeded = _replaced(project, W1, alternatives=[schema.Alternative(field="links.code", value=value, source=source) for value, source in readings])
+    result = _workbook(seeded, _w1(7, how="Original how", code=("c", "https://example.org/c2")))
+    assert [link.url for link in result.works[W1].links.code] == ["https://example.org/code"]
+    found = [(a.value, a.source.artifact, a.source.ref) for a in _alternatives(result, W1)["links.code"]]
+    expected = [(value, source.artifact, source.ref) for value, source in readings]
+    assert found == [*expected, ({"label": "c", "url": "https://example.org/c2"}, "workbook", "Sheet/row 7")]
 
 
 def test_workbook_joins_the_only_implementation_under_another_name(project: records.MigratedProject) -> None:
@@ -300,6 +380,24 @@ def test_workbook_row_without_implementation_content_joins_its_work(project: rec
     assert list(_alternatives(result, W3)) == ["links.code"]
     assert _issues(result) == [("cell-unmapped", W3), ("workbook-row-unmatched", "Sheet/row 8")]
     assert result.issues[0].detail == "Sheet/row 7: Name: text More resources; Block: text Unknown block"  # no implementation consumes them
+
+
+def test_workbook_links_only_row_joins_its_work_without_a_name(project: records.MigratedProject) -> None:
+    beta = {"citation": "Beta (2021)", "work": "Beta model", "weights": ("w", "https://example.org/w")}
+    result = _workbook(project, _row(7, **beta), _row(8, how="x", **beta))  # row 8 has content but no name
+    assert [(link.label, link.url) for link in result.works[W2].links.weights] == [("w", "https://example.org/w")]
+    assert [(a.value, a.source.ref) for a in _alternatives(result, W2)["links.weights"]] == [([], "availability/P2")]
+    assert _issues(result) == [("workbook-row-unmatched", "Sheet/row 8")]
+    assert result.issues[0].detail.startswith("0 implementations match")
+
+
+def test_workbook_nameless_row_needs_a_title(project: records.MigratedProject) -> None:
+    untitled = _replaced(project, W2, metadata=project.works[W2].metadata.model_copy(update={"title": ""}))  # a blank graph title
+    weights = {"citation": "Beta (2021)", "weights": ("w", "https://example.org/w")}  # rows without a title
+    result = _workbook(untitled, _row(7, **weights), _row(8, name="Idea B2", transfer="Same transfer", **weights))
+    assert _issues(result) == [("workbook-row-unmatched", "Sheet/row 7")]  # the named row still joins by citation and name
+    assert result.issues[0].detail.startswith("0 works match")
+    assert [a.note for a in _alternatives(result, W2)["links.weights"]] == ["page had none; value from Sheet/row 8"]
 
 
 def test_workbook_unmatched_and_heading_rows(project: records.MigratedProject) -> None:
@@ -488,6 +586,20 @@ def test_catalogue_cell_links_follow_the_datasheet_link(project: records.Migrate
     assert _unmapped(result) == []
 
 
+def test_catalogue_links_compare_a_doi_by_its_doi_and_other_targets_as_written(project: records.MigratedProject) -> None:
+    sheet = "https://doi.org/10.18419/DARUS-2986"
+    row = _row(
+        5,
+        model=("Cam", "https://example.org/cam"),
+        price=("579 EUR", "https://example.org/cam#price"),  # another fragment: another link
+        datasheet=("Sheet", sheet),
+        reference=("Beta (2021)", "https://dx.doi.org/10.18419/darus-2986#top"),  # the datasheet's DOI: added once, as first spelled
+    )
+    result = merge.merge_catalogue(project, [row], CATALOGUE, sheet="Cat")
+    links = [(link.label, link.url) for link in result.resources["cam"].links]
+    assert links == [("Sheet", sheet), ("Model", "https://example.org/cam"), ("Price", "https://example.org/cam#price")]
+
+
 def test_catalogue_reference_short_forms(project: records.MigratedProject) -> None:
     rows = [
         _row(5, model="Unique", reference="Beta et al. (2021)\nSec. 1"),
@@ -503,6 +615,53 @@ def test_catalogue_reference_short_forms(project: records.MigratedProject) -> No
     ]
     assert W1 in result.issues[0].detail
     assert W3 in result.issues[0].detail
+
+
+@pytest.mark.parametrize(
+    ("reference", "linked"),
+    [
+        ("Alpha et al. (2020) zeta, Sec. 2", [W3]),  # the method of one candidate, case-insensitive
+        ("Alpha et al. (2020) Idea B3", [W3]),  # a multiword implementation name, its words in a row
+        ("Alpha et al. (2020) Sec. 2, slide 5", [W1]),  # the slide of one candidate, cited after a comma
+        ("Alpha et al. (2020) (slide 7)", [W3]),  # cited in parentheses
+        ("Alpha et al. (2020) see slide 5", []),  # after `see`: no citation, which follows `,`, `;`, `:` or `(`
+        ("Alpha et al. (2020)\nslide 7", []),  # at a line's start: no citation either
+        ("Alpha et al. (2020) Eta, slide 9", []),  # every fact must hold: a slide of no candidate
+        ("Alpha et al. (2020) Zeta and Eta, slide 5", []),  # a method of the other candidate
+        ("Alpha et al. (2020) Eta, slides 5 and 7", []),  # each slide of a list, one of the other candidate
+        ("Alpha et al. (2020) LiDAR field trial", []),  # keywords and specific terms name no method
+        ("Alpha et al. (2020) linear slide 5 mm travel", []),  # a measurement cites no slide
+        ("Alpha et al. (2020) linear slide 7, with 5 mm travel", []),  # a word before it: no citation, though slide 7 is one candidate's
+        ("Alpha et al. (2020) stage, slide 7, with 5 mm travel", []),  # it does not close the reference: no citation
+        ("Alpha et al. (2020) stage, slide 7\rmm travel", []),  # nor before a line break, a lone carriage return included
+        ("Alpha et al. (2020) Idea B3, slide\n7", []),  # a mention across a line break cites nothing
+        ("Alpha et al. (2020) Idea B3, slide\r7", []),  # a lone carriage return inside it too
+        ("Alpha et al. (2020) Idea B3, slide 7 and slide 5", []),  # every mention must be a citation: the first is none
+        ("Alpha et al. (2020) Sec. 2, slides 5, and 9", []),  # `, and` joins the list too: slide 9 is no candidate's
+        ("Alpha et al. (2020) the slide 5 shows", []),  # a word before and after it
+        ("Alpha et al. (2020) Eta, slide 7 (detail)", []),  # a slide mention that is no citation keeps the issue
+    ],
+)
+def test_catalogue_short_form_is_narrowed_by_method_and_slide(project: records.MigratedProject, reference: str, linked: list[str]) -> None:
+    w1, w3 = project.works[W1], project.works[W3]  # both `Alpha (2020)`: W1 on slide 5 with `Idea B1`, W3 with `Idea B3` and `Idea B4`
+    display = {"deck_slide": 7, "keywords": ["LiDAR"], "display_keywords": ["LiDAR"], "specific_terms": ["Field trial"]}
+    seeded = _replaced(project, W1, classification=w1.classification.model_copy(update={"method": "Eta"}))
+    zeta = w3.classification.model_copy(update={"method": "Zeta"})
+    seeded = _replaced(seeded, W3, classification=zeta, display=w3.display.model_copy(update=display))
+    result = merge.merge_catalogue(seeded, [_row(5, model="Cam", reference=reference)], CATALOGUE, sheet="Cat")
+    assert [link.work for link in result.resources["cam"].work_links] == linked
+    assert _kinds(result) == ([] if linked else ["catalogue-reference-ambiguous"])
+    if not linked:
+        assert W1 in result.issues[0].detail
+        assert W3 in result.issues[0].detail
+
+
+def test_the_short_form_itself_names_no_method(project: records.MigratedProject) -> None:
+    w1 = project.works[W1]  # `Alpha et al. (2020)` holds the word `al`, which a candidate's method short form `AL` would match
+    seeded = _replaced(project, W1, classification=w1.classification.model_copy(update={"method_short": "AL"}))
+    result = merge.merge_catalogue(seeded, [_row(5, model="Cam", reference="Alpha et al. (2020)")], CATALOGUE, sheet="Cat")
+    assert result.resources["cam"].work_links == []
+    assert _kinds(result) == ["catalogue-reference-ambiguous"]
 
 
 @pytest.mark.parametrize(

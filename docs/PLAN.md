@@ -72,10 +72,10 @@ These are binding. Tests and checks that enforce a requirement name its ID.
 - **D4 Taxonomy growth.** The AI may create building blocks and method groups after matching against duplicates. A consolidation run merges duplicates and redirects old IDs. New guiding questions and topic clusters are only proposed, never created.
 - **D5 Search on request only.** No scheduled searches for new works.
 - **D6 Keys and file names.**
-  - The key names the record and the BibTeX entry: `Year_Author1[_Author2][_etal]_Title_words`. One author stands alone, two authors both, three or more as the first two plus `etal`. The title part keeps the title's wording up to its second significant word; significant are all words except articles and small words such as prepositions and conjunctions.
+  - The key names the record and the BibTeX entry: `Year_Author1[_Author2][_etal]_Title_words`. One author stands alone, two authors both, three or more as the first two plus `etal`. The year has four digits; a missing year gives `nd`. The title part keeps the title's wording up to its second significant word; significant are all words except articles and small words such as prepositions and conjunctions. A hyphenated title word counts as one word, its parts joined with `_` (`Physics_informed`, `A_stable`).
   - The PDF name is the key followed by further title words, at most 80 characters including `.pdf`, so it starts with the key. A key has at most 76 characters, so that key plus `.pdf` always fits. A longer candidate is shortened when the key is assigned, step by step until it fits: title words are dropped from the end down to the first significant word; then a second author becomes `etal`; as a last resort the key is cut at 76 characters, even inside a word.
-  - ASCII only (ä becomes ae, accents dropped, hyphenated names joined), articles dropped, cuts only at word boundaries, and a cut name never ends on a small word such as "for" or "with"; the last-resort cut of a key above is exempt from both rules.
-  - A new key that collides with an existing one gets `a`, then `b`, … directly after the year (`2020a_…`); the existing key stays unchanged. The suffixed key is shortened by the same steps if needed, and the next suffix is tried until the key is unique; after `z` follow `aa`, `ab`, ….
+  - ASCII only (ä becomes ae, ø o, æ ae, ł l, ı i and similar letters are transliterated, accents dropped, hyphenated names joined); a name with a letter that cannot be transliterated is refused, a title word drops it; articles dropped, cuts only at word boundaries, and a cut name never ends on a small word such as "for" or "with"; the last-resort cut of a key above is exempt from both rules.
+  - A new key that collides with an existing one gets `a`, then `b`, … directly after the year (`2020a_…`); the existing key stays unchanged. The suffixed key is shortened by the same steps if needed, and the next suffix is tried until the key is unique; after `z` follow `aa`, `ab`, …. When a key is assigned, keys and PDF names are unique also without regard to case, and every key reserves its bare PDF name.
   - Neither key nor PDF name changes once assigned; earlier IDs are kept as `legacy_id`.
   - PDFs lie flat in one folder per literature project; categories are data, not folders.
   - A share package has at most one level of short category folders and at most 100 characters per path inside the package; a check enforces this.
@@ -98,9 +98,11 @@ No product covers the data model and the outputs; Elicit and ORKG come closest, 
 ```
 <tool checkout>/                 one installation, updated independently of any project
 <project folder>/                one literature project, for Rino under storage/<project>/
-  project.yaml                   language, inclusion criteria, exclusion list, topic clusters,
-                                 guiding questions, edge-type weights, outputs, search allowed
-  taxonomy/  works/  resources/  architecture.yaml (optional)
+  project.yaml                   schema version, name, title, language, outputs, search allowed, inclusion
+                                 criteria, exclusion list, edge-type weights, tiers, optional matrix columns
+  taxonomy/                      the whole taxonomy: guiding questions, topic clusters, method groups,
+                                 building blocks, method families, physics codes, keywords
+  works/  resources/  architecture.yaml (optional)
   inbox/                         PDFs the user adds (D8, D10)
   pdfs/                          filed PDFs, flat, named by D6; never in Git
   supplements/                   supplementary files of works, under their keys; never in Git
@@ -146,7 +148,7 @@ No product covers the data model and the outputs; Elicit and ORKG come closest, 
 
 ### 4.5 Quote verification
 
-Three stages: exact match after normalisation (Unicode, ligatures, quotes and apostrophes, whitespace); match on letters and digits only (catches hyphenation and line breaks), recorded as `verified_normalized`; fuzzy match from 90 % similarity, recorded as `needs_review` and never as verified. Quotes have a minimum length, and numbers and negations must match exactly. Scanned PDFs without a text layer get `no_text`; Docling remains an option for them in Slurm. The sample of the check report (D2) draws from the verified statements and takes all of them when there are fewer than 10.
+Three stages: exact match after normalisation (Unicode, ligatures, quotes and apostrophes, whitespace); exact match with line-end hyphenation undone, recorded as `verified_normalized`; fuzzy match from 90 % similarity, recorded as `needs_review` and never as verified. In stage 2, on top of the normalisation of stage 1, a line-end hyphen is undone only before a lowercase letter, and pdfium's hyphen mark (U+FFFE) between a letter and a letter that is not lowercase reads as a hyphen (`Navier`, mark, `Stokes` matches `Navier-Stokes`). Two readings are known to be false and stay visible as a normalized match: a suspended hyphen at a line end before a lowercase word (`Ein-` / `und`) is joined, and a formula glyph that pdfium could not map between two letters reads as a hyphen. Quotes have a minimum length, and numbers and negations must match exactly. Scanned PDFs without a text layer get `no_text`; Docling remains an option for them in Slurm. The sample of the check report (D2) draws from the verified statements and takes all of them when there are fewer than 10.
 
 ### 4.6 Generators
 
@@ -170,6 +172,7 @@ Three stages: exact match after normalisation (Unicode, ligatures, quotes and ap
 - Project A: the revised graph HTML is the primary source; xlsx and deck add their extra content with the source recorded; a contradiction report lists every conflict, including works without PDF and PDFs without work.
 - Conserved quantities: the deck's publication entry is the starting value, the HTML value is kept as second reading with its source; all stay `unverified` until checked against the PDFs.
 - Project B: migrated with the same structure and then aligned to project A; its product catalogue becomes resources.
+- Links: a link label such as «PDF öffnen» is presentation, not a reading, so a workbook code, weights or data link is compared by its target only. The datasheet, model, price and reference links of a catalogue row that names a model become links of the resource, exact duplicates dropped. A workbook code, weights or data link fills a link list the graph page left empty, with the empty page reading kept as an alternative; a link with another target than those of a list the page filled is an alternative. The contradiction report shows every value in full.
 - All legacy statements enter as `unverified`. A pilot with 10 project A works tests the data model on real files: an agent adds the quote of every statement, code verifies each quote against the PDF (section 4.5), and the agent quota is measured (`/usage` before and after). Rino then reviews the data model and decides how far to back-fill (core works first, the rest, or all).
 
 ### 4.9 Agent quota
@@ -238,11 +241,12 @@ API keys live in `../runtime/secrets/api.env` (one `NAME=value` per line, for ex
 
 ## 7. Open points
 
-- Layout round 2 and the redesign of the compact neighbour view, with images for Rino, as part of the graph revision (section 4.11, P0).
+- Rino's acceptance of the revised graph of reference project A, including the overview captions, which the page places in the browser instead of precomputing them (section 4.11, P0).
 - Review of the data model and scope of the quote back-fill, decided by Rino after the pilot (P1).
 - General usability, which Rino left for a later discussion: details of operation such as command names, the prompts after `init` and the flow in `CLAUDE.md`, refined when P5 builds them and tested with Rino's fresh project.
 - Topic and material of Rino's fresh test project (P5).
 - Docling for scanned PDFs, only if such PDFs turn up.
+- A write lock per project folder for all writing steps, needed once several agents write to one project at the same time (deferred).
 - Before the repository goes public: licence file, English README for colleagues, Claude's check of history and documentation; then Rino publishes it.
 
 ## 8. Working agreement

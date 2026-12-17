@@ -3,7 +3,7 @@
 Responsibilities:
   - Check the summary counts, the grouping of alternatives by field kind (list selectors folded) and of issues by kind,
     the deterministic order by record key and then field, the canonical value beside each alternative, the alternatives
-    of resources and the shortening
+    of resources and long values rendered in full
   - Check that every entry stays on one line when a source reference or an issue subject holds a line break
 
 Design principles:
@@ -13,6 +13,7 @@ This module does NOT:
   - Build records from a page or write a folder (`test_migration_run.py` owns that)
 """
 
+from dataclasses import replace
 from types import MappingProxyType
 
 from src.migration import migration_records as records
@@ -64,7 +65,7 @@ def _project() -> records.MigratedProject:
     )
 
 
-def test_report_groups_orders_and_shortens() -> None:
+def test_report_groups_and_orders() -> None:
     text = report.render_report(_project())
     lines = text.splitlines()
     assert lines[0] == "# Migration report: synthetic"
@@ -78,12 +79,21 @@ def test_report_groups_orders_and_shortens() -> None:
         ["- 2021_beta", "implementations[B2].how.text"],
     ]
     assert "canonical: page text · alternative: " in how[1]
-    shortened = how[1].split("alternative: ")[1].split(" · source")[0]
-    assert len(shortened) == report.MAX_VALUE_CHARS
-    assert shortened.endswith("…")
+    assert how[1].split("alternative: ")[1].split(" · source")[0] == ("word " * 40).strip()  # 199 characters, not shortened
     assert how[2].endswith("source: workbook Sheet/row 3 · note: n")
     assert "- data-set · description · canonical: D · alternative: E · source: workbook Sheet/row 3 · note: n" in lines
     assert "- stray file.pdf: no work names this PDF" in lines
     missing = [line for line in lines if line.startswith("- 20") and "does not exist" in line]
     assert missing == ["- 2020_alpha: a.pdf does not exist", "- 2021_beta: b.pdf does not exist"]
     assert text == report.render_report(_project())
+
+
+def test_report_renders_long_values_in_full() -> None:
+    common = "word " * 30  # 150 characters before the first difference
+    alpha = _work("2020_alpha", ["B1"], [_alternative("implementations[B1].how.text", common + "alternative")])
+    impl = alpha.implementations[0].model_copy(update={"how": alpha.implementations[0].how.model_copy(update={"text": common + "canonical"})})
+    alpha = alpha.model_copy(update={"implementations": [impl]})
+    project = replace(_project(), works=MappingProxyType({alpha.key: alpha}))
+    (line,) = [line for line in report.render_report(project).splitlines() if "how.text ·" in line]
+    assert f"canonical: {common}canonical · alternative: {common}alternative · source" in line
+    assert "…" not in line

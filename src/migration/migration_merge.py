@@ -8,8 +8,9 @@ Responsibilities:
     specific column labels; keep the differing page readings, detail-slide codes, specific labels and table titles as
     alternatives
   - Turn every product-catalogue row into an industrial resource with its product, its price (currency from the text or
-    the cell's number format), setup statement, the work links its reference names by citation label or short form and
-    its links: the datasheet link, then the hyperlinks of the model, price and reference cells
+    the cell's number format), setup statement, the work links its reference names by citation label or short form (a
+    short form that fits several works is narrowed by the method names and slide numbers the reference names) and its
+    links: the datasheet link, then the hyperlinks of the model, price and reference cells
   - List every reading that ends neither in a value nor in an alternative as a migration issue: unassigned deck cells,
     every cell of a heading or unmatched workbook row and of a catalogue row without model, and every cell part of a
     mapped row that its row kind does not consume
@@ -24,6 +25,16 @@ Design principles:
     `Alternative` with its own source, and a value taken over an empty page field leaves the empty page reading as one
   - Texts compare after collapsing whitespace; equal readings, repeated alternatives (same field, value and source) and
     repeated issues are added once; an issue about a row or slide names it, so repeated readings stay distinct
+  - A link target on `doi.org`, `dx.doi.org` or `www.doi.org` (with scheme, `//` or neither) whose decoded path is a DOI
+    (`10.<registrant>/<suffix>`) compares by that DOI with ASCII letters case-folded, query and fragment ignored; any
+    other target compares as written, a workbook link without its fragment, a catalogue link whole; the stored target
+    keeps its spelling, among a resource's links that of the first
+  - A catalogue short form links only to the one candidate work every fact the reference names after the short form
+    holds for: each method name of a candidate it holds as whole words in a row (`method`, `method_short` or an
+    implementation name, never a keyword or specific term) and each number of the slide citation (`deck_slide` or
+    `detail_slide`), which follows `,`, `;`, `:` or `(` and closes the whole reference; otherwise (no fact, facts that
+    leave several candidates or none, any other slide mention, such as `linear slide 67`, `stage, slide 67, with 5 mm
+    travel`, `slide 67 mm` or one across a line break) it stays an ambiguity issue
   - Column roles arrive as parameters, so no header of a real file lives here; every new locator is `unverified`
   - Each function returns a new project; every edited record is validated again by its schema model
 
@@ -34,12 +45,14 @@ Notes:
   Sources:
     Workbook and catalogue readings cite `<sheet>/row <n>`, deck readings `slide <printed> (ordinal <n>)` or
     `slide ordinal <n>`; an empty page reading cites the graph source of its own locator, else that of the
-    implementation's page `how` locator; a page matrix cell cites `papers/<legacy id>/conservation` (the field path
+    implementation's page `how` locator, for a link list `availability/<legacy id>` (code, weights) or
+    `publicationAccess/<legacy id>` (data); a page matrix cell cites `papers/<legacy id>/conservation` (the field path
     names the column).
 
 """
 
 import re
+import string
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -47,7 +60,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Literal
-from urllib.parse import unquote, urldefrag
+from urllib.parse import unquote, urldefrag, urlsplit
 
 from pydantic import JsonValue
 
@@ -68,6 +81,18 @@ _CURRENCY_CODES: Mapping[str, str] = MappingProxyType({"€": "EUR", "$": "USD",
 _QUOTED_FORMAT = re.compile(r'(?:\[[^\]]*\])*(?:"(?P<prefix>[^"]*)"[^"]*|[^"]*"(?P<suffix>[^"]*)")')
 # Leading short citation of a catalogue reference: `<Family> et al. (<year>)`, `<Family> (<year>)`, `<Family> and|& <Family> (<year>)`.
 _REFERENCE = re.compile(r"(?P<family>[^,()\n]+?)(?: et al\.| (?:and|&) [^,()\n]+?)? \((?P<year>[0-9]{4})[a-z]?\)")
+
+_DOI = re.compile(r"10\.[0-9]+(?:\.[0-9]+)*/.+")  # a DOI: `10.<registrant>/<suffix>`, the registrant with optional `.` sub-elements
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)  # DOIs are case-insensitive in ASCII letters only
+_WORD = re.compile(r"[\w+-]+")  # a word of a catalogue reference or method name; `+` and `-` belong to it (`SNE-RoadSeg+`)
+# The slide citation of a catalogue reference: `slide` or `slides` after `,`, `;`, `:` or `(` and optional spaces, then numbers
+# joined by `,`, `, and` or `and`, only spaces and tabs inside it, closing the whole reference (after at most one `.` or `)` and
+# trailing whitespace), as every real reference cites its slide last; so there is at most one, and no line break lies inside it.
+_SLIDES = re.compile(
+    r"[,;:(][ \t]*\bslides?[ \t]+(?P<numbers>[0-9]+(?:(?:,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+)*)(?=[.)]?\s*\Z)",
+    re.IGNORECASE,
+)
+_SLIDE_WORD = re.compile(r"\bslides?\b", re.IGNORECASE)  # every mention of a slide, cited or not
 
 type _Data = dict[str, Any]  # a record as `model_dump` returns it, edited in place before it is validated again
 type _Condition = Literal["linked", "page", "path", "currency"] | None
@@ -200,6 +225,21 @@ def _url(target: str | None) -> str:
     return urldefrag(target or "").url
 
 
+def _target_key(target: str) -> tuple[Literal["doi", "url"], str]:
+    """Return the key a link target compares by: `("doi", <DOI>)` for a resolver url with a DOI, else `("url", <target>)`.
+
+    A resolver url is one `migration_records` reads a DOI from (host `doi.org`, `dx.doi.org` or `www.doi.org`), here also
+    without scheme or `//`; its path, percent escapes decoded and query and fragment left out, is a DOI when it reads
+    `10.<registrant>/<suffix>`, compared with ASCII letters lowercased. A target urllib cannot split is no resolver url.
+    """
+    try:
+        url = target if urlsplit(target).scheme or target.startswith("//") else f"//{target}"  # a bare target starts with its host
+        doi = records._doi(url)  # noqa: SLF001 - the migration's one reading of a doi.org url
+    except ValueError:  # a bracketed host that is no IP address
+        doi = None
+    return ("doi", doi.translate(_ASCII_LOWER)) if doi is not None and _DOI.fullmatch(doi) else ("url", target)
+
+
 def _text(cells: Mapping[str, workbook.SheetCell], column: str) -> str:
     """Return the text of a column's cell, empty when the row leaves it empty."""
     cell = cells.get(column)
@@ -327,6 +367,10 @@ def _merge_place(row: _ImplRow, cell: workbook.SheetCell | None) -> None:
 def _merge_work_fields(row: _Row, columns: WorkbookColumns, tiers: Mapping[str, str], pdf: Path | None, issues: _Issues) -> None:
     """Add the row's tier and links where they differ from the work's; a PDF link is an issue unless it names the work's PDF.
 
+    A code, weights or data link joins a list the page left empty as a value, the empty page reading kept as one
+    alternative (`[]`, graph source `availability/<id>` or `publicationAccess/<id>`); a link with another url than
+    those of a list the page filled is an alternative.
+
     `pdf` is the work's PDF on disk, None when the page names none or it is missing (the records step reports both).
     """
     work, source = row.work, row.source
@@ -337,13 +381,24 @@ def _merge_work_fields(row: _Row, columns: WorkbookColumns, tiers: Mapping[str, 
     elif tier is not None and tier != work["classification"]["tier"]:
         _alternative(work, "classification.tier", tier, source)
     publication = row.cells.get(columns.publication)
-    if publication is not None and _url(publication.target) and _url(publication.target) != _url(work["metadata"]["url"]):
+    if publication is not None and _url(publication.target) and _target_key(_url(publication.target)) != _target_key(_url(work["metadata"]["url"])):
         _alternative(work, "metadata.url", publication.target, source)
-    link_columns = ((columns.code, "code", None), (columns.weights, "weights", None), (columns.data, "access", f"column {columns.data!r}"))
-    for column, name, note in link_columns:
-        cell = row.cells.get(column)
-        if cell is not None and cell.target and _url(cell.target) not in {_url(link["url"]) for link in work["links"][name]}:
-            _alternative(work, f"links.{name}", {"label": cell.text, "url": cell.target}, source, note)
+    link_columns = (
+        (columns.code, "code", "availability", None),
+        (columns.weights, "weights", "availability", None),
+        (columns.data, "access", "publicationAccess", f"column {columns.data!r}"),
+    )
+    for column, name, origin, note in link_columns:
+        cell, field, graph = row.cells.get(column), f"links.{name}", _source("graph", f"{origin}/{work['legacy_id']}")
+        if cell is None or not cell.target or _target_key(_url(cell.target)) in {_target_key(_url(link["url"])) for link in work["links"][name]}:
+            continue
+        link: dict[str, JsonValue] = {"label": cell.text, "url": cell.target}
+        # The page had none when the list is empty or an earlier row of this work filled it, leaving the list's own empty page reading.
+        if work["links"][name] and not any(a["field"] == field and a["value"] == [] and a["source"] == graph for a in work["alternatives"]):
+            _alternative(work, field, link, source, note)
+        else:
+            work["links"][name].append(link)
+            _alternative(work, field, [], graph, f"page had none; value from {row.ref}")
     cell = row.cells.get(columns.pdf)
     if cell is not None and _url(cell.target):
         named = PurePosixPath(unquote(_url(cell.target)))
@@ -381,16 +436,21 @@ def merge_workbook(
     MigratedProject
         The project with the edited works validated again and the new issues appended: `workbook-heading-row` (a row
         without work, citation and name, listing its cells), `workbook-row-unmatched` (also a row with one of the three
-        but without citation or name; it lists the row's cells), `unknown-label`, `pdf-differs`, `pdf-workbook-only` (a
-        PDF link on a work without a PDF on disk), `cell-unmapped` (the cell parts a joined row does not consume, by
-        `_IMPLEMENTATION_ROW` or, for a row without implementation content, `_WORK_ROW`).
+        but without citation, or one without name that has implementation content or no title; it lists the row's
+        cells), `unknown-label`, `pdf-differs`, `pdf-workbook-only` (a PDF link on a work without a PDF on disk),
+        `cell-unmapped` (the cell parts a joined row does not consume, by `_IMPLEMENTATION_ROW` or, for a row without
+        implementation content, `_WORK_ROW`).
 
     Notes
     -----
     A row joins the implementation of its work (citation label and title) with the same name; when no name matches and
     the work is the only one with exactly one implementation, it joins that one and its name becomes an alternative.
     A row without implementation content (no how, transfer or physics text and no place cell) lists further resources
-    of a work: it joins the work by citation label and title alone and adds only its tier, links and PDF.
+    of a work: it joins the work by citation label and title alone, with or without a name, and adds only its tier,
+    links and PDF; a row without a name stays unmatched when it has content or no title.
+
+    A code, weights or data link fills a list the page left empty (later rows of the work add their other urls the
+    same way) and the empty page reading becomes one alternative; where the page has links, another url is an alternative.
 
     """
     issues = _Issues(list(project.issues))
@@ -407,8 +467,8 @@ def merge_workbook(
         if not (citation or title or name):
             issues.add("workbook-heading-row", ref, _row_text(cells))
             continue
-        keys = by_work.get((citation, title), []) if citation and name else []
         content = columns.place in cells or any(_text(cells, column) for column in (columns.how, columns.transfer, columns.physics))
+        keys = by_work.get((citation, title), []) if citation and (name or (title and not content)) else []
         hits: list[tuple[str, schema.Implementation | None]] = [(key, None) for key in keys]  # no content: the work alone
         if content:
             hits = [(key, impl) for key in keys for impl in project.works[key].implementations if _collapse(impl.name) == name]
@@ -619,11 +679,42 @@ def _fold_name(name: str) -> str:
     return unicodedata.normalize("NFKC", name).casefold()
 
 
+def _words(text: str | None) -> tuple[str, ...]:
+    """Return the words (`_WORD`) of a text after NFKC, case-folded."""
+    return tuple(_WORD.findall(_fold_name(text or "")))
+
+
+def _narrowed(reference: str, keys: list[str], works: Mapping[str, schema.Work]) -> list[str]:
+    """Return the one candidate every fact the reference names holds for, else all candidates.
+
+    A fact is each method name of a candidate (`classification.method`, `method_short` or an implementation name, never
+    a keyword or specific term) whose words the reference holds in a row, which the candidate must carry, and each
+    number of the slide citation (`_SLIDES`), which must be its `display.deck_slide` or `detail_slide`. Every mention of
+    `slide` must be that citation: any other (as in `linear slide 67`, `stage, slide 67, with`, `slide 67 mm` or one
+    across a line break) leaves all candidates. `reference` is the text after the short form.
+    """
+    words = _words(reference)
+
+    def names(work: schema.Work) -> set[tuple[str, ...]]:
+        found = map(_words, (work.classification.method, work.classification.method_short, *(impl.name for impl in work.implementations)))
+        return {name for name in found if name}
+
+    carried = {key: names(works[key]) for key in keys}
+    named = {name for found in carried.values() for name in found if any(words[at : at + len(name)] == name for at in range(len(words)))}
+    citations = list(_SLIDES.finditer(reference))
+    cited = len(citations) == len(_SLIDE_WORD.findall(reference))  # every mention of a slide is the citation
+    slides = {int(number) for citation in citations for number in re.findall(r"[0-9]+", citation["numbers"])}
+    kept = [key for key in keys if named <= carried[key] and slides <= {works[key].display.deck_slide, works[key].display.detail_slide}]
+    return kept if len(kept) == 1 and cited else keys
+
+
 def _referenced(reference: str, works: Mapping[str, schema.Work], authors: Mapping[str, tuple[str, int | None]]) -> tuple[list[str], bool]:
     """Return the works a reference names and whether by full citation label (all count) or by its short form (one counts).
 
     The short form `<Family> et al. (<year>)`, `<Family> (<year>)` or `<Family> and|& <Family> (<year>)` at the start of
-    the reference is read only when no citation label occurs in it, and compared with each work's first author and year.
+    the reference is read only when no citation label occurs in it, and compared with each work's first author and year;
+    several works left are narrowed by the method names and slide numbers the text after the short form names
+    (`_narrowed`).
     """
     collapsed = _collapse(reference)
     named = [key for key, work in works.items() if _collapse(work.metadata.citation_label) and _collapse(work.metadata.citation_label) in collapsed]
@@ -631,13 +722,14 @@ def _referenced(reference: str, works: Mapping[str, schema.Work], authors: Mappi
     if named or match is None:
         return named, True
     wanted = (_fold_name(match["family"].strip()), int(match["year"]))
-    return [key for key, author in authors.items() if author == wanted], False
+    facts = reference.strip()[match.end() :]  # what the reference names after its short form (`et al.` names no method `AL`)
+    return _narrowed(facts, [key for key, author in authors.items() if author == wanted], works), False
 
 
 def _work_links(
     reference: str, works: Mapping[str, schema.Work], authors: Mapping[str, tuple[str, int | None]], where: tuple[str, str], issues: _Issues
 ) -> list[schema.ResourceWorkLink]:
-    """Return a `uses` link to each work the reference names; an ambiguous short form or no work at all is an issue.
+    """Return a `uses` link to each work the reference names; a short form that stays ambiguous or no work at all is an issue.
 
     `where` is the resource key and the row reference.
     """
@@ -681,7 +773,7 @@ def merge_catalogue(
     A work's first author is the first surname `project_keys.parse_citation_label` reads from its citation label, its year
     the `metadata.year` field. The resource's links are the datasheet link (labelled with its text), then the hyperlink
     of each model, price and reference cell in column order, labelled with the column's header; a target already among
-    them is not added again.
+    them (`_target_key`: a resolver url by its DOI, any other target as written, fragment included) is not added again.
 
     """
     issues = _Issues(list(project.issues))
@@ -714,7 +806,11 @@ def merge_catalogue(
             issues.add("catalogue-duplicates-resource", key, f"{ref}: same name as resource {by_name[model.casefold()]!r}, both kept")
         links = [schema.Link(label=datasheet.text, url=datasheet.target)] if datasheet is not None and datasheet.target else []
         for header, cell in row.cells.items():  # the hyperlinks of the model, price and reference cells, in column order
-            if header in {columns.model, columns.price, columns.reference} and cell.target and cell.target not in {link.url for link in links}:
+            if (
+                header in {columns.model, columns.price, columns.reference}
+                and cell.target
+                and _target_key(cell.target) not in {_target_key(link.url) for link in links}
+            ):
                 links.append(schema.Link(label=header, url=cell.target))
         resources[key] = schema.Resource(
             key=key,

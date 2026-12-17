@@ -9,7 +9,8 @@ Design principles:
   - Deterministic: kinds sorted by name, entries by record key and field (issues by subject and detail), no timestamps
   - A field kind is the field path with its list selectors replaced by `[]`, so `implementations[].how.text` is one kind
   - Every line stays one line: each interpolated text has its runs of whitespace collapsed to one space (no further
-    Markdown escaping); values are compact JSON (a string as written), shortened to `MAX_VALUE_CHARS` characters
+    Markdown escaping); values are compact JSON (a string as written), never shortened, so a reviewer sees where
+    two long readings differ
   - The canonical value is read with `project_schema.resolve_field`, the rule the schema checks alternative paths with
 
 This module does NOT:
@@ -27,7 +28,6 @@ from src.project import project_schema as schema
 
 from . import migration_records as records
 
-MAX_VALUE_CHARS = 120
 _SELECTOR = re.compile(r"\[[^\]]*\]")
 
 
@@ -51,13 +51,12 @@ def _line(text: str) -> str:
 
 
 def _value(value: object) -> str:
-    """Render a value as one line of at most `MAX_VALUE_CHARS` characters."""
+    """Render a value in full as one line."""
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
     elif isinstance(value, list):
         value = [item.model_dump(mode="json") if isinstance(item, BaseModel) else item for item in value]
-    text = _line(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
-    return text if len(text) <= MAX_VALUE_CHARS else text[: MAX_VALUE_CHARS - 1] + "…"
+    return _line(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
 
 
 def _section(title: str, groups: Mapping[str, list[str]]) -> Iterable[str]:
