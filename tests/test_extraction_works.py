@@ -6,8 +6,9 @@ Responsibilities:
     project, unknown or repeated keys, a missing PDF or sha256 mismatch, an existing page or task file each on its own and
     one work per kind of judgement
   - Check per kind of U+FFFE and unloadable character that the page file shows it so that a copied quote loads in YAML
-    and gets the quote check's status: `verified_normalized` across a joined word, `needs_review` across a shown hyphen
-    or U+FFFD where the fuzzy stage accepts the passage, else `unverified`
+    and gets the quote check's status: `verified_normalized` across a joined word or a shown hyphen, `needs_review`
+    across a U+FFFD where the fuzzy stage accepts the passage, else `unverified`; for a U+FFFE that ends a page, that
+    the next page's first character decides alike and a quote copied across the page break gets the same status
   - Check one full ingest with every written field kind, a typed relation beside the `cites` relation to the same target
     and the outcomes verified, verified_normalized, needs_review, accepted, refused (an implementation gap) and
     unanswered, and a folder that still loads; and that an answer written only from the structure the instructions state
@@ -206,9 +207,9 @@ def _files(root: Path) -> list[Path]:
         ("ope\uffferator", "operator", "verified_normalized"),  # pdfium's shape: no break after the mark
         ("ope\ufffe\r\nrator", "operator", "verified_normalized"),
         ("cafe\u0301\ufffehaus", "caf\u00e9haus", "verified_normalized"),  # composed before the letter test
-        ("Navier\ufffeStokes", "Navier-Stokes", "needs_review"),
-        ("Navier\ufffe \r\n\tStokes", "Navier- \r\n\tStokes", "needs_review"),  # whitespace kept
-        ("\ufffe".join("ABCDEFGHIJKL"), "-".join("ABCDEFGHIJKL"), "unverified"),  # too far from the raw text for the fuzzy stage
+        ("Navier\ufffeStokes", "Navier-Stokes", "verified_normalized"),
+        ("Navier\ufffe \r\n\tStokes", "Navier-Stokes", "verified_normalized"),  # the spaces and the break go
+        ("\ufffe".join("ABCDEFGHIJKL"), "-".join("ABCDEFGHIJKL"), "verified_normalized"),
         ("GOOP\ufffe3D", "GOOP\ufffd3D", "needs_review"),
         ("t0 + \ufffet", "t0 + \ufffdt", "needs_review"),  # an unmapped formula glyph
         ("x\x11y", "x\ufffdy", "needs_review"),
@@ -222,6 +223,60 @@ def test_a_quote_copied_from_the_page_file_loads_and_gets_the_check_status(raw: 
     quote = " ".join(rendered.split())  # the whole passage, copied as an agent writes it
     assert yaml.safe_load(f'quote: "{quote}"') == {"quote": quote}
     assert evidence.quotes.verify_quote(quote, [page], 1).status == status
+
+
+@pytest.mark.parametrize(
+    ("ending", "following", "shown"),
+    [
+        ("Navier\ufffe", "stokes follows", "Navier"),  # lowercase on the next page: a syllable break, the mark goes
+        ("Navier\ufffe \r\n\t", "\n Stokes follows", "Navier-"),  # an uppercase letter: a hyphen, the trailing whitespace goes
+        ("GOOP\ufffe", "3D follows", "GOOP\ufffd"),  # a digit: the mark stays, shown as U+FFFD
+        ("GOOP\ufffe", " \n", "GOOP\ufffd"),  # an empty next page
+        ("GOOP\ufffe", "", "GOOP\ufffd"),  # the last page
+    ],
+)
+def test_a_page_final_mark_is_shown_by_the_first_character_of_the_next_page(ending: str, following: str, shown: str) -> None:
+    pages = [f"The {ending}", following] if following else [f"The {ending}"]
+    assert inputs.render_pages(pages).startswith(f"=== page 1 ===\nThe {shown}\n")
+
+
+def test_the_page_after_a_page_final_mark_is_rendered_as_alone() -> None:
+    following = "stokes\ufffe3D and Navier\ufffeStokes follow"
+    alone = inputs.render_pages([following]).removeprefix("=== page 1 ===\n")
+    assert inputs.render_pages(["Navier\ufffe", following]).endswith(f"=== page 2 ===\n{alone}")
+
+
+def test_a_page_final_mark_read_across_the_page_break_verifies_with_the_quote_check() -> None:
+    pages = ["The solver of Navier\ufffe", "Stokes equations follows here.", "In other\ufffe", "words the model is stable."]
+    rendered = inputs.render_pages(pages)
+    assert "of Navier-\n=== page 2 ===\nStokes equations" in rendered
+    assert "In other\n=== page 4 ===\nwords" in rendered
+    assert evidence.quotes.verify_quote("of Navier-Stokes equations", pages, 1).status == "verified_normalized"
+    assert evidence.quotes.verify_quote("In otherwords the model is stable", pages, 3).status == "verified_normalized"
+
+
+@pytest.mark.parametrize(
+    ("pages", "quote", "status"),
+    [
+        (  # whitespace that str.strip removes at both page edges, not only spaces, tabs and line breaks
+            [
+                "The solver of Navier\U0000fffe\N{NO-BREAK SPACE}\N{LINE SEPARATOR}",
+                "\N{PARAGRAPH SEPARATOR}\N{IDEOGRAPHIC SPACE}Stokes equations follow here.",
+            ],
+            "The solver of Navier-Stokes equations follow here.",
+            "verified_normalized",
+        ),
+        (  # a lowercase character that is no word character: the quote check's pattern keeps the mark
+            ["The solver of Navier\U0000fffe", "\N{CIRCLED LATIN SMALL LETTER A} marks the first case here."],
+            "The solver of Navier\N{REPLACEMENT CHARACTER}\N{CIRCLED LATIN SMALL LETTER A} marks the first case here.",
+            "needs_review",
+        ),
+    ],
+)
+def test_a_quote_copied_across_a_page_final_mark_gets_the_check_status(pages: list[str], quote: str, status: str) -> None:
+    first, second = re.split(r"=== page \d ===\n", inputs.render_pages(pages))[1:]
+    assert " ".join(f"{first.rstrip()}{second.lstrip()}".split()) == quote  # copied across the page break, its edges dropped
+    assert evidence.quotes.verify_quote(quote, pages, 1).status == status
 
 
 def _remove_pdf(root: Path) -> None:

@@ -28,6 +28,12 @@ Notes:
     line end), optional spaces or tabs around at most one line break and a lowercase letter. The page boundary counts
     as one line break. A suspended hyphen at a line end before a lowercase word (`Ein-` / `und`) cannot be told apart
     and is joined too, a known false join; a quote that keeps the hyphen still matches exactly.
+    U+FFFE between a letter and a letter that is not lowercase (uppercase, titlecase or without case) reads as a real
+    compound hyphen: the whole match (the mark, spaces or tabs, the line break) becomes one hyphen-minus, so `Navier`
+    U+FFFE `Stokes` matches the quote `Navier-Stokes`. A real hyphen before a line break keeps the rule above. A
+    formula glyph pdfium could not map between two letters (a Greek capital in `x` U+FFFE `Y`) reads as a hyphen too, a
+    known false reading that stays visible as a normalized match. Any other neighbour (a digit, an underscore,
+    punctuation) leaves the match unchanged.
 
 """
 
@@ -99,11 +105,14 @@ def normalize(text: str) -> str:
 def _dehyphenate(text: str) -> str:
     """Normalize raw text with line-break hyphenation undone: a letter, a line-break hyphen and a lowercase letter become the two letters."""
     composed = unicodedata.normalize("NFC", text)  # composed first, so that a decomposed accented letter counts as a letter
-    joined = _LINE_BREAK_HYPHEN.sub(
-        lambda match: "" if composed[match.start() - 1].isalpha() and composed[match.end()].islower() else match[0],
-        composed,
-    )
-    return normalize(joined)
+
+    def read(match: re.Match[str]) -> str:
+        before, after = composed[match.start() - 1], composed[match.end()]
+        if before.isalpha() and after.islower():
+            return ""
+        return "-" if match[0][0] == "\ufffe" and before.isalpha() and after.isalpha() else match[0]  # pdfium's mark between two letters
+
+    return normalize(_LINE_BREAK_HYPHEN.sub(read, composed))
 
 
 def _negations(text: str) -> Counter[str]:

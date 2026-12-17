@@ -9,6 +9,7 @@ Responsibilities:
     stage, a hyphen before a space or a minus sign before a line break undone as line-break hyphenation, notation
     collapsed by normalization, a quote on the next page, fuzzy scores of part of the quote or window, signed numbers
     and quoted negations, and a rejected fuzzy hit that hides an eligible one
+  - Check pdfium's mark between a letter and a non-lowercase letter read as a hyphen, and a digit or a real hyphen not
   - Pin the known false join of a suspended hyphen before a line break and a lowercase word
 
 Design principles:
@@ -100,6 +101,22 @@ def test_every_occurrence_is_checked_for_boundaries() -> None:
 def test_hyphenated_line_break_is_verified_normalized(pages: tuple[str, ...]) -> None:
     check = quotes.verify_quote(STUDY_QUOTE, pages, 1)
     assert (check.status, check.page) == ("verified_normalized", 1)
+
+
+@pytest.mark.parametrize(
+    ("raw", "written", "status"),
+    [
+        ("Navier\ufffeStokes", "Navier-Stokes", "verified_normalized"),
+        ("Navier\ufffe \r\n\tStokes", "Navier-Stokes", "verified_normalized"),
+        ("GOOP\ufffe3D", "GOOP-3D", "needs_review"),  # a digit after the mark: not a hyphen
+        ("Navier-\nStokes", "Navier-Stokes", "needs_review"),  # a real hyphen joins only before a lowercase letter
+    ],
+    ids=["marker-between-letters", "marker-spaces-and-line-break", "marker-before-a-digit", "real-hyphen-and-line-break"],
+)
+def test_pdfium_marker_before_a_non_lowercase_letter_reads_as_a_hyphen(raw: str, written: str, status: str) -> None:
+    page = f"The learned model uses {raw} in every rollout of the benchmark."
+    check = quotes.verify_quote(f"The learned model uses {written} in every rollout of the benchmark.", (page,), 1)
+    assert (check.status, check.page) == (status, 1)
 
 
 def test_hyphenation_across_a_page_break_counts_for_the_page_where_the_match_starts() -> None:

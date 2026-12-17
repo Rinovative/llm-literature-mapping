@@ -25,11 +25,19 @@ Notes:
   that stage's own predicates:
     - a letter before a lowercase letter: the word joined, as the stage joins it, so a quote across it verifies as
       `verified_normalized`
-    - a letter before another letter: a hyphen with the whitespace kept, a real hyphen such as `Navier-Stokes`
+    - a letter before a letter that is not lowercase: one hyphen-minus without the spaces and the line break, as the
+      stage reads it, so a quote `Navier-Stokes` verifies as `verified_normalized`; a formula glyph pdfium could not map
+      between two letters reads as a hyphen too, a known false reading
     - otherwise, like every other character outside PyYAML's printable set: U+FFFD (in formulas pdfium uses U+FFFE for
       glyphs it cannot map, such as a Δ)
-  A quote across a shown hyphen or U+FFFD never verifies exactly: it gets `needs_review` where the fuzzy stage accepts
-  it, otherwise `unverified`. Reading U+FFFE as a hyphen in the quote check itself is a separate decision (Fable t3379).
+  A quote across a shown U+FFFD never verifies exactly: it gets `needs_review` where the fuzzy stage accepts it,
+  otherwise `unverified`. A U+FFFE that ends a page text (only whitespace after it, as `str.rstrip` strips it) is shown
+  as if the page break were a line break, as the quote check joins the next page after it: with a letter before the mark,
+  the next page's first character after its whitespace (as `str.lstrip` strips it) decides alike if it is a word
+  character, as the stage's pattern requires, and the page ends with the word part or with `-`. Otherwise it stays
+  U+FFFD: a digit, a symbol or nothing before the mark (a page that holds only the mark), a next page that starts with a
+  digit, a symbol or a lowercase character that is no word character (a circled letter, a combining mark), an empty or
+  no next page. The next page's own text is rendered unchanged.
 
 """
 
@@ -46,8 +54,13 @@ from src.project import project_schema as schema
 from src.project import project_store as store
 
 ACCEPTED_STATUSES: frozenset[evidence.quotes.QuoteStatus] = frozenset({"verified", "verified_normalized", "needs_review"})
-# The U+FFFE branch of the quote check's line-break pattern (evidence_quotes._LINE_BREAK_HYPHEN), matched alike
-_SOFT_BREAK = re.compile(r"(?<=\w)\ufffe[ \t]*(?:\r\n|\n|\r)?[ \t]*(?=\w)")
+# The U+FFFE branch of the quote check's line-break pattern (evidence_quotes._LINE_BREAK_HYPHEN), matched alike, and a mark
+# that ends the page text, only whitespace after it (\s, what str.rstrip strips before the quote check joins the next page
+# by a line break)
+_SOFT_BREAK = re.compile(r"(?<=\w)\ufffe(?:[ \t]*(?:\r\n|\n|\r)?[ \t]*(?=\w)|\s*\Z)")
+# What the quote check reads after a page-final mark: the next page's first character after its whitespace (\s, what
+# str.lstrip strips), only the word character its pattern requires there
+_PAGE_LEAD = re.compile(r"\s*(\w)")
 # Characters outside PyYAML's printable set, a remaining U+FFFE among them: shown as U+FFFD
 _UNQUOTABLE = dict.fromkeys(
     [*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, *range(0x80, 0x85), *range(0x86, 0xA0), *range(0xD800, 0xE000), 0xFFFE, 0xFFFF],
@@ -83,22 +96,25 @@ def pdf_pages(project: Path, work: schema.Work, cache: Path) -> tuple[str, evide
     return pdf.name, texts
 
 
-def _readable(text: str) -> str:
-    """Return a page text an agent can quote into a YAML answer (module notes)."""
+def _readable(text: str, following: str = "") -> str:
+    """Return a page text an agent can quote into a YAML answer (module notes); `following` is the next page's text, if any."""
     composed = unicodedata.normalize("NFC", text)
+    next_word = _PAGE_LEAD.match(unicodedata.normalize("NFC", following))
+    lead = next_word[1] if next_word else ""  # what follows a page-final mark across the page break
 
     def shown(match: re.Match[str]) -> str:
-        before, after = composed[match.start() - 1], composed[match.end()]
+        before, after = composed[match.start() - 1], composed[match.end()] if match.end() < len(composed) else lead
         if before.isalpha() and after.islower():
             return ""
-        return "-" + match[0][1:] if before.isalpha() and after.isalpha() else match[0]
+        return "-" if before.isalpha() and after.isalpha() else match[0]
 
     return _SOFT_BREAK.sub(shown, composed).translate(_UNQUOTABLE)
 
 
 def render_pages(pages: Sequence[str]) -> str:
     """Return the page file of the page texts: `=== page <n> ===` on its own line before each readable page text."""
-    return "".join(f"=== page {n} ===\n{_readable(text)}\n" for n, text in enumerate(pages, start=1))
+    followers = [*pages[1:], ""]
+    return "".join(f"=== page {n} ===\n{_readable(text, followers[n - 1])}\n" for n, text in enumerate(pages, start=1))
 
 
 def table_cell(value: object) -> str:
