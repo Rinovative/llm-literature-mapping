@@ -11,6 +11,8 @@ Responsibilities:
     only for a bibliographic field of a work with a bibliography, a binding of both kinds' fields refused, and a work
     checked on page texts, as the store wrote it before page images were evidence, written back through the store
     byte for byte) and that audit entries need not resolve
+  - Check a classification's `method_short` locator: refused without its name, required beside a checked name, not
+    beside a legacy unchecked one
   - Check that no model coerces types, accepts unknown fields or holds a non-finite number
   - Check the title-page bibliography: author names (display, the label grammar's characters and blanks refused), a
     consistent published version and another version without title and year locators, and the refusal of authors in
@@ -476,6 +478,17 @@ def test_a_check_on_page_images_binds_one_or_two_ascending_distinct_pages(pages:
         schema.Check.model_validate(data)
 
 
+def test_a_method_short_locator_stands_beside_its_name_and_beside_every_checked_one() -> None:
+    located = {"core": True, "method_short": "GNS", "method_short_locator": locator_data("verified", page=1, place="Abstract", quote="the GNS model")}
+    checked = {"checks": [check_data("classification")]}
+    assert schema.Work.model_validate(work_data() | checked | {"classification": located}).classification.method_short_locator is not None
+    assert schema.Work.model_validate(work_data() | {"classification": {"core": True, "method_short": "GNS"}})  # legacy, unchecked
+    with pytest.raises(ValidationError, match="needs its method_short"):
+        schema.Classification.model_validate(located | {"method_short": None})
+    with pytest.raises(ValidationError, match=r"classification\.method_short_locator\n.*needs its locator"):
+        schema.Work.model_validate(work_data() | checked | {"classification": {"core": True, "method_short": "GNS"}})
+
+
 @pytest.mark.parametrize(
     ("kind", "make", "field", "valid"),
     [
@@ -548,8 +561,10 @@ classification:
   tier: null
   core: true
   area: null
+  contribution: null
   method: null
   method_short: null
+  method_short_locator: null
   method_tags: []
   cluster: null
   also_clusters: []

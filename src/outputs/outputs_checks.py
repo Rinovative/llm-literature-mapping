@@ -9,6 +9,9 @@ Responsibilities:
     the one rule by which an output shows a work's title unmarked and lists it in its build summary, and how it is
     verified (`bibliography_state`: by agent on the page images, by code on the page texts, or not), the three states an
     output shows, a title verified by agent with the one wording of every output (`AGENT_MARKERS`)
+  - Name the one label every output shows for a work whose classification bundle is not checked
+    (`CLASSIFICATION_LABELS`, decided by `checked` at the path `classification`), and why for each such work
+    (`unchecked_classifications`), which the build summaries list beside the bibliographies
 
 Design principles:
   - The page texts are read through the one route `extraction_inputs.pdf_pages`, so the binding belongs to the filed
@@ -43,6 +46,8 @@ from src.project import project_schema as schema
 from src.project import project_store as store
 
 AGENT_MARKERS: Mapping[str, str] = MappingProxyType({"de": " [vom Agenten geprüft]", "en": " [verified by agent]"})  # after a title verified by agent
+# the label of a work whose classification is not checked (`checked` at `classification`), outside every classification value
+CLASSIFICATION_LABELS: Mapping[str, str] = MappingProxyType({"de": "Einordnung ungeprüft", "en": "Classification unchecked"})
 _WORK_LINK = "work_links["
 _SETUP = "product.setup"
 _NO_WORKS: Mapping[str, schema.Work] = MappingProxyType({})
@@ -128,6 +133,14 @@ def bibliography_problems(bindings: Mapping[str, schema.EvidenceBinding], unboun
     """
     problems = ((key, unbound.get(key) or bibliography_problem(bindings, work)) for key, work in project.works.items())
     return MappingProxyType({key: problem for key, problem in problems if problem is not None})
+
+
+def unchecked_classifications(
+    bindings: Mapping[str, schema.EvidenceBinding], unbound: Mapping[str, str], project: store.Project
+) -> Mapping[str, str]:
+    """Return why the classification is not checked, by key of each such work in project order (the results of one `current_bindings`)."""
+    unchecked = (key for key, work in project.works.items() if not checked(bindings, work, "classification"))
+    return MappingProxyType({key: unbound.get(key, "missing or stale check of classification") for key in unchecked})
 
 
 def cited_work(owner: schema.Work | schema.Resource, path: str, works: Mapping[str, schema.Work]) -> str | None:

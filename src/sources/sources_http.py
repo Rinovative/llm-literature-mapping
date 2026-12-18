@@ -51,7 +51,8 @@ HOSTS = frozenset({"api.openalex.org", "api.crossref.org"})
 USER_AGENT = "llm-literature-mapping"
 KEY_VARIABLE = "OPENALEX_API_KEY"
 _KEY_HOST = "api.openalex.org"
-_PARAMS = frozenset({"search", "per_page", "select", "filter", "cursor", "sort"})  # what a caller may pass; the client adds the key
+# the parameters a caller passes; the client adds the key
+_PARAMS = frozenset({"search", "per_page", "select", "filter", "cursor", "sort", "query.bibliographic", "rows"})
 _MIN_INTERVAL = 0.1  # seconds between two requests: at most 10 per second
 _RETRIES = 3
 _BACKOFF = 1.0  # seconds before the first retry, doubled for every further one
@@ -136,7 +137,7 @@ def request_url(host: str, path: str, params: Mapping[str, str] | None = None) -
     Raises
     ------
     ValueError
-        If the host is not one of the two or a parameter is not one of the six of `JsonClient.get`.
+        If the host is not one of the two or a parameter is not one of the eight of `JsonClient.get`.
 
     """
     if host not in HOSTS:
@@ -187,7 +188,7 @@ class JsonClient:
         Raises
         ------
         ValueError
-            If the host is not one of the two, a parameter is not one of the six, or a cache file does not record this URL
+            If the host is not one of the two, a parameter is not one of the eight, or a cache file does not record this URL
             with a valid answer.
         FileNotFoundError
             If the cache folder is missing.

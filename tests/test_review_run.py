@@ -19,7 +19,8 @@ Responsibilities:
     refused before anything moves
   - Check a failed call then success, a refused answer moved aside and retried with its reason, also after a restart,
     a project that stops loading during a call stopping the start, exhausted attempts in one group while the other
-    finishes, a timeout, a codex call without final message and one whose message cannot be read, and SIGTERM between a
+    finishes (the stopped group's works named as classification pending only where its manifest offers the item or
+    leaves the work out of scope), a timeout, a codex call without final message and one whose message cannot be read, and SIGTERM between a
     launch and its registration, while a timed-out call is killed and while calls run (every call killed and recorded,
     no answer); a launch that fails while a SIGTERM is noted (the signal's exit chained from the failure, its message
     on stderr, the registered call killed and recorded); a SIGTERM noted while a call's evidence is written (one
@@ -35,8 +36,15 @@ Responsibilities:
     applies them all, `identification_proposals.yaml` and `report.md` (exact sums, unknown and partial figures), an
     identity reject the checker confirms in either pass (no proposal, an accepted item named with its reason in the
     outcome and in both reports, in the metadata pass the work's version unresolved with its reasons, a restart that
-    makes no call and an apply that replaces no record and writes no check), `read_proposals` refusing a repeated work
-    and each malformed field, and that the script's three subcommands parse and delegate, `--items`, `--rescreen`,
+    makes no call and an apply that replaces no record and writes no check), the classification sections of a
+    statements run's report (each pending work with its state and reasons, each new value worker and checker agreed
+    on), `read_proposals` refusing a repeated work and each malformed field, the replay of the proposals (after an
+    apply of a mixed run without request, with the deciding models of the stage chain; a forged ref, value, owner or
+    `decided`, a damaged upstream record and an outcome record that binds no files or another owner digest than the
+    stages that decided, the export matching it, refused; a work changed since its review replayed from its chain alone
+    as not replayed on it, as is one whose PDF was removed or cannot be read or whose page texts the cache refuses, the
+    removed one then reported stale by the identification, which takes the work's usual route; a missing cache folder
+    refused), and that the script's three subcommands parse and delegate, `--items`, `--rescreen`,
     `--rescreen-all` (the two refused together) and `--search-run` included, `--group-size` left to the pass's default
   - Check the metadata pass: a group without items finishes without a call, a work not identified gets its proposal
     while its metadata stays unresolved and a fresh run admits it once identified, an unchanged restart makes no call,
@@ -117,6 +125,8 @@ from src.review import review_apply, review_run
 from src.review import review_manifest as manifest
 from src.review import review_model as model
 from src.review import review_stages as stages
+from src.sources import sources_http
+from src.sources import sources_identify as identify
 from src.sources import sources_search as search
 
 MODELS = {
@@ -424,8 +434,10 @@ def test_the_proposals_and_report_list_one_accepted_identity_unit(finished: tupl
     root, _, result = finished
     outcome = model.GroupOutcome.model_validate(store.read_yaml(root.run / "g001" / "outcome.yaml"))
     proposals = store.read_yaml(result.proposals)
-    entry = {"work": EPSILON, **IDENTITY, "group": "g001", "ref": outcome.identity[0].ref}
-    assert proposals == {"run": "run-1", "proposals": [entry]}
+    record = model.StageRecord.model_validate_json((root.run / "g001" / "outcome.record.json").read_bytes())
+    entry = {"work": EPSILON, "group": "g001", "ref": outcome.identity[0].ref, "owner": record.owners[f"works/{EPSILON}.yaml"]}
+    entry |= {"binding": record.bindings[EPSILON].model_dump(mode="json"), "decided": "worker claude-test-worker, checker gpt-test-checker"}
+    assert proposals == {"run": "run-1", "proposals": [entry | {"proposal": IDENTITY, "identity": None}]}
     report = result.report.read_text(encoding="utf-8")
     units = re.search(r"## Units by terminal state.*?\n\n(.*?)\n\n", report, re.DOTALL)
     assert units is not None
@@ -452,7 +464,10 @@ def test_an_identity_reject_the_checker_confirms_gives_no_proposal_and_both_repo
     report = result.report.read_text(encoding="utf-8")
     assert "| total | 1 | 0 | 0 | 1 | 0 |" in report  # the reject counts as accepted, not as an identity proposal
     versions = f"\n## Bibliographic versions\n\n- {EPSILON}: unverified; not identified\n" if items == "metadata" else ""  # the work's line only
-    assert report.endswith(f"## Accepted identity rejects (no proposal)\n\n- g001 {EPSILON}: rejected: {reason}\n{versions}")
+    pending = f"\n## Classification pending (not accepted, or the work out of scope)\n\n- {EPSILON}: unresolved; not identified\n"
+    agreed = "\n## New vocabulary values worker and checker agreed (apply adds them)\n\nnone\n"
+    classifications = pending + agreed if items == "statements" else ""  # its classification pending: the work is out of scope
+    assert report.endswith(f"## Accepted identity rejects (no proposal)\n\n- g001 {EPSILON}: rejected: {reason}\n{versions}{classifications}")
     restarted = fresh.fake()
     resumed = fresh.start(restarted, works=[EPSILON], items=items)
     assert (resumed.stopped, restarted.calls, result.report.read_text(encoding="utf-8")) == ({}, [], report)
@@ -463,17 +478,129 @@ def test_an_identity_reject_the_checker_confirms_gives_no_proposal_and_both_repo
     assert (applied.replaced, [group.checks_written for group in applied.groups]) == ([], [[]])  # no record replaced, no check written
 
 
+def test_the_report_names_each_pending_classification_and_each_agreed_new_value(fresh: Root) -> None:
+    store.write_record(fresh.project / "taxonomy" / "methods.yaml", [schema.VocabularyEntry(name="Contact models", description="contacts")])
+    value = {"tier": None, "cluster": None, "also_clusters": [], "method_tags": [], "area": None, "contribution": "component", "core": True}
+    value |= {"method": "Lattice flows", "method_short": None, "new": {"method": "lattice models of grain flow"}}
+    classification = {"item": manifest.CLASSIFICATION, "action": "correct", "value": value}
+    answer = yaml.safe_dump({"candidates": {BETA: [*WORKER[BETA], classification]}}, sort_keys=False)
+    result = fresh.start(
+        fresh.fake(lambda _group, stage, _index: {"message": answer} if stage == "worker" else {}), works=[BETA, GAMMA], reclassify=True
+    )
+    report = result.report.read_text(encoding="utf-8")
+    assert result.stopped == {}
+    assert f"## Classification pending (not accepted, or the work out of scope)\n\n- {GAMMA}: unresolved; no PDF\n" in report
+    assert (
+        f"## New vocabulary values worker and checker agreed (apply adds them)\n\n- {BETA}: method 'Lattice flows': lattice models of grain flow\n"
+        in report
+    )
+
+
 def test_read_proposals_reads_what_the_run_wrote_and_refuses_a_repeated_work(
     finished: tuple[Root, Fake, review_run.RunResult], tmp_path: Path
 ) -> None:
     written = finished[2].proposals
-    assert review_run.read_proposals(written) == {EPSILON: model.IdentityValue(**IDENTITY)}
     data = store.read_yaml(written)
     assert isinstance(data, dict)
+    assert review_run.read_proposals(written) == {EPSILON: review_run.Proposal.model_validate(data["proposals"][0])}
     repeated = tmp_path / "repeated.yaml"
     repeated.write_text(yaml.safe_dump({**data, "proposals": data["proposals"] * 2}), encoding="utf-8")
     with pytest.raises(ValueError, match=rf"work keys repeated: \['{EPSILON}'\]"):
         review_run.read_proposals(repeated)
+
+
+def test_a_mixed_run_applied_first_replays_its_proposal_without_any_request(at: Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_network(url: str) -> tuple[int, bytes]:
+        msg = f"a replay or apply requested {url}"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(sources_http, "fetch", no_network)
+    applied = review_apply.apply(at.project, at.run, at.cache)  # BETA's accepted items written, EPSILON's identity left alone
+    assert applied.replaced
+    replayed = review_run.accepted(at.run / review_run.PROPOSALS, at.project, at.cache)
+    owner = hashlib.sha256((at.project / "works" / f"{EPSILON}.yaml").read_bytes()).hexdigest()
+    assert {key: (entry.proposal, entry.identity, entry.owner, entry.run, entry.decided, entry.replayed) for key, entry in replayed.items()} == {
+        EPSILON: (IDENTITY, None, owner, "run-1", "worker claude-test-worker, checker gpt-test-checker", True)
+    }
+
+
+def _damage(path: Path) -> None:
+    path.write_bytes(path.read_bytes() + b"\n")
+
+
+def _outcome_record(root: Root, change: Callable[[dict[str, Any]], object]) -> None:
+    """Change g001's outcome record, the last of its chain, which no later record binds."""
+    path = root.run / "g001" / "outcome.record.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    change(record)
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def _forged_owner(data: dict[str, Any], root: Root) -> None:
+    """Give the outcome record and the export another owner digest of EPSILON, as an edit after the review would."""
+    _outcome_record(root, lambda record: record["owners"].update({f"works/{EPSILON}.yaml": "0" * 64}))
+    data["proposals"][0].update(owner="0" * 64)
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        (lambda data, _root: data["proposals"][0].update(ref="f" * 64), "its stage chain does not decide the identity unit"),
+        (lambda data, _root: data["proposals"][0]["proposal"].update(title="A forged title"), "it differs from the unit its group's stage chain"),
+        (lambda data, _root: data["proposals"][0].update(owner="0" * 64), "it differs from the unit its group's stage chain"),
+        (lambda data, _root: data["proposals"][0].update(decided="worker m0, checker m0"), "it differs from the unit its group's stage chain"),
+        (lambda _data, root: _damage(root.run / "g001" / "checker.record.json"), "does not bind the record before it"),
+        (lambda _data, root: _outcome_record(root, lambda record: record.update(files={})), "does not bind the record before it and its files"),
+        (_forged_owner, "do not agree on the owner record"),
+    ],
+    ids=["forged-ref", "forged-value", "forged-owner", "forged-decided", "damaged-upstream-record", "outcome-without-files", "outcome-owner"],
+)
+def test_a_forged_export_or_a_damaged_chain_is_refused_by_the_replay(at: Root, change: Callable[[dict[str, Any], Root], None], refusal: str) -> None:
+    data = store.read_yaml(at.run / review_run.PROPOSALS)
+    assert isinstance(data, dict)
+    change(data, at)
+    (at.run / review_run.PROPOSALS).write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=refusal):
+        review_run.accepted(at.run / review_run.PROPOSALS, at.project, at.cache)
+
+
+def test_a_work_changed_since_its_review_is_replayed_from_its_chain_alone(at: Root) -> None:
+    _retitle_record(at.project, EPSILON)  # its record is no longer the one the proposal was decided on
+    (entry,) = review_run.accepted(at.run / review_run.PROPOSALS, at.project, at.cache).values()
+    assert (entry.proposal, entry.replayed) == (IDENTITY, False)  # the identification reports it consumed or stale
+
+
+@pytest.mark.parametrize("loss", ["removed-pdf", "unreadable-pdf", "refused-page-texts"])
+def test_a_work_whose_current_pdf_or_page_texts_are_unavailable_is_replayed_as_stale(at: Root, loss: str) -> None:
+    pdf = at.project / "pdfs" / f"{EPSILON}.pdf"
+    cached = at.cache / f"{hashlib.sha256(pdf.read_bytes()).hexdigest()}.json"
+    if loss == "removed-pdf":
+        pdf.unlink()
+    elif loss == "unreadable-pdf":  # no cached page texts for its fake bytes, so PDFium has to read them
+        cached.unlink()
+    else:
+        cached.write_text("{}\n", encoding="utf-8")
+    replayed = review_run.accepted(at.run / review_run.PROPOSALS, at.project, at.cache)
+    assert (replayed[EPSILON].proposal, replayed[EPSILON].replayed) == (IDENTITY, False)  # its chain holds: stale, never raised
+    if loss == "removed-pdf":  # the identification reports it stale and takes the work's usual route, a title search without rows
+        (at.path / "identify").mkdir()
+        (result,) = identify.identify_works(
+            at.project, at.path / "identify", keys=[EPSILON], proposals=replayed, env={}, transport=lambda _url: (200, b'{"results": []}')
+        ).works
+        assert (result.route, result.found, result.pdf and result.pdf.status) == ("title_search", None, "missing")
+        assert result.proposal.startswith(f"proposal {replayed[EPSILON].ref} stale, not applied: ")
+
+
+def test_a_replay_without_its_page_text_cache_folder_is_refused(at: Root) -> None:
+    with pytest.raises(FileNotFoundError, match="does not exist"):  # the caller's error, not page texts a work lost
+        review_run.accepted(at.run / review_run.PROPOSALS, at.project, at.path / "no-cache")
+
+
+def _retitle_record(project: Path, key: str) -> None:
+    """Change the record's title, which the identity item's frozen input shows."""
+    path = project / "works" / f"{key}.yaml"
+    work = schema.Work.model_validate(store.read_yaml(path))
+    store.write_record(path, work.model_copy(update={"metadata": work.metadata.model_copy(update={"title": "Another title"})}))
 
 
 @pytest.mark.parametrize(("field", "value"), [("work", ""), ("group", "apply"), ("ref", "bogus")])
@@ -727,7 +854,24 @@ def test_exhausted_attempts_stop_one_group_and_the_other_finishes(fresh: Root) -
     assert fake.stages().count(("g001", "worker")) == 2
     assert not (fresh.run / "g001" / "worker.answer.yaml").exists()
     assert (fresh.run / "g002" / "outcome.record.json").is_file()
-    assert "## Stopped groups\n\n- g001: worker: exited with status 3" in result.report.read_text(encoding="utf-8")
+    report = result.report.read_text(encoding="utf-8")
+    assert "## Stopped groups\n\n- g001: worker: exited with status 3" in report
+    stopped = f"- {GAMMA}: undecided, group g001 stopped: worker: exited with status 3"  # its manifest leaves it out of scope
+    assert _pending(report) == [f"- {EPSILON}: unresolved; not identified", stopped]
+
+
+def _pending(report: str) -> list[str]:
+    """Return the lines of a report's section of pending classifications."""
+    return report.split("## Classification pending (not accepted, or the work out of scope)\n\n", 1)[1].split("\n\n", 1)[0].splitlines()
+
+
+@pytest.mark.parametrize("reclassify", [False, True], ids=["checked-left-out", "reclassified"])
+def test_a_stopped_group_names_a_work_in_scope_only_when_its_manifest_offers_the_classification(fresh: Root, *, reclassify: bool) -> None:
+    """BETA's classification is current: the default run's manifest leaves its item out, a reclassification offers it."""
+    result = fresh.start(fresh.fake(lambda _group, _stage, _index: {"exit": 3}), works=[BETA], reclassify=reclassify)
+    assert result.stopped == {"g001": "worker: exited with status 3"}
+    named = [f"- {BETA}: undecided, group g001 stopped: worker: exited with status 3"] if reclassify else ["none"]
+    assert _pending(result.report.read_text(encoding="utf-8")) == named
 
 
 def test_a_call_beyond_its_time_limit_is_killed_and_fails(fresh: Root) -> None:
@@ -1741,6 +1885,14 @@ def test_a_screening_resume_drives_its_frozen_plan_without_a_live_selection(scre
     assert "## Awaiting an abstract (no unit, no call)\n\n- W3: Title W3\n" in result.report.read_text(encoding="utf-8")
 
 
+def test_a_screening_group_reads_only_its_own_candidate_files(screening: Root) -> None:
+    failing = screening.fake(lambda _group, _stage, _index: {"exit": 1})
+    screening.start(failing, items="screening", rescreen=["W1"], attempts=1)
+    (screening.project / "candidates" / "W11.yaml").write_text("id: [unclosed", encoding="utf-8")  # no group's candidate
+    fake = screening.fake(_screener(screening))
+    assert (screening.start(fake, items="screening", rescreen=["W1"]).stopped, fake.stages()) == ({}, [("g001", "worker"), ("g001", "checker")])
+
+
 def _exclude(project: Path) -> None:
     store.write_record(
         project / "candidates" / "exclusions.yaml",
@@ -1759,7 +1911,7 @@ def _decided(run: str, criteria: str | None = None) -> Callable[[Path], None]:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        pytest.param(lambda project: (project / "candidates" / "W2.yaml").unlink(), "no candidates of the ledger", id="missing"),
+        pytest.param(lambda project: (project / "candidates" / "W2.yaml").unlink(), "candidates/W2.yaml: no candidate file", id="missing"),
         pytest.param(lambda project: _rewrite_candidate(project, "W2", abstract="A survey."), "differs from the manifests", id="abstract"),
         pytest.param(lambda project: _settings(project, CRITERIA[:1]), "differs from the manifests", id="criteria"),
         pytest.param(_exclude, "W2: excluded by the owner since", id="owner-exclusion"),
@@ -1925,14 +2077,16 @@ def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pyte
     assert script.main(["run", *places, "--cache", "C", "--items", "metadata"]) == 0
     assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen", "W2", "W1"]) == 0
     assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--search-run", "q1"]) == 0
+    assert script.main(["run", *places, "--cache", "C", "--items", "statements", "--reclassify"]) == 0
     with pytest.raises(SystemExit):  # the two selections exclude each other
         script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--rescreen", "W1"])
     paths = (Path("P"), Path("R"), Path("C"))
     models = {**review_run.DEFAULT_MODELS, "checker": model.ModelConfig(model="gpt-x", effort="low")}
     options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models, "items": "statements"}
-    options |= {"rescreen": False, "search_run": None}
+    options |= {"rescreen": False, "search_run": None, "reclassify": False}
     metadata = options | {"works": None, "group_size": None, "models": review_run.DEFAULT_MODELS, "items": "metadata"}  # the pass's default
     named = metadata | {"items": "screening", "rescreen": ["W2", "W1"]}
     every = metadata | {"items": "screening", "rescreen": True, "search_run": "q1"}
     calls = [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {}), ("run", paths, metadata)]
-    assert seen == [*calls, ("run", paths, named), ("run", paths, every)]
+    again = metadata | {"items": "statements", "reclassify": True}
+    assert seen == [*calls, ("run", paths, named), ("run", paths, every), ("run", paths, again)]

@@ -10,6 +10,9 @@ Responsibilities:
   - Check that one load error names a stray file, a file name that is not the id, a DOI two files share (by both file
     names, also beside a wrong file name) and an exclusion of no candidate, checks the valid exclusion rows beside an
     invalid one, and refuses an exclusion file that is no list with one violation
+  - Check that `load_files` reads the named files alone (no ledger-wide rule, no other file) and lists the violations of
+    an invalid, a misnamed and a missing one, and refuses an id that is no OpenAlex id (`../W1` beside a valid `W1.yaml`
+    above the ledger) before a file is touched
   - Check the decisions, criteria digest and exclusions, and that every writer returns the ledger `load` reads after it
     (the given one when it writes nothing) without reading a ledger file; that `appended` composes exactly what
     `decide` writes without touching a file
@@ -208,6 +211,37 @@ def test_load_names_a_doi_shared_by_two_files_beside_a_wrong_file_name(tmp_path:
         "- candidates/W2.yaml: id 'W1' differs from the file name",
         "- candidates/W2.yaml: doi '10.1000/beta' is also the doi of candidates/W1.yaml",
     ]
+
+
+def test_load_files_reads_the_named_files_alone_and_names_every_violation(tmp_path: Path) -> None:
+    folder = tmp_path / "candidates"
+    folder.mkdir()
+    for name in ("W1", "W2"):
+        store.write_record(folder / f"{name}.yaml", candidate(name, "10.1/a"))  # a DOI two files share is no concern of `load_files`
+    store.write_record(folder / "W3.yaml", candidate("W4", None))
+    (folder / "W5.yaml").write_text("id: [unclosed", encoding="utf-8")
+    (folder / "exclusions.yaml").write_text("not: a list", encoding="utf-8")
+    assert dict(candidates.load_files(tmp_path, ["W2", "W1", "W2"])) == {"W2": candidate("W2", "10.1/a"), "W1": candidate("W1", "10.1/a")}
+    with pytest.raises(ValueError, match="Invalid candidate files") as caught:
+        candidates.load_files(tmp_path, ["W1", "W3", "W5", "W6"])
+    lines = str(caught.value).splitlines()[1:]
+    assert [line.split(":")[0] for line in lines] == ["- candidates/W3.yaml", "- candidates/W5.yaml", "- candidates/W6.yaml"]
+    assert lines[0].endswith("id 'W4' differs from the file name")
+    assert lines[2].endswith("no candidate file")
+
+
+def test_load_files_refuses_an_id_that_is_no_openalex_id_before_a_file_is_touched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "candidates").mkdir()
+    store.write_record(tmp_path / "W1.yaml", candidate("W1", None))  # `candidates/../W1.yaml`: a valid candidate above the ledger
+
+    def refuse(*_: object) -> NoReturn:
+        pytest.fail("a file was touched for an id that is no OpenAlex id")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(candidates.store, "read_yaml", refuse)
+        patch.setattr(Path, "is_file", refuse)
+        with pytest.raises(ValueError, match=r"candidate ids \['\.\./W1', '\.\./W2'\] do not match"):  # every invalid id named
+            candidates.load_files(tmp_path, ["../W1", "W1", "../W2"])
 
 
 def test_decide_keeps_decisions_per_criteria_version_and_current_picks_the_given_one(tmp_path: Path) -> None:

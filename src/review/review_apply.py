@@ -74,7 +74,8 @@ Notes:
   added or removed), `run.yaml` as the plan check read it, every target at its old sha256 and every staged payload and
   the report verified; the replacement writes those verified bytes.
   Paths: every target, staged file, the journal and the marker is reached by `lstat` per component without a symbolic
-  link and is a regular file; a target is spelled canonically (`works/` or `resources/` and one `.yaml` name), named
+  link and is a regular file; a target is spelled canonically (`works/` or `resources/` and one `.yaml` name, or a
+  vocabulary `taxonomy/areas.yaml` or `taxonomy/methods.yaml`, whose payload must load as its list of entries), named
   once and never a lock file's inode; apply checks every project and group file it hashes the same way before
   reading it, and the whole inventory of a group folder (its image readers' folders with their files) before its
   `verify_chain` opens any of it.
@@ -103,6 +104,17 @@ Notes:
   (`project_checks.bibliography_basis` against the binding of the page texts the chains used: evidenced by code,
   verified by agent, else unverified), so a failed image recheck that kept a current reading states it verified by agent
   after the attempt's reasons.
+  Classification: an accepted `classification` unit writes its bundle with its `method_short` locator
+  (`review_gate.materialize`, its audit naming the reason that decided) and its check, `confirmed`, `added` or
+  `corrected` by `review_gate.classification_outcome`; each value it marks `new` (admitted only with the agreement of
+  worker and checker, `review_stages`) is appended to its vocabulary, a name two units define with other
+  descriptions refusing the run before anything is staged (one description stays one entry), the composed project
+  validated with it, the file replaced with the records and the entry listed in the report. A declined or refused
+  unit writes no value and withdraws only a stale check: one still current against the binding of the page texts the
+  chains used stays (a forced reclassification's). A record is staged only when a unit changed it, so a run that
+  changes nothing of a record leaves its file as it is. The manifests of a group are built in its plan's mode
+  (`RunPlan.reclassify`, as the stage replay builds them); without a plan without `reclassify`, else with it,
+  whichever its verified `manifest.yaml` holds.
   Not reviewed: the run's manifests' `not_reviewed` lines, a resource proposal naming no work of the project, and
   every other alternative of a resource that names no work and lies under no item path of a project work.
   Screening pass (its plan required, `review_model.ScreeningPlan`; a plan that selected no candidate applies as a
@@ -162,6 +174,7 @@ _OUTCOMES: Mapping[str, str] = MappingProxyType({"keep": "confirmed", "correct":
 _BIBLIOGRAPHIC = tuple(sorted(schema.BIBLIOGRAPHIC_PATHS))  # the checks a metadata unit writes or withdraws
 _IN_PROCESS = threading.Lock()
 _MANIFESTS = TypeAdapter(list[model.Manifest])
+_VOCABULARY = TypeAdapter(list[schema.VocabularyEntry])  # a staged `taxonomy/<vocabulary>.yaml`
 _CANDIDATE_FILE = re.compile(r"W[0-9]+\.yaml")  # a screening journal's one target name: `candidates/<OpenAlex id>.yaml`
 
 type _Owner = schema.Work | schema.Resource
@@ -201,6 +214,7 @@ class ApplyReport(_Strict):
     groups: list[GroupReport]
     replaced: list[str]
     not_reviewed: list[str]
+    vocabulary: list[str] = []  # the entries accepted classifications added to the project's vocabularies (`<file>: <name>`)
 
     def markdown(self) -> str:
         """Return the report as Markdown, the units of each group by terminal state."""
@@ -221,6 +235,7 @@ class ApplyReport(_Strict):
             listed("### Checks written", group.checks_written)
             listed("### Checks withdrawn", group.checks_withdrawn)
         listed("## Records replaced", self.replaced)
+        listed("## Vocabulary entries added", self.vocabulary)
         listed("## Alternatives not reviewed", self.not_reviewed)
         return "\n".join(lines)
 
@@ -269,6 +284,7 @@ class _Run:
     items: model.ItemMode  # the one pass every stage record and the plan name
     plan: str | None  # sha256 of `run.yaml` as the plan check read it, None without plan
     screening: model.ScreeningPlan | None  # the selection a screening plan pinned
+    reclassify: bool | None  # the plan's classification mode, None without plan
 
 
 @dataclasses.dataclass(slots=True)
@@ -288,11 +304,19 @@ class _Composition:
     checks: dict[tuple[str, str], dict[str, tuple[str, schema.EvidenceBinding | schema.ImageBinding, model.ItemOutcome, str]]] = dataclasses.field(
         default_factory=dict
     )
+    vocabulary: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)  # new entries by vocabulary, name to description
+
+    def current(self, owner: tuple[str, str]) -> _Owner:
+        """Return the owner's record as composed so far, the loaded one while no unit changed it."""
+        kind, key = owner
+        if owner in self.records:
+            return self.records[owner]
+        return self.loaded.works[key] if kind == "work" else self.loaded.resources[key]
 
     def record(self, owner: tuple[str, str]) -> _Owner:
+        """Return the owner's record as composed so far, enlisting it for the run's writes: call it only for a change."""
         if owner not in self.records:
-            kind, key = owner
-            self.records[owner] = self.loaded.works[key] if kind == "work" else self.loaded.resources[key]
+            self.records[owner] = self.current(owner)
             self.audit[owner], self.checks[owner] = [], {}
         return self.records[owner]
 
@@ -471,8 +495,8 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pl
     if len(passes) > 1 or (items is not None and passes not in ([items], [])) or (items is None and passes == ["screening"]):
         msg = f"the stage records of run {run} review {passes}, its plan {items}; a run reviews one pass, a screening run with its plan"
         raise ValueError(msg)
-    pinned = None if plan is None else plan.screening
-    state = _Run(snapshot, loaded, outcomes, files, records, items or passes[0], seen[model.PLAN], pinned)
+    pinned, reclassify = (None, None) if plan is None else (plan.screening, plan.reclassify)
+    state = _Run(snapshot, loaded, outcomes, files, records, items or passes[0], seen[model.PLAN], pinned, reclassify)
     _unchanged(project, run, locks, state)
     return state
 
@@ -600,6 +624,7 @@ def _accept(composition: _Composition, group: str, item: model.Item, outcome: mo
             layouts=composition.layouts,
             run=composition.run,
             decided_by=_decider(outcome),
+            reason="; ".join(outcome.reasons),
             new_id=new_id,
         )
     except ValueError as error:
@@ -612,6 +637,15 @@ def _accept(composition: _Composition, group: str, item: model.Item, outcome: mo
     composition.audit[owner] += entries
     if item.kind == "metadata":  # the four fields, each confirmed when its exact JSON value stayed, else corrected
         _bibliographic(composition, group, new, outcome, outcome.binding)
+    elif isinstance(new, schema.Work) and isinstance(record, schema.Work) and item.kind == "classification":
+        before, after = record.classification, new.classification
+        decided = review_gate.classification_outcome(before.model_dump(mode="json"), after.model_dump(mode="json"))
+        composition.checks[owner][item.path] = (decided, outcome.binding, outcome, group)
+        for field, description in model.ClassificationValue.model_validate(candidate.value).new.items():  # agreed new entries
+            name, listed = str(getattr(after, field)), composition.vocabulary.setdefault(f"{field}s", {})
+            if (first := listed.setdefault(name, description)) != description:
+                msg = f"{group} {outcome.work} {outcome.item}: new {field} {name!r} is defined otherwise in the run: {first!r}, {description!r}"
+                raise ValueError(msg)
     elif candidate.action in _OUTCOMES:
         composition.checks[owner][f"{item.path}[{new_id}]" if new_id else item.path] = (_OUTCOMES[candidate.action], outcome.binding, outcome, group)
     composition.records[owner] = new
@@ -621,17 +655,22 @@ def _withdraw(composition: _Composition, owner: tuple[str, str], paths: Collecti
     """Withdraw the checks of the paths of a declined, refused or unresolved unit, each with a `check_withdrawn` entry; return their report lines.
 
     After a failed image recheck (the outcome bound to page images) a check on page images still current against the
-    binding of the work's PDF stays, which keeps the bibliography verified by agent (module notes, metadata pass).
+    binding of the work's PDF stays, which keeps the bibliography verified by agent (module notes, metadata pass); a
+    classification check still current against it stays (a forced reclassification's). The record is enlisted only
+    when a check goes.
     """
-    record = composition.record(owner)
-    binding = composition.bindings.get(outcome.work) if isinstance(outcome.binding, schema.ImageBinding) else None  # else none stays
+    record, binding = composition.current(owner), composition.bindings.get(outcome.work)
+    images = isinstance(outcome.binding, schema.ImageBinding)
     kept = {
-        check.field for check in record.checks if isinstance(check.evidence, schema.ImageBinding) and checks.is_checked(record, check.field, binding)
+        check.field
+        for check in record.checks
+        if (check.field == review_manifest.CLASSIFICATION or (images and isinstance(check.evidence, schema.ImageBinding)))
+        and checks.is_checked(record, check.field, binding)
     }
     removed = [check for check in record.checks if check.field in paths and check.field not in kept]
     if not removed:
         return []
-    data = record.model_dump(mode="json")
+    data = composition.record(owner).model_dump(mode="json")
     data["checks"] = [entry for entry in data["checks"] if entry["field"] not in paths or entry["field"] in kept]
     composition.records[owner] = type(record).model_validate(data)
     reason = f"{outcome.state} by the review of {outcome.item}" + "".join(f"; {entry}" for entry in outcome.reasons)
@@ -666,13 +705,13 @@ def _endpoint_problems(project: store.Project) -> set[tuple[str, str]]:
     }
 
 
-def _validated(loaded: store.Project, finals: Mapping[tuple[str, str], _Owner]) -> None:
-    """Refuse a composed project the store's cross-file checks or the endpoint ownership rule refuse (new problems only)."""
+def _validated(loaded: store.Project, finals: Mapping[tuple[str, str], _Owner], taxonomy: store.Taxonomy) -> None:
+    """Refuse a composed project and taxonomy the store's cross-file checks or the endpoint ownership rule refuse (new problems only)."""
     works = dict(loaded.works) | {key: record for (kind, key), record in finals.items() if kind == "work" and isinstance(record, schema.Work)}
     resources = dict(loaded.resources) | {key: record for (kind, key), record in finals.items() if isinstance(record, schema.Resource)}
-    store.validate_records(loaded.settings, loaded.taxonomy, works, resources)
+    store.validate_records(loaded.settings, taxonomy, works, resources)
     composed = store.Project(
-        loaded.settings, loaded.taxonomy, MappingProxyType(dict(sorted(works.items()))), MappingProxyType(dict(sorted(resources.items())))
+        loaded.settings, taxonomy, MappingProxyType(dict(sorted(works.items()))), MappingProxyType(dict(sorted(resources.items())))
     )
     new = sorted(_endpoint_problems(composed) - _endpoint_problems(loaded))
     if new:
@@ -738,10 +777,7 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
         return state, *_screen(project, run.name, state, state.screening)
     loaded = state.loaded
     texts = _texts(project, loaded, state.records, cache)
-    manifests = {
-        group: {key: review_manifest.build_manifest(loaded, key, texts.get(key), state.items) for key in found.keys}
-        for group, found in state.outcomes.items()
-    }
+    manifests = {group: _group_manifests(loaded, found.keys, texts, state, state.files[group]) for group, found in state.outcomes.items()}
     units = [
         (group, _item_of(loaded, manifests[group][entry.work], entry), entry)
         for group, outcome in state.outcomes.items()
@@ -765,18 +801,40 @@ def _compose(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pla
         excluded = [entry for entry in outcome.items if entry.state == "unresolved" and state.items == "metadata"]
         withdrawn[group] += [line for entry in excluded for line in _withdraw(composition, ("work", entry.work), _BIBLIOGRAPHIC, entry, "gate")]
     finals = {owner: _final(composition, owner) for owner in composition.records}
-    _validated(loaded, finals)
-    files: dict[str, tuple[str, str]] = {}
+    added = {
+        name: [schema.VocabularyEntry(name=entry, description=text) for entry, text in found.items()]
+        for name, found in composition.vocabulary.items()
+    }
+    taxonomy = dataclasses.replace(loaded.taxonomy, **{name: (*getattr(loaded.taxonomy, name), *entries) for name, entries in added.items()})
+    _validated(loaded, finals, taxonomy)
+    files: dict[str, tuple[str, str]] = {
+        f"taxonomy/{name}.yaml": (state.snapshot[f"taxonomy/{name}.yaml"], store.dump_record(getattr(taxonomy, name))) for name in added
+    }
     for owner, final in finals.items():
         path, text = _owner_path(*owner), store.dump_record(final)
         if _digest(text.encode("utf-8")) != state.snapshot[path]:
             files[path] = (state.snapshot[path], text)
     versions: dict[str, str] | None = None
-    if state.items == "metadata":  # each unit composed its work's record, whose state its version line states (module notes)
-        versions = {key: _stated(final, bindings.get(key)) for (_, key), final in finals.items() if isinstance(final, schema.Work)}
+    if state.items == "metadata":  # each work's composed record (the loaded one where no unit changed it), whose state its version line states
+        works = {key: loaded.works[key] for outcome in state.outcomes.values() for key in outcome.keys}
+        works |= {key: final for (_, key), final in finals.items() if isinstance(final, schema.Work)}
+        versions = {key: _stated(work, bindings.get(key)) for key, work in works.items()}
     reports = [_group_report(group, outcome, composition, withdrawn[group], versions) for group, outcome in state.outcomes.items()]
     not_reviewed = _not_reviewed(loaded, [manifest for found in manifests.values() for manifest in found.values()])
-    return state, files, ApplyReport(run=run.name, groups=reports, replaced=sorted(files), not_reviewed=not_reviewed)
+    vocabulary = [f"taxonomy/{name}.yaml: {entry.name}" for name, entries in added.items() for entry in entries]
+    return state, files, ApplyReport(run=run.name, groups=reports, replaced=sorted(files), not_reviewed=not_reviewed, vocabulary=vocabulary)
+
+
+def _group_manifests(
+    loaded: store.Project, keys: Sequence[str], texts: _Texts, state: _Run, files: Mapping[str, str]
+) -> dict[str, model.WorkManifest]:
+    """Return a verified group's manifests as its `manifest.yaml` holds them, built in the plan's classification mode (module notes)."""
+    for reclassify in (False, True) if state.reclassify is None else (state.reclassify,):
+        built = {key: review_manifest.build_manifest(loaded, key, texts.get(key), state.items, reclassify=reclassify) for key in keys}
+        if _digest(store.dump_record(list(built.values())).encode("utf-8")) == files.get("manifest.yaml"):
+            return built
+    msg = f"the manifests of works {list(keys)} are not those of the verified chain"
+    raise ValueError(msg)
 
 
 def _screen(project: Path, run: str, state: _Run, pinned: model.ScreeningPlan) -> tuple[dict[str, tuple[str, str]], ApplyReport]:
@@ -837,7 +895,8 @@ def _target(project: Path, path: str, locks: _Locks, *, screening: bool) -> None
     if screening:
         named = len(parts) == 2 and parts[0] == candidates.FOLDER and _CANDIDATE_FILE.fullmatch(parts[1]) is not None  # noqa: PLR2004 - folder and file
     else:
-        named = len(parts) == 2 and parts[0] in _RECORDS and parts[1].endswith(".yaml") and not parts[1].startswith(".")  # noqa: PLR2004 - folder and file
+        vocabulary = parts[:1] == ("taxonomy",) and parts[1:] in [(f"{name}.yaml",) for name in store.VOCABULARIES]
+        named = vocabulary or (len(parts) == 2 and parts[0] in _RECORDS and parts[1].endswith(".yaml") and not parts[1].startswith("."))  # noqa: PLR2004 - folder and file
     if not named or PurePosixPath(path).as_posix() != path:
         msg = f"journal target {path!r} is no record file inside the project folder {project}"
         raise ValueError(msg)
@@ -933,11 +992,16 @@ def _preflight(project: Path, run: Path, journal: _Journal, locks: _Locks, *, st
         folder, name = PurePosixPath(entry.path).parts
         try:
             text = data.decode("utf-8")
-            record = (schema.Candidate if journal.screening else _RECORDS[folder]).model_validate(store.parse_yaml(text))  # the bytes verified above
+            parsed = store.parse_yaml(text)  # the bytes verified above
+            record = (
+                _VOCABULARY.validate_python(parsed)
+                if folder == "taxonomy"
+                else (schema.Candidate if journal.screening else _RECORDS[folder]).model_validate(parsed)
+            )
         except (ValueError, yaml.YAMLError) as error:  # invalid UTF-8 and a schema violation are ValueErrors
             msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: {error}; nothing was replaced"
             raise ValueError(msg) from error
-        if (record.id if isinstance(record, schema.Candidate) else record.key) != name.removesuffix(".yaml"):
+        if not isinstance(record, list) and (record.id if isinstance(record, schema.Candidate) else record.key) != name.removesuffix(".yaml"):
             msg = f"staged payload {entry.staged} does not load as the record of {entry.path}: another key"
             raise ValueError(msg)
         current = _digest((project / entry.path).read_bytes())
@@ -1106,7 +1170,7 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
     inputs.refuse_inside(project, run=run, cache=cache)
     project, run = project.resolve(), run.resolve()
     with _mutex(project, run) as locks:
-        leftovers = [path for name in (*_RECORDS, candidates.FOLDER) for path in (project / name).glob(TEMPORARY.format("*"))]
+        leftovers = [path for name in (*_RECORDS, candidates.FOLDER, "taxonomy") for path in (project / name).glob(TEMPORARY.format("*"))]
         if blocking := sorted(path.relative_to(project).as_posix() for path in [*project.glob(f"{common.locks.PENDING}*"), *leftovers]):
             msg = f"{', '.join(blocking)} exists in {project}: recover that run first"
             raise RuntimeError(msg)

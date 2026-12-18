@@ -19,6 +19,8 @@ Responsibilities:
     applied value with
   - Judge a screening candidate against its candidate's frozen abstract and criteria (module notes, screening), the
     one validator of a screening decision for every stage and the apply's replay
+  - Judge and apply a work's classification bundle (module notes, classification) and name its check outcome
+    (`classification_outcome`)
 
 Design principles:
   - Pure: the project and the page texts and page layouts by work key come in, nothing is read or written; a gated
@@ -37,7 +39,8 @@ Design principles:
 
 This module does NOT:
   - Build manifests, write checks, allocate final ids, compose several items or write records
-  - Check a proposed DOI: the identification's own gate and PDF check judge it on its next run
+  - Look up a proposed DOI, arXiv id or title: the identification does that on its next run and judges a hit by its PDF
+    check
 
 Notes:
   Screening: a candidate of a screening manifest is gated with the binding None, its value the canonical
@@ -46,12 +49,77 @@ Notes:
   that is no non-negative integer (a bool none either), a blank reason text or quote), include or exclude without a
   reason, a criterion index outside the manifest's criteria, a criterion cited twice, or a quote that does not stand
   literally (`str.find`, exact characters) in the frozen abstract. insufficient_evidence may give no reason.
+  Classification: a `classification` candidate is correct with the whole `review_model.ClassificationValue` or reject
+  with a reason, which refuses it (`rejected: <reason>`) and writes nothing. It is refused for a group without models
+  or whose worker and checker run the same model, a malformed bundle (a missing field, an unknown key, a value of
+  another type), a bundle `project_store.classification_problems` refuses (with the work's stored bundle and the
+  `new` marks with their descriptions), a `cited`, `premise`, `search` or `proposal` field, and quotes other than
+  exactly one accepted quote on the work's pages in which the normalized `method_short` stands as whole words (not
+  empty, no letter or digit right before or after it: `FNO` stands in `(FNO)`, `ontact` not in `contact`), or none
+  when it is null. The bundle is stored with that quote's locator as `method_short_locator` (null without
+  `method_short`), never one the candidate gives. Its audit is one `corrected` entry with the whole previous bundle,
+  only when the bundle changed and was not the empty bundle of an import, `corrected by the review of
+  classification` when a value changed, `evidence replaced by ...` when only the locator did
+  (`classification_outcome`, which apply's check outcome takes too: then `confirmed`), each followed by `: <reason>`
+  with the reason that decided (`materialize`).
   Quote destinations: a statement or setup takes its primary quote and any supporting ones; a cell with a positive code
   likewise into `matrix.locators` and `matrix.supporting`, a `?` or en-dash cell and an empty statement or cell kept
   take none but a `search`; an implementation's quotes go to `how`, its transfer takes exactly one `premise`; a relation
   takes exactly one `citing` quote and an optional `cited` quote on the target's pages; evidence takes one or more;
-  described_by and a resource-work link exactly one. An identity proposal takes exactly one quote starting on page 1,
-  and its proposed title must itself be accepted as a quote on page 1 (at the place of that quote).
+  described_by and a resource-work link exactly one.
+  Identity (`review_model.IdentityValue`, its quotes in the value; surplus evidence refused): each quote is verified
+  (`verified` or `verified_normalized`, no minimum length) on its stated page, any page of the PDF before the
+  document's first line starting with a reference heading (as for Anchor): neither the rest of that page nor a later
+  page counts, so a reference list never identifies the PDF. An identifier is a DOI or arXiv id of the lookup's kind
+  (`sources_identify.identifier`, which takes no DOI holding an e-mail address, a URL or a marked phone number in its
+  NFKC form, so no request ever carries one) that its quote prints as a whole token, as does its page's text before
+  that heading at every occurrence of the quote, widened there to the whitespace around it
+  (`sources_identify.identifiers`; never the cut start of a longer token). The title block, one for every branch
+  (`_title_block`), is the text of the first page with text before its first line opening with an abstract or section
+  heading (`_OPENING`: Abstract, Summary, Keywords, Introduction or 1 Introduction, Zusammenfassung, Kurzfassung,
+  Einleitung, Schlüsselwörter), or before an earlier heading-like line (Title block, below); a page without such an
+  opening line refuses `select` and `pdf`. Their byline quote stands in it (an occurrence ending before the block's
+  end), after the title quote where that carries the identity (`pdf`, and `select`
+  without a link: a byline occurrence starting at or after the end of a title occurrence there). `select` names the
+  selector of a row of the item's frozen input; its byline quote names at least one of the row's author surnames
+  (`sources_identify.named_surnames`), and either its identifier, quoted on page 1, names the row
+  (`sources_identify.linked`: the row's DOI unless its pinned validation refused it, or the arXiv id's DOI or abstract
+  or PDF location, the checked version link, of a row of a publication type only: a dataset, software, report, book
+  or untyped row is selected by its title alone) where the page prints it right after its label at every occurrence of
+  the quote, widened there to the whitespace around it (`sources_identify.stamped`: `doi:`, `DOI`, `https://doi.org/`,
+  `http://dx.doi.org/` or `arXiv:`, the document's own stamp; label and whole token from one place of the page,
+  never from the quote alone), or its title quote prints the row's title (`sources_identify.title_span_score` at
+  least `sources_identify.PDF_TITLE_SIMILARITY`); a later page's title, a short alias, counts only beside that link,
+  and an identifier that does not name the row refuses it. `lookup` takes its identifier as quoted, and a title lookup its
+  title quote exactly as its query, refused when it holds an e-mail address, a URL or a phone number in its NFKC form
+  (`sources_identify.holds_contact`). `pdf` takes its title quote, which prints the title, its byline quote, every
+  occurrence of which before the `_OPENING` line shows all its names in order, attested loosely (`shows_identified`; the
+  completeness of the author list is the next metadata pass's job), and its year quote on the title page, the first
+  page with text. The year quote prints a four-digit year as a whole number, or year null; the year counts only where
+  it dates the document at each of its places, the year as a whole number, in every occurrence of the quote on its
+  page (`_dates`): outside every occurrence of the title and byline quotes, and on its own line in the title block or
+  with a publication marker (`_PUBLICATION`: `©`, Copyright, Published, `arXiv:`, erschienen, veröffentlicht, any
+  case), another line of a multi-line quote counting for no marker; never with a date of the review history
+  (`_RECEIPT`: received, revised, accepted, submitted, eingegangen, eingereicht, angenommen, überarbeitet) on any line of the quote
+  or on the line above the year, so a received date wrapped before its year stays null; otherwise (a dataset's
+  year in the abstract, a year inside the title) the evidence keeps no year locator and the identification writes
+  year null. A gated `select` or `pdf` proposal keeps its evidence in the work's `metadata.identity` (the verified
+  locators, the link, the run, the proposal's ref and the binding of the page texts); its value is the proposal with
+  that evidence, which the identification writes (apply never does).
+  Title block: the block ends at the start of the `_OPENING` line or, where one comes first, of the page's first
+  heading-like line (`_loose`): a line whose letters alone, every other character dropped, spell in any case abstract,
+  summary, keywords, introduction, highlights, graphicalabstract, articleinfo, zusammenfassung, kurzfassung, einleitung
+  or schlüsselwörter (`A.B.S.T.R.A.C.T.:`, Elsevier's letter-spaced `A B S T R A C T`, a whole line Highlights,
+  Graphical abstract or Article info), or that opens with one of these words or with graphical abstract or article info
+  as a whole word, any case, also after a line number of one to three digits and whitespace (`10 Abstract`,
+  `Highlights of the mill follow.`). Such a line only ends a block earlier and never makes one; only an `_OPENING` line
+  does, so a first page without one has no block, also a thesis cover page, an upper-case author run (ACM's front
+  matter) or a page whose only abstract heading follows a line number (`13 Abstract`). The earlier end bounds only
+  where a quote stands (`_placed`, and a year's place in the block, `_dates`); a `pdf` byline quote, refused when one
+  of its occurrences does not show the names, is judged at every occurrence before the `_OPENING` line
+  (`_opening_block`), also one printed again below a heading-like line. Known residual: a title opening with such a word
+  (`Highlights of …`), or with a line wrapped before one (`… that` / `highlights the role of …`), ends its block before
+  itself or inside itself and is refused, as `_OPENING` refuses one opening with `Summary`.
   A relation's kept `cited` locator is cleared (audit `corrected`) when the target changes, when it lacks a quote, page
   or place, or when that quote is not accepted there; otherwise the fresh locator, citing the target's PDF, replaces it.
   Audit entries of `materialize`: `corrected` with the previous value (a cell's previous value is its code, label,
@@ -335,7 +403,7 @@ import functools
 import itertools
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_jsonable_python
@@ -405,6 +473,23 @@ _HEADING = re.compile(  # a section heading at a line's start (module notes, Aff
     re.IGNORECASE,
 )
 _REFERENCES = re.compile(r"(?:[\divx]+[.)]?\s*)?(?:references|bibliography)\b", re.IGNORECASE)  # a reference heading (module notes, Anchor)
+_REFERENCE_LINE = re.compile(rf"^[^\S\n]*{_REFERENCES.pattern}", re.IGNORECASE | re.MULTILINE)  # one at a line's start (module notes, identity)
+_OPENING = re.compile(  # an abstract or section heading opening a line, the end of a title block (module notes, identity)
+    r"^[^\S\n]*(?:abstract|summary|keywords|(?:1\.?[^\S\n]*)?introduction|zusammenfassung|kurzfassung|einleitung|schlüsselwörter)(?![^\W\d_])",
+    re.IGNORECASE | re.MULTILINE,
+)
+_HEADING_WORDS = frozenset(  # the words a heading-like line spells with its letters alone or opens with (module notes, Title block)
+    {"abstract", "summary", "keywords", "introduction", "highlights", "graphicalabstract", "articleinfo"}
+    | {"zusammenfassung", "kurzfassung", "einleitung", "schlüsselwörter"}
+)
+# a heading-like line after an optional gutter number: one opening with a heading word, a whole word (module notes, Title block)
+_LOOSE = re.compile(rf"(?:[0-9]{{1,3}}\s+)?(?:graphical abstract|article info|{'|'.join(sorted(_HEADING_WORDS))})(?![^\W\d_])", re.IGNORECASE)
+_RECEIPT = re.compile(  # a date of the review history, which dates no document (module notes, identity)
+    r"(?<![^\W\d_])(?:received|revised|accepted|submitted|eingegangen|eingereicht|angenommen|überarbeitet)(?![^\W\d_])", re.IGNORECASE
+)
+_PUBLICATION = re.compile(  # a publication marker, which dates the document on its line (module notes, identity)
+    r"©|(?<![^\W\d_])(?:(?:copyright|published|erschienen|veröffentlicht)(?![^\W\d_])|arxiv:)", re.IGNORECASE
+)
 _CONTINUED = re.compile(rf"(?:[{_APART}|]|\band)\s*$", re.IGNORECASE)  # a text ending with a separator or a bar: the author list goes on
 # a next line opening with a separator or a bar before a name, after the annotations opening it
 _OPENS = re.compile(rf"(?:{_NOTES})*+\s*(?:[{_APART}|]|and\b)[^\S\n]*[^\W\d_]", re.IGNORECASE)
@@ -442,7 +527,10 @@ _ACTIONS: Mapping[str, frozenset[str]] = {
     "completeness": frozenset({"keep", "add"}),
     "identity": frozenset({"propose_identity", "reject"}),
     "metadata": frozenset({"correct", "reject"}),
+    "classification": frozenset({"correct", "reject"}),
 }
+_EMPTY_CLASSIFICATION = schema.Classification(core=False).model_dump(mode="json")  # an imported work's bundle (`sources_import`)
+_LOCATOR = "method_short_locator"  # the evidence of a classification's method_short, which the gate stores with it
 
 type _Data = dict[str, Any]
 type _Owner = schema.Work | schema.Resource
@@ -709,13 +797,229 @@ def _described_by(data: _Data, item: model.Item, candidate: model.Candidate, val
     return previous
 
 
-def _identity(value: _Data, quotes: _Quotes, what: str) -> None:
-    """Judge an identity proposal: exactly one quote, starting on page 1, and the proposed title itself a quote on page 1."""
-    quotes.one(what)
-    if len(given := quotes.candidate.quotes) == 1:
-        if given[0].page != 1:
-            quotes.reasons.append(f"{what}: the quote must start on page 1, in the title block")
-        quotes.locate(model.Quote(page=1, place=given[0].place, quote=value["title"]), quotes.cites, f"{what}: the proposed title")
+def _spans(item: model.Item, value: _Data, quotes: _Quotes) -> tuple[dict[str, _Data], list[str], evidence.text.PageTexts | None]:
+    """Return the locator data of the verified identity quotes, each page's text before the document's references, and the page texts.
+
+    Nothing from the document's first line starting with a reference heading on counts: neither the rest of that page nor
+    any later page (module notes, identity).
+    """
+    candidate, what = quotes.candidate, item.id
+    if candidate.quotes or candidate.cited or candidate.premise or candidate.search:
+        quotes.reasons.append(f"{what}: surplus evidence, the quotes stand in the value")
+    filed = _filed(quotes.project, quotes.texts, item.cites)
+    if isinstance(filed, str):
+        quotes.reasons.append(f"{what}: {filed}")
+        return {}, [], None
+    texts, pdf = filed
+    heads: list[str] = []
+    cut: int | None = None  # the page of the document's first reference heading
+    for number, page in enumerate(texts.pages, 1):
+        heads.append("" if cut else _REFERENCE_LINE.split(page, maxsplit=1)[0])
+        cut = cut or (number if len(heads[-1]) < len(page) else None)
+    located: dict[str, _Data] = {}
+    for name in ("title", "byline", "identifier", "year"):
+        if (quote := value[f"{name}_quote"]) is None:
+            continue
+        page = quote["page"]
+        if page > len(texts.pages) or (cut is not None and page > cut):
+            where = "is no page of the PDF" if page > len(texts.pages) else f"lies after the reference heading on page {cut}"
+            quotes.reasons.append(f"{what}: the {name} quote's page {page} {where}")
+            continue
+        check, locator = inputs.quote_locator(quote["quote"], 1, quote["place"], [heads[page - 1]], pdf, minimum=1)
+        if locator is None or locator.status not in _VERIFIED:
+            refusal = f"{check.status}: {check.reason}"
+            quotes.reasons.append(f"{what}: the {name} quote is not verified on page {page} before a reference heading, {refusal}")
+        else:
+            located[name] = locator.model_dump(mode="json") | {"page": page}
+    return located, heads, texts
+
+
+def _selection(
+    item: model.Item, value: _Data, spans: Mapping[str, tuple[int, str]], token: str | None, *, stamp: bool
+) -> tuple[schema.SourceCandidate | None, str | None, list[str]]:
+    """Return the offered row a `select` names, its version link and the reasons against it (module notes, identity).
+
+    The link is an identifier that names the row and that page 1 prints right after its label at each occurrence of its
+    quote (`stamp`); without one, the title quote must print the row's title (its place judged by `_placed`), so a later
+    page's title (a short alias) counts only beside such a link.
+    """
+    frozen = item.value.get("candidates") if isinstance(item.value, dict) else None
+    rows = [row for row in frozen if isinstance(row, dict)] if isinstance(frozen, list) else []
+    row = next((row for row in rows if row.get("selector") == value["candidate"]), None)
+    if row is None:
+        return None, None, [f"{item.id}: {value['candidate']!r} is no offered candidate of the frozen input"]
+    offered = schema.SourceCandidate.model_validate({name: entry for name, entry in row.items() if name != "selector"})
+    named = token is not None and identify.linked(token, offered)
+    reasons = [f"{item.id}: the identifier {token} does not name the candidate {value['candidate']}"] if token is not None and not named else []
+    link = f"{token} names {value['candidate']}" if named and stamp else None
+    if link is None and identify.title_span_score(offered.title or "", spans.get("title", (0, ""))[1]) < identify.PDF_TITLE_SIMILARITY:
+        reasons.append(f"{item.id}: no title quote prints the candidate's title, nor does an identifier quoted on page 1 with its label link it")
+    return offered, link, reasons
+
+
+def _unselected(  # noqa: PLR0913 - the item, its judged value and spans, the identifier's token, the pages and their title block
+    item: model.Item, value: _Data, spans: Mapping[str, tuple[int, str]], token: str | None, heads: Sequence[str], block: tuple[int, int] | None
+) -> list[str]:
+    """Return the reasons against the own rules of a `lookup` or `pdf` proposal (module notes, identity).
+
+    `block` runs to the `_OPENING` line (`_opening_block`): every byline occurrence before it must show the names.
+    """
+    branch, kind = value["branch"], value["lookup"]
+    if branch == "lookup" and kind != "title":
+        mismatch = token is not None and token.startswith("arxiv:") != (kind == "arxiv")
+        return [f"{item.id}: a {kind} lookup names {token}"] if mismatch else []
+    if branch == "lookup":  # the query is the verified title quote, which sends no contact information
+        sent = value["title"] == value["title_quote"]["quote"] and not identify.holds_contact(value["title"])
+        return [] if sent else [f"{item.id}: a title lookup queries its title quote exactly, which holds no e-mail address, URL or phone number"]
+    if block is None or "byline" not in spans:  # refused by its title block (`_placed`) or by its byline quote
+        return []
+    page = block[0]
+    reasons = [f"{item.id}: the year quote does not stand on the title page {page}"] if "year" in spans and spans["year"][0] != page else []
+    displays, letters = [_display(name) for name in value["names"]], typography.affiliation_letters(heads[page - 1])
+    if not all(shows_identified(byline[0], displays, letters=letters) for byline in _blocked(spans["byline"][1], heads, block)):
+        reasons.append(f"{item.id}: the byline quote does not show the names {displays} in order, attested loosely")
+    return reasons
+
+
+def _opening_block(heads: Sequence[str]) -> tuple[int, int] | None:
+    """Return the first page with text and the start of its first `_OPENING` line in its joined text (`_lines`), None without one.
+
+    The block up to that line, before any earlier end, is the scope of a check that refuses when one occurrence of a quote
+    in it fails (module notes, Title block).
+    """
+    first = next((number for number, text in enumerate(heads, 1) if text.strip()), 0)
+    opening = _OPENING.search(_lines(heads[first - 1])) if first else None
+    return None if opening is None else (first, opening.start())
+
+
+def _title_block(heads: Sequence[str]) -> tuple[int, int] | None:
+    """Return the first page with text and the end of its title block in its joined text (`_lines`), None without one.
+
+    The title block ends at the page's first line opening with an abstract or section heading (`_opening_block`), or
+    earlier at the page's first heading-like line (`_loose`), which alone makes no block (module notes, identity, Title
+    block).
+    """
+    if (opened := _opening_block(heads)) is None:
+        return None
+    page, end = opened
+    rows = _lines(heads[page - 1]).split("\n")
+    starts = list(itertools.accumulate((len(row) + 1 for row in rows), initial=0))  # each line's offset in the joined text
+    return page, min(end, next((starts[index] for index, row in enumerate(rows) if _loose(row)), end))
+
+
+def _loose(row: str) -> bool:
+    """Whether a line is heading-like (module notes, Title block): its letters alone spell a heading word, or it opens with one."""
+    return "".join(filter(str.isalpha, row)).lower() in _HEADING_WORDS or _LOOSE.match(row) is not None
+
+
+def _blocked(quote: str, heads: Sequence[str], block: tuple[int, int]) -> list[re.Match[str]]:
+    """Return the occurrences of a quote in a block (`_title_block`, `_opening_block`), in its page's joined text."""
+    page, end = block
+    return [found for found in _occurrences(quote, heads[page - 1]) if found.end() <= end]
+
+
+def _placed(
+    item: model.Item, spans: Mapping[str, tuple[int, str]], heads: Sequence[str], block: tuple[int, int] | None, *, titled: bool
+) -> list[str]:
+    """Return the reasons against the place of a byline quote, after the title quote where that carries the identity (`titled`).
+
+    Both stand in the title block (`_title_block`), the byline at or after the end of a title occurrence (module notes,
+    identity).
+    """
+    if block is None:
+        return [f"{item.id}: the first page with text prints no abstract or section heading that ends its title block"]
+    page = block[0]
+    names = [name for name in ("title", "byline") if name in spans and (titled or name == "byline")]
+    if off := [f"the {name} quote stands on page {spans[name][0]}" for name in names if spans[name][0] != page]:
+        return [f"{item.id}: {' and '.join(off)}, not on the title page {page}, the first with text"]
+    starts = [found.end() for found in _blocked(spans["title"][1], heads, block)] if "title" in names else [0]
+    bylines = _blocked(spans["byline"][1], heads, block) if "byline" in names else []
+    if any(byline.start() >= start for start in starts for byline in bylines):
+        return []
+    what = "the title quote and after it the byline quote" if "title" in names else "the byline quote"
+    return [f"{item.id}: {what} must stand in the title block of page {page}, before its heading"]
+
+
+def _dates(spans: Mapping[str, tuple[int, str]], number: str, heads: Sequence[str], block: tuple[int, int] | None) -> bool:
+    """Whether the year dates the document at each of its places in each occurrence of its quote on its page (module notes, identity).
+
+    A place is a match of the year as a whole number (`number`) within an occurrence. It dates the document outside every
+    occurrence of the title and byline quotes, and in the title block or with a publication marker (`_PUBLICATION`) on its
+    own line, another line of the quote counting for no marker. A date of the review history (`_RECEIPT`) on any line the
+    occurrence touches or on the line above a place dates nothing, so a received date wrapped before its year stays null.
+    """
+    page, quote = spans["year"]
+    named = [found for name in ("title", "byline") if name in spans for found in _occurrences(spans[name][1], heads[page - 1])]
+    end = block[1] if block is not None and block[0] == page else -1
+
+    def lines(found: re.Match[str], *, above: bool = False) -> str:  # the whole lines a match touches, with the line above
+        text, start = found.string, found.string.rfind("\n", 0, found.start())
+        start = text.rfind("\n", 0, start) if above and start > 0 else start
+        return text[start + 1 : (text + "\n").index("\n", found.end())]
+
+    def dates(place: re.Match[str]) -> bool:
+        free = all(place.end() <= other.start() or other.end() <= place.start() for other in named)
+        marked = place.end() <= end or _PUBLICATION.search(lines(place)) is not None
+        return free and marked and not _RECEIPT.search(lines(place, above=True))
+
+    def places(found: re.Match[str]) -> list[re.Match[str]]:  # the year's matches within the occurrence, judged in the page's text
+        return [place for place in re.finditer(number, found.string) if found.start() <= place.start() and place.end() <= found.end()]
+
+    return _each(_occurrences(quote, heads[page - 1]), lambda found: not _RECEIPT.search(lines(found)) and _each(places(found), dates))
+
+
+def _widened(found: re.Match[str]) -> str:
+    """Return an occurrence in its text widened to the whitespace around it: the whole tokens it starts and ends in."""
+    text = found.string
+    return re.split(r"\s", text[: found.start()])[-1] + found[0] + re.split(r"\s", text[found.end() :], maxsplit=1)[0]
+
+
+def _identity(  # noqa: PLR0913 - the work data, the item with its judged value and quotes, the run and ref its evidence names
+    data: _Data, item: model.Item, value: _Data, quotes: _Quotes, run: str, ref: str | None
+) -> None:
+    """Judge an identity proposal (module notes, identity); keep the evidence of a select or pdf proposal in the work data."""
+    located, heads, texts = _spans(item, value, quotes)
+    spans = {name: (value[f"{name}_quote"]["page"], value[f"{name}_quote"]["quote"]) for name in located}
+    branch, reasons, link, title, block = value["branch"], quotes.reasons, None, value["title"], _title_block(heads)
+    token = identify.identifier(value["identifier"]) if value["identifier"] else None
+    page, quote = spans.get("identifier", (0, ""))  # its token whole, and for a link stamped, at each occurrence of its quote on its page
+    found = _occurrences(quote, heads[page - 1]) if page else []
+    whole = token in identify.identifiers(quote) and _each(found, lambda match: token in identify.identifiers(_widened(match)))
+    if value["identifier"] and token is None:
+        reasons.append(f"{item.id}: the identifier {value['identifier']!r} is no DOI or arXiv id, or one holding an e-mail address or a URL")
+    elif token is not None and page and not whole:
+        reasons.append(f"{item.id}: the identifier {token} is not printed as a whole token in its quote and its page at each of its occurrences")
+    if branch == "select":
+        stamp = page == 1 and _each(found, lambda match: token in identify.stamped(_widened(match)))
+        offered, link, refused = _selection(item, value, spans, token, stamp=stamp)
+        reasons += refused
+        if offered is None:
+            return
+        title = offered.title or ""
+        if "byline" in spans and not identify.named_surnames(offered.authors, spans["byline"][1]):
+            reasons.append(f"{item.id}: the byline quote names none of the authors {offered.authors}")
+    else:
+        reasons += _unselected(item, value, spans, token, heads, _opening_block(heads))
+    if branch != "lookup":
+        reasons += _placed(item, spans, heads, block, titled=link is None)
+    if "title" in spans and title and identify.title_span_score(title, spans["title"][1]) < identify.PDF_TITLE_SIMILARITY and branch != "select":
+        reasons.append(f"{item.id}: the title quote does not print the title {title!r}")
+    year = value["year"]
+    number = rf"(?<![\w.,+-]){year}(?!\w|[.,]\d)"  # the year as a whole unsigned number, in its quote and at its places on the page
+    if year is not None and (year not in _YEARS or ("year" in spans and not re.search(number, spans["year"][1]))):
+        reasons.append(f"{item.id}: {year} is no four-digit year printed as a whole number in the year quote")
+    if "year" in located and not _dates(spans, number, heads, block):  # without evidence at each place the year stays null (module notes)
+        del located["year"]
+    if not reasons and branch != "lookup" and texts is not None:
+        fields = {name: located.get(name) for name in ("title", "byline", "identifier", "year")}
+        data["metadata"]["identity"] = {
+            "branch": branch,
+            "run": run,
+            "ref": ref,
+            **fields,
+            "link": link,
+            "binding": checks.binding(texts).model_dump(mode="json"),
+        }
 
 
 def _add(data: _Data, item: model.Item, value: _Data, quotes: _Quotes, new_id: str | None) -> None:
@@ -1328,7 +1632,8 @@ def _splits(display: str) -> list[tuple[str, str | None]]:
 def shows_identified(text: str, authors: Sequence[str], *, letters: frozenset[str] = frozenset()) -> bool:
     """Whether a byline text shows the identified people in order, attested loosely (module notes): another version keeps their names.
 
-    The one rule of `other_changes_publication` and of an agreed `wrong` byline of the image readers (`review_stages`);
+    The one rule of `other_changes_publication`, of a `pdf` identity proposal's byline (module notes, identity) and of an
+    agreed `wrong` byline of the image readers (`review_stages`);
     `authors` are the identified display names, `letters` the page's affiliation letters (none for names read off images).
     """
     return _attested([_splits(name) for name in authors], text, loose=True, letters=letters, spaced=True, authors=authors)
@@ -1485,6 +1790,45 @@ def _bibliography(data: _Data, item: model.Item, candidate: model.Candidate, val
     return previous, f"{pdf} page {page}"
 
 
+def classification_outcome(before: Mapping[str, Any], after: Mapping[str, Any]) -> Literal["confirmed", "added", "corrected"]:
+    """Return the check outcome of a decided classification bundle (JSON mode): the same values, a first one for an empty bundle, else a correction.
+
+    The `method_short` locator is the values' evidence, not a value: a bundle that only gains or replaces it is confirmed.
+    """
+    previous, decided, empty = (
+        model.canonical_json({name: entry for name, entry in bundle.items() if name != _LOCATOR}) for bundle in (before, after, _EMPTY_CLASSIFICATION)
+    )
+    if previous == decided:
+        return "confirmed"
+    return "added" if previous == empty else "corrected"
+
+
+def _stands(name: str, quote: str) -> bool:
+    """Whether the normalized name is not empty and stands in the normalized quote as whole words: no letter or digit beside it."""
+    name, quote = evidence.quotes.normalize(name), evidence.quotes.normalize(quote)
+    return bool(name) and re.search(rf"(?<![^\W_]){re.escape(name)}(?![^\W_])", quote) is not None
+
+
+def _classification(data: _Data, item: model.Item, candidate: model.Candidate, value: _Data, quotes: _Quotes) -> _Data:
+    """Write a classification bundle and its verified `method_short` locator into the work data; return the bundle before it (module notes)."""
+    if surplus := [name for name in ("cited", "premise", "search", "proposal") if getattr(candidate, name) is not None]:
+        raise _RefusalError([f"surplus {', '.join(surplus)}: a classification carries only its value and a method_short quote"])
+    if candidate.action == "reject":
+        raise _RefusalError([f"rejected: {candidate.reason}"])
+    bundle = schema.Classification.model_validate({name: entry for name, entry in value.items() if name != "new"})
+    stored = schema.Classification.model_validate(data["classification"])
+    project = quotes.project
+    quotes.reasons += store.classification_problems(bundle, project.settings, project.taxonomy, stored=stored, new=value["new"])
+    located: _Data | None = None
+    if bundle.method_short is None:
+        quotes.none(item.id)
+    elif (located := quotes.one(f"{item.id}.method_short")) is not None and not _stands(bundle.method_short, located["quote"]):
+        quotes.reasons.append(f"{item.id}.method_short: {bundle.method_short!r} does not stand in its quote as whole words")
+    previous = data["classification"]
+    data["classification"] = bundle.model_dump(mode="json") | {_LOCATOR: located}
+    return previous
+
+
 def materialize(  # noqa: PLR0913 - the one application of a candidate: its sources, item, owner, decision and id
     project: store.Project,
     item: model.Item,
@@ -1495,7 +1839,9 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
     layouts: _Layouts,
     run: str,
     decided_by: str,
+    reason: str = "",
     new_id: str | None = None,
+    ref: str | None = None,
 ) -> tuple[_Owner, list[schema.AuditEntry]]:
     """Return the owner record with the candidate applied and the audit entries the change implies.
 
@@ -1517,8 +1863,14 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
         notes, Layout view); a work or page without one is judged on its text alone.
     run, decided_by : str
         The run and the role or model the audit entries name.
+    reason : str
+        The reason that decided the unit (the arbiter's, else the checker's), which a classification's audit entry
+        names after its text; empty for none.
     new_id : str | None
         The id of an addition; None gives a provisional one.
+    ref : str | None
+        The candidate's reference (`model.candidate_ref`), which the evidence of an identity proposal names; the gate
+        passes it.
 
     Returns
     -------
@@ -1543,10 +1895,16 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
         before, provenance = _bibliography(data, item, candidate, value, quotes)
         reason = f"corrected by the review of {item.id} from {provenance}"
         cleared = [(f"metadata.{name}", before[name], reason) for name in corrected(before, data["metadata"])]
+    elif item.kind == "classification":  # the whole previous bundle, once: corrected, or confirmed with its evidence replaced
+        bundle = _classification(data, item, candidate, value, quotes)
+        outcome = classification_outcome(bundle, data["classification"])
+        if outcome != "added" and model.canonical_json(bundle) != model.canonical_json(data["classification"]):
+            what = "corrected" if outcome == "corrected" else "evidence replaced"
+            cleared = [(item.path, bundle, f"{what} by the review of {item.id}" + (f": {reason}" if reason else ""))]
     elif action == "add" and item.kind in {"proposal", "completeness"}:
         _add(data, item, value, quotes, new_id)
     elif action == "propose_identity":
-        _identity(value, quotes, item.id)
+        _identity(data, item, value, quotes, run, ref)
     elif action == "reject" or item.kind == "completeness":
         quotes.none(item.id)
     elif item.kind in {"statement", "setup"}:
@@ -1579,7 +1937,7 @@ def materialize(  # noqa: PLR0913 - the one application of a candidate: its sour
     if item.readings:
         selected = f", readings {candidate.readings} selected" if candidate.readings else ""
         entry(item.path, "alternative_resolved", f"{action} of {item.id}{selected}", readings=[reading.alternative for reading in item.readings])
-    if action == "correct" and item.kind != "metadata":  # a metadata item audits each changed field (`cleared`)
+    if action == "correct" and item.kind not in {"metadata", "classification"}:  # those audit only what changed (`cleared`)
         entry(item.path, "corrected", f"corrected by the review of {item.id}", previous)
     elif action == "keep" and item.kind != "completeness" and model.canonical_json(previous) != model.canonical_json(_at(data, item)):
         entry(item.path, "corrected", f"evidence replaced by the review of {item.id}", previous)
@@ -1697,8 +2055,8 @@ def result(item: model.Item, candidate: model.Candidate, new: _Owner) -> object:
     """Return the item's value after the candidate: the addition, the cell, the identity proposal, the bibliography or the value at the path."""
     if item.kind == "metadata" and isinstance(new, schema.Work):  # the four fields and the evidence, so apply compares both
         return {name: getattr(new.metadata, name) for name in (*_FIELDS, "bibliography")}
-    if candidate.action == "propose_identity":
-        return candidate.value
+    if candidate.action == "propose_identity" and isinstance(new, schema.Work):  # the proposal and the evidence the gate kept
+        return {"proposal": candidate.value, "identity": new.metadata.identity}
     if candidate.action == "add" and item.kind in {"proposal", "completeness"}:
         return getattr(new, item.path)[-1]
     if candidate.action in {"reject", "remove"} or item.kind == "completeness":
@@ -1743,6 +2101,7 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     layouts: _Layouts,
     run: str,
     group: str,
+    models: model.Models | None = None,
 ) -> model.Gated | model.Refused:
     """Judge one candidate of a work's manifest and return it gated with its resulting value, or refused with every reason.
 
@@ -1763,6 +2122,9 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
         Page layouts by work key, as `materialize` reads them: only a metadata item's byline uses them.
     run, group : str
         The run and group the reference names (`model.candidate_ref`).
+    models : model.Models | None
+        The group's models; a classification candidate is refused without them or when worker and checker run the same
+        model.
 
     Returns
     -------
@@ -1780,6 +2142,8 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     if isinstance(manifest, model.ScreeningManifest):
         return _screened(manifest, item, candidate, ref)
     reasons = _form(project, item, candidate)
+    if item.kind == "classification" and (models is None or models.worker.model == models.checker.model):
+        reasons.append(f"same model: worker and checker of a classification run two models, given {models and models.worker.model}")
     named = "invalid_record: " if item.kind == "metadata" else ""
     cited = _filed(project, texts, item.cites)
     if isinstance(cited, str):
@@ -1787,7 +2151,7 @@ def gate(  # noqa: PLR0913 - the one gate of every stage: project, manifest, can
     if not reasons:
         record: _Owner = project.works[item.owner] if item.owner_kind == "work" else project.resources[item.owner]
         try:
-            new, _ = materialize(project, item, record, candidate, texts, layouts=layouts, run=run, decided_by="gate")
+            new, _ = materialize(project, item, record, candidate, texts, layouts=layouts, run=run, decided_by="gate", ref=ref)
         except _RefusalError as refusal:
             reasons = refusal.reasons
         except ValidationError as error:

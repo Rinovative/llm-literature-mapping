@@ -10,9 +10,11 @@ Responsibilities:
   - Mark the overview title of every work whose bibliography is not checked (all four bibliographic fields,
     `outputs_checks.bibliography_state`) the same way, write the agent's word after a title verified by agent on its
     page images and leave one evidenced by code plain, and explain the three states in the legend
+  - Show in the overview's classification column whether the work's classification bundle is checked (the checked word)
+    or not (`outputs_checks.CLASSIFICATION_LABELS`, marked), a status cell apart from the tier, cluster and method values
   - Compute the current binding of each work's PDF from the page-text cache (`outputs_checks.current_bindings`)
   - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet, the
-    number of marked cells and why each unchecked bibliography is not checked
+    number of marked cells and why each unchecked bibliography and classification is not checked
 
 Design principles:
   - The workbook is a pure function of the project and the current bindings of its PDFs (marks, status words and counts
@@ -70,7 +72,10 @@ _DEFAULT_WIDTH = 20.0
 _SHEETS = ("overview", "implementations", "tree", "comparison", "questions", "physics")
 _COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
-        "overview": ("key", "label", "title", "year", "tier", "cluster", "method", "doi", "pdf", "code", "weights", "implementations", "unchecked"),
+        "overview": (
+            *("key", "label", "title", "year", "tier", "cluster", "method", "doi", "pdf"),
+            *("code", "weights", "implementations", "unchecked", "classification"),
+        ),
         "implementations": (
             "key",
             "label",
@@ -126,6 +131,7 @@ _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "tier": ("Stufe", "Tier"),
         "cluster": ("Cluster", "Cluster"),
         "method": ("Methode", "Method"),
+        "classification": ("Einordnung", "Classification"),
         "doi": ("DOI", "DOI"),
         "pdf": ("PDF", "PDF"),
         "code": ("Code", "Code"),
@@ -167,10 +173,12 @@ _AGENT = (checks.AGENT_MARKERS["de"], checks.AGENT_MARKERS["en"])  # after a tit
 _LEGEND = (
     "Kursiv grau: Aussage von der Prüfung nicht gegen das aktuelle PDF geprüft; ihr Status steht in der Spalte daneben. "
     "Ein kursiv grauer Titel: Bibliographie (Titel, Autoren, Jahr, Zitierlabel) nicht gegen das aktuelle PDF geprüft; "
-    f"ein Titel mit{_AGENT[0]}: vom Agenten auf den Bildern der Titelseite des aktuellen PDF geprüft.",
+    f"ein Titel mit{_AGENT[0]}: vom Agenten auf den Bildern der Titelseite des aktuellen PDF geprüft. "
+    f"{checks.CLASSIFICATION_LABELS['de']}: Stufe, Cluster, Gebiet, Beitragsart und Methode nicht gegen das aktuelle PDF geprüft.",
     "Italic grey: statement not checked by the review against the current PDF; its status is in the column next to it. "
     "An italic grey title: bibliography (title, authors, year, citation label) not checked against the current PDF; a "
-    f"title with{_AGENT[1]}: verified by agent on the title-page images of the current PDF.",
+    f"title with{_AGENT[1]}: verified by agent on the title-page images of the current PDF. "
+    f"{checks.CLASSIFICATION_LABELS['en']}: tier, cluster, area, contribution type and method not checked against the current PDF.",
 )
 _OTHER = ("(andere)", "(other)")  # group of the questions that name no guiding question
 _NONE = ("(keine)", "(none)")  # question of the method groups that serve no guiding question
@@ -186,6 +194,7 @@ class _Words:
     statuses: Mapping[str, str]
     checked: str
     agent: str
+    unclassified: str
     legend: str
     other: str
     none: str
@@ -200,6 +209,7 @@ def _words(language: str) -> _Words:
         {key: pair[index] for key, pair in _STATUS_WORDS.items()},
         _CHECKED[index],
         _AGENT[index],
+        checks.CLASSIFICATION_LABELS[language if language == "de" else "en"],
         _LEGEND[index],
         _OTHER[index],
         _NONE[index],
@@ -225,14 +235,16 @@ type _Assignments = list[tuple[schema.Work, schema.Implementation, schema.Assign
 
 @dataclass(frozen=True, slots=True)
 class XlsxSummary:
-    """Result of a build: rows per sheet name, marked cells (statements and titles) and the unchecked bibliographies by key.
+    """Result of a build: rows per sheet name, marked cells (statements and titles), the unchecked bibliographies and classifications by key.
 
-    `unchecked_bibliographies` names why each is not checked (`outputs_checks.bibliography_problems`).
+    `unchecked_bibliographies` and `unchecked_classifications` name why each is not checked
+    (`outputs_checks.bibliography_problems`, `outputs_checks.unchecked_classifications`).
     """
 
     rows: Mapping[str, int]
     marked_cells: int
     unchecked_bibliographies: Mapping[str, str]
+    unchecked_classifications: Mapping[str, str]
 
 
 def _origin(work: schema.Work, implementation: schema.Implementation | None = None) -> str:
@@ -322,6 +334,7 @@ class _View:
                         _urls(links.weights),
                         len(work.implementations),
                         sum(1 for path, item in shown if item is not None and not self.checked(work, path)),
+                        self.words.checked if self.checked(work, "classification") else _Marked(self.words.unclassified),
                     ],
                 ),
             )
@@ -505,7 +518,8 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
     Returns
     -------
     XlsxSummary
-        Data rows per sheet, the number of cells marked as not checked and the reasons of the unchecked bibliographies.
+        Data rows per sheet, the number of cells marked as not checked and the reasons of the unchecked bibliographies
+        and classifications.
 
     Raises
     ------
@@ -539,4 +553,6 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
         marked += _fill(workbook.create_sheet(words.sheets[name]), _COLUMNS[name], sheets[name], words)
     common.files.write_new_bytes(out, _serialize(workbook))
     rows = MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS})
-    return XlsxSummary(rows, marked, checks.bibliography_problems(bindings, unbound, loaded))
+    return XlsxSummary(
+        rows, marked, checks.bibliography_problems(bindings, unbound, loaded), checks.unchecked_classifications(bindings, unbound, loaded)
+    )

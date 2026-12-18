@@ -6,7 +6,8 @@ Responsibilities:
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
     check's field path against its own record, unique item ids and check paths, a check on page images only at the
     four bibliographic fields (`BIBLIOGRAPHIC_PATHS`) of a work with a bibliography, supporting quotes only for held
-    cells, and the project's claim slots as distinct `Claims` field names
+    cells, a classification's `method_short` locator only beside its name and beside every checked one, and the
+    project's claim slots as distinct `Claims` field names
   - Hold a work's checked title-page bibliography (structured author names, the PDF version, the title, byline and year
     locators) and refuse authors and a citation label that differ from it (`project_keys.citation_label`), a missing
     PDF and a locator that cites anything but the declared PDF
@@ -70,6 +71,40 @@ ResourceKind = Literal["dataset", "software", "benchmark", "industrial"]
 ResourceLinkRole = Literal["uses", "describes", "implements", "method_reference"]
 ClaimName = Literal["result", "limit", "use", "setup", "hardware", "release", "role", "takeaway", "deck_use"]  # the fields of Claims
 WeightKey = Literal["cites", "compares", "uses", "extends", "hierarchy", "block", "describes", "refers"]
+# The contribution type of a work: one fixed list for every project (`Classification.contribution`)
+Contribution = Literal["procedure", "component", "system", "training", "dataset", "evaluation", "software", "measurement", "theory", "review"]
+CONTRIBUTION_LABELS: Mapping[str, Mapping[Contribution, str]] = MappingProxyType(  # by project language
+    {
+        "de": MappingProxyType(
+            {
+                "procedure": "Verfahren",
+                "component": "Komponente",
+                "system": "System",
+                "training": "Training",
+                "dataset": "Datensatz",
+                "evaluation": "Bewertung",
+                "software": "Software",
+                "measurement": "Messung",
+                "theory": "Theorie",
+                "review": "Übersicht",
+            },
+        ),
+        "en": MappingProxyType(
+            {
+                "procedure": "Procedure",
+                "component": "Component",
+                "system": "System",
+                "training": "Training",
+                "dataset": "Dataset",
+                "evaluation": "Evaluation",
+                "software": "Software",
+                "measurement": "Measurement",
+                "theory": "Theory",
+                "review": "Review",
+            },
+        ),
+    },
+)
 
 # Edge-type weight that draws an edge of the role (docs/PLAN.md section 4.4).
 RELATION_WEIGHT_KEY: Mapping[RelationRole, WeightKey] = MappingProxyType(
@@ -486,6 +521,17 @@ class KeywordGroup(_Record):
     terms: list[str] = []
 
 
+class VocabularyEntry(_Record):
+    """Entry of `areas.yaml` and `methods.yaml`: a value a classification stores (`name`), when to choose it, and whether it is retired.
+
+    A retired entry is no new choice; a work that stores it keeps it valid (`project_store.classification_problems`).
+    """
+
+    name: NonBlank
+    description: str
+    retired: bool = False
+
+
 # ---------------------------------------------------------------- works/<key>.yaml
 class PdfFile(_Record):
     """The filed PDF of a work."""
@@ -537,6 +583,76 @@ class BibliographicEvidence(_Record):
         return self
 
 
+class SourceCandidate(_Record):
+    """A source row offered to a work's identity item, pinned as the lookup answered it (`sources_identify.offered`).
+
+    `year` is dated as the identification dates a found work (Crossref's print or issue year, then `year_doi`), `venue`
+    the source's journal or proceedings, `locations` its landing-page and PDF URLs (a repository copy among them), and
+    `doi_refused` the pinned validation of its DOI (`sources_identify` `_own_doi`): why the DOI is not the row's own, None
+    when it is or the row has none; a selection stores only a DOI that passed.
+    """
+
+    source: Literal["openalex", "crossref"]
+    id: Annotated[str, StringConstraints(pattern=OPENALEX_ID_PATTERN)] | None = None
+    doi: str | None = None
+    title: str | None = None
+    authors: list[str] = []
+    year: int | None = None
+    publication_date: str | None = None
+    venue: str | None = None
+    type: str | None = None
+    locations: list[str] = []
+    open_access: OpenAccess | None = None
+    year_doi: str | None = None
+    doi_refused: str | None
+
+
+class IdentityLookup(_Record):
+    """A completed bounded lookup an accepted identity proposal requested: what was queried, its outcome and the rows it pinned.
+
+    `outcome` is `exact` (the DOI or arXiv id resolved), `related` (a title search answered) or `miss` (no row); `ref`
+    names the proposal, which the lookup consumes (a failed lookup records nothing and is retried).
+    """
+
+    kind: Literal["doi", "arxiv", "title"]
+    query: NonBlank
+    outcome: Literal["exact", "related", "miss"]
+    run: str
+    ref: Sha256
+    candidates: list[SourceCandidate] = []
+
+
+class Identification(_Record):
+    """The pinned identity inputs of a work the code could not identify: why, the rows its route found and the lookups since."""
+
+    reason: str
+    candidates: list[SourceCandidate] = []
+    lookups: list[IdentityLookup] = []
+
+
+class IdentityEvidence(_Record):
+    """The PDF evidence an accepted identity proposal stood on (`review_gate`), kept so later passes need not repeat the title check.
+
+    `branch` is `select` (an offered source row) or `pdf` (the document identified from its PDF alone); `ref` names the
+    proposal (`review_model.candidate_ref`), which this evidence in a record marks as consumed; `link` names the checked
+    version link of a selected row whose title the PDF does not print; `binding` the page texts it was verified on.
+    """
+
+    branch: Literal["select", "pdf"]
+    run: str
+    ref: Sha256
+    title: Locator | None = None
+    byline: Locator
+    identifier: Locator | None = None
+    year: Locator | None = None
+    link: str | None = None
+    binding: EvidenceBinding
+
+
+def _unset(value: object) -> bool:
+    return value is None
+
+
 class Metadata(_Record):
     """Bibliographic data of a work.
 
@@ -547,7 +663,11 @@ class Metadata(_Record):
     succeeded yet; the fields may still hold earlier values. `bibliography` holds the title-page bibliography the review
     checked; when it is set, `authors` are its names' display names, `citation_label` is `project_keys.citation_label`
     of its families and the year, and `pdf` is declared, which every locator of the bibliography cites (artifact `pdf`,
-    ref the PDF name), so renaming the PDF rewrites the refs with it.
+    ref the PDF name), so renaming the PDF rewrites the refs with it. `identification` holds the pinned identity inputs of
+    a work not identified yet with a filed PDF (cleared by its identification), `looked_up` the refs of the completed
+    lookups those inputs held, which their identification keeps so a lookup's proposal stays consumed, and `identity`
+    the PDF evidence of an identification by an accepted identity proposal; each is left out of the file when None. A
+    work identified from its PDF alone names the PDF in `identified_from` (artifact `pdf`).
     """
 
     title: str
@@ -562,6 +682,9 @@ class Metadata(_Record):
     pdf: PdfFile | None = None
     identified_from: SourceRef | None = None
     bibliography: BibliographicEvidence | None = None
+    identification: Identification | None = Field(default=None, exclude_if=_unset)
+    looked_up: list[Sha256] | None = Field(default=None, exclude_if=_unset)
+    identity: IdentityEvidence | None = Field(default=None, exclude_if=_unset)
 
     @model_validator(mode="after")
     def _check_bibliography(self) -> Self:
@@ -590,16 +713,30 @@ class Metadata(_Record):
 
 
 class Classification(_Record):
-    """Tier, topic cluster and method classification of a work."""
+    """Tier, topic cluster, area, contribution type and method classification of a work, the one bundle the review checks.
+
+    `contribution` is None in a record no review classified yet (a legacy or imported one). `method_short_locator` is
+    the verified quote of `method_short` the review's gate stored with it, part of the bundle its check binds; a
+    legacy or imported `method_short` has none, a checked one always (`Work`).
+    """
 
     tier: str | None = None
     core: bool
     area: str | None = None
+    contribution: Contribution | None = None
     method: str | None = None
     method_short: str | None = None
+    method_short_locator: Locator | None = None
     method_tags: list[str] = []
     cluster: str | None = None
     also_clusters: list[str] = []
+
+    @model_validator(mode="after")
+    def _check_locator(self) -> Self:
+        if self.method_short_locator is not None and self.method_short is None:
+            msg = "a method_short_locator needs its method_short"
+            raise ValueError(msg)
+        return self
 
 
 class Display(_Record):
@@ -740,7 +877,8 @@ class Work(_Record):
         """Refuse a bad PDF name, unresolved or repeated paths, repeated item ids and supporting quotes of no held cell.
 
         The PDF name must be the key with further `_word` parts; alternative and check paths must name something here; a
-        check on page images names one of `BIBLIOGRAPHIC_PATHS` of a work with a bibliography.
+        check on page images names one of `BIBLIOGRAPHIC_PATHS` of a work with a bibliography; a checked classification's
+        `method_short` has its locator.
         """
         imaged = BIBLIOGRAPHIC_PATHS if self.metadata.bibliography is not None else ()
         problems = _shared_problems(self, self.alternatives, self.checks, ("relations", "application_evidence"), imaged)
@@ -749,6 +887,9 @@ class Work(_Record):
             for column in self.matrix.supporting
             if column not in self.matrix.cells
         ]
+        checked = any(check.field == "classification" for check in self.checks)
+        if checked and self.classification.method_short is not None and self.classification.method_short_locator is None:
+            problems.append((("classification", "method_short_locator"), None, "a checked classification's method_short needs its locator"))
         pdf = self.metadata.pdf
         if pdf is not None and not (len(pdf.name) <= keys.MAX_PDF_NAME and re.fullmatch(re.escape(self.key) + _PDF_WORDS, pdf.name)):
             message = f"{pdf.name!r} is not the work key with optional _<letters or digits> parts and .pdf, at most {keys.MAX_PDF_NAME} characters"

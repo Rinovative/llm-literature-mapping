@@ -12,8 +12,9 @@ Responsibilities:
   - Check that a resource naming the work lists its alternatives no item of any work covers as not reviewed, but not
     one under another work's link nor a proposal naming another work
   - Check that the metadata pass gives a work in scope its one `metadata.bibliography` item with the four current
-    values, keeps every scope reason and the identity item, and lists nothing as not reviewed; that it offers no
-    identity item for a PDF whose text stands only beyond the pages its task shows, while the statement pass does
+    values, keeps every scope reason and the identity item, and lists nothing as not reviewed; that both passes offer
+    the identity item, with its frozen inputs (reason, rows by selector, lookups), also for text only on a later page;
+    and that an identified work whose identity evidence binds its page texts is in scope despite another title
   - Check that an out-of-scope work lists as not reviewed what its in-scope manifest would account for: its own
     alternative, one under a resource's `described_by` naming it, a resource proposal naming it and an alternative under
     no item path, while the in-scope manifest of the other work the resource names keeps only its own share
@@ -38,6 +39,7 @@ import pytest
 
 from src.evidence import evidence_text as text
 from src.project import project_candidates as candidates
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 from src.review import review_manifest as manifest
@@ -234,10 +236,33 @@ def test_the_metadata_pass_admits_one_bibliographic_item_per_work_in_scope(key: 
         assert item.value == {"title": "Lattice models of granular flow", "authors": ["Karl Kappa"], "year": 2003, "citation_label": "Kappa (2003)"}
 
 
-def test_the_metadata_pass_offers_no_identity_item_for_text_only_beyond_its_pages() -> None:
+def test_both_passes_offer_the_identity_item_with_its_frozen_inputs_also_for_text_only_on_a_later_page() -> None:
+    row = {"source": "openalex", "id": "W5", "title": "Epsilon text", "authors": ["Eve Epsilon"], "doi_refused": None}
+    data = PROJECT.works[EPSILON].model_dump(mode="json")
+    data["metadata"]["identification"] = {"reason": "title search: no candidate passes", "candidates": [row, row | {"title": "Twin"}]}
+    project = dataclasses.replace(PROJECT, works={**PROJECT.works, EPSILON: schema.Work.model_validate(data)})
     pages = text.PageTexts(SHA[EPSILON], (" ", "\n", PAGES[EPSILON][0]), BINDING.extractor, "f" * 64)  # text only on page 3
-    found = [manifest.build_manifest(PROJECT, EPSILON, pages, items) for items in ("statements", "metadata")]
-    assert [(entry.reason, [item.id for item in entry.items]) for entry in found] == [("not identified", ["identity"]), ("not identified", [])]
+    found = [manifest.build_manifest(project, EPSILON, pages, items) for items in ("statements", "metadata")]
+    assert [(entry.reason, [item.id for item in entry.items]) for entry in found] == [("not identified", ["identity"])] * 2
+    value = found[1].items[0].value
+    assert isinstance(value, dict)
+    assert (value["reason"], [entry["selector"] for entry in value["candidates"]], value["lookups"]) == (
+        "title search: no candidate passes",
+        ["W5"],  # a selector is offered once, its later row winning
+        [],
+    )
+
+
+def test_an_identified_work_whose_identity_evidence_binds_its_page_texts_is_in_scope_despite_another_title() -> None:
+    pages = text.PageTexts(SHA[ETA], GIVEN[ETA], BINDING.extractor, "f" * 64)  # the identified title stands only on page 3: mismatch
+    byline = UNVERIFIED | {"page": 1, "place": "Title block", "quote": "Eta Author", "status": "verified"}
+    evidence = {"branch": "select", "run": "r1", "ref": "e" * 64, "byline": byline, "binding": checks.binding(pages).model_dump(mode="json")}
+    data = PROJECT.works[ETA].model_dump(mode="json")
+    data["metadata"]["identity"] = evidence
+    project = dataclasses.replace(PROJECT, works={**PROJECT.works, ETA: schema.Work.model_validate(data)})
+    recognised = text.PageTexts(SHA[ETA], GIVEN[ETA], "ocr/test", "f" * 64)  # other page texts of the PDF: the evidence does not hold
+    found = [manifest.build_manifest(given, ETA, current, "metadata").reason for given, current in ((project, pages), (project, recognised))]
+    assert found == [None, "mismatch"]
 
 
 def test_page_texts_of_another_pdf_and_an_unknown_key_are_refused() -> None:
@@ -254,6 +279,7 @@ def test_an_in_scope_work_lists_every_item_in_review_order() -> None:
     assert kinds == [
         ("claims.result", "statement", True, ALPHA),
         ("claims.limit", "statement", False, ALPHA),  # an empty claim slot is an item without a quote rule
+        ("classification", "classification", False, ALPHA),  # unchecked: the whole bundle, without a quote rule
         ("matrix.scope", "statement", False, ALPHA),
         ("matrix.cells.mass", "cell", True, ALPHA),
         ("matrix.cells.energy", "cell", False, ALPHA),  # an empty cell

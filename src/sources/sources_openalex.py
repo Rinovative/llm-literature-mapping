@@ -19,7 +19,8 @@ This module does NOT:
 Notes:
   Answer fields read (OpenAlex work object):
     `id`, `doi`, `title` (else `display_name`), `publication_year`, `publication_date`, `authorships[].author.display_name`,
-    `open_access.is_oa`, `open_access.oa_url`, `referenced_works`; a search answers `{"results": [work, …]}`.
+    `open_access.is_oa`, `open_access.oa_url`, `referenced_works`, `type`, `primary_location.source.display_name` and
+    `locations[].landing_page_url|pdf_url`; a search answers `{"results": [work, …]}`.
 
 """
 
@@ -43,8 +44,8 @@ class SourceWork:
 
     Attributes
     ----------
-    source : {"openalex", "crossref"}
-        The reporting source.
+    source : {"openalex", "crossref", "pdf"}
+        The reporting source; `pdf` for a document identified from its PDF alone (sources_identify).
     id : str | None
         OpenAlex work id (`W…`); None for Crossref.
     doi : str | None
@@ -58,10 +59,14 @@ class SourceWork:
     year_doi : str | None
         The DOI whose Crossref print or issue date gave `year` (sources_identify dates a found work so); None when `year`
         is the source's own.
+    venue, type : str | None
+        The journal or proceedings of the primary location and the work type, as the source names them.
+    locations : tuple[str, ...]
+        The landing-page and PDF URLs of every location, in source order (a repository copy among them).
 
     """
 
-    source: Literal["openalex", "crossref"]
+    source: Literal["openalex", "crossref", "pdf"]
     id: str | None
     doi: str | None
     title: str | None
@@ -71,6 +76,9 @@ class SourceWork:
     open_access: schema.OpenAccess | None
     referenced_ids: tuple[str, ...]
     year_doi: str | None = None
+    venue: str | None = None
+    type: str | None = None
+    locations: tuple[str, ...] = ()
 
 
 def short_id(value: object) -> str | None:
@@ -95,6 +103,8 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
     authorships = data.get("authorships")
     references = data.get("referenced_works")
     year = data.get("publication_year")
+    primary, locations = data.get("primary_location"), data.get("locations")
+    venue = primary.get("source") if isinstance(primary, dict) else None
     return SourceWork(
         source="openalex",
         id=work_id,
@@ -109,6 +119,15 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
         publication_date=_text(data.get("publication_date")),
         open_access=schema.OpenAccess(is_oa=is_oa, url=_text(access.get("oa_url"))) if isinstance(is_oa, bool) and isinstance(access, dict) else None,
         referenced_ids=tuple(short for reference in (references if isinstance(references, list) else []) if (short := short_id(reference))),
+        venue=_text(venue.get("display_name")) if isinstance(venue, dict) else None,
+        type=_text(data.get("type")),
+        locations=tuple(
+            url
+            for location in (locations if isinstance(locations, list) else [])
+            if isinstance(location, dict)
+            for url in (_text(location.get("landing_page_url")), _text(location.get("pdf_url")))
+            if url
+        ),
     )
 
 

@@ -297,9 +297,12 @@ IMAGES = schema.ImageBinding(pdf_sha256=_BINDINGS[_KEYS[0]].pdf_sha256, pages=[1
 )
 def test_projection_shows_the_three_states_of_a_paper_title(stamps: schema.EvidenceBinding | schema.ImageBinding | None, suffix: str) -> None:
     first = _with_bibliography(_project().works[_KEYS[0]], stamps)  # a stale stamp holds the binding of another PDF
+    unclassified = {row["id"]: row for row in _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["papers"]}
+    first = first.model_copy(update={"checks": [*first.checks, _check(first, "classification", _BINDINGS[_KEYS[0]])]})
     papers = {row["id"]: row for row in _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["papers"]}
-    assert papers["P1"]["title"] == "First" + suffix
-    assert papers["P2"]["title"] == "Second [ungeprüft]"  # no PDF and no statement, still a title that shows its status
+    assert (unclassified["P1"]["title"], papers["P1"]["title"]) == ("First" + suffix + " [Einordnung ungeprüft]", "First" + suffix)
+    assert papers["P2"]["title"] == "Second [ungeprüft] [Einordnung ungeprüft]"  # no PDF and no statement, still a title that shows its status
+    assert (unclassified["P1"]["method"], unclassified["P1"]["area"]) == (papers["P1"]["method"], papers["P1"]["area"])  # the label is no value
     assert (papers["P1"]["id"], papers["P1"]["cite"], papers["P1"]["year"], papers["P1"]["dateKey"]) == ("P1", "Alpha (2020)", 2020, 20200100)
 
 

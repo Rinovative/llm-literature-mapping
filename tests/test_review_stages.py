@@ -13,12 +13,15 @@ Responsibilities:
     a missing or repeated decision, a choice not offered), and the refusal with a plain ValueError of an answer replaced
     while its stage runs and of a recorded answer refused on replay; the refusal of an input changed after the gated
     file but before the record (no record is published), of models other than the prepared ones, of a group that is no
-    real folder directly in the run folder, of an existing group folder and of a run folder inside the project
+    real folder directly in the run folder, of an existing group folder and of a run folder inside the project, and of
+    a screening key that is no OpenAlex id (`../W1` beside a valid `W1.yaml` above the ledger) before that file is read
   - Check that a preparation becomes the group folder only complete: an interrupted one leaves no group folder and its
     files in a hidden folder
   - Check that an answer replaced during its parse and restored afterwards is parsed from the bytes its record binds
   - Check a metadata group: its first two pages each rendered alone, a task without vocabulary or targets, the refusal
-    of the statement pass's ingest; worker, checker and correction tasks that state where quotes go and that a
+    of the statement pass's ingest; records binding the seven taxonomy files and the vocabulary without its
+    classification lists, as before the classification, so a vocabulary edit leaves the chain valid; worker, checker
+    and correction tasks that state where quotes go and that a
     candidate's reason goes only with reject, and the checker's that a refused position gets an objection; that they
     exempt the byline quote from the minimum length, name the e-mail and IEEE annotations and the other version's name
     rule (only initials added), while the statement tasks keep the minimum; the refusal
@@ -76,6 +79,7 @@ from test_review_manifest import ALPHA, BETA, DELTA, EPSILON, GAMMA, KAPPA, PAGE
 
 from src import common, evidence
 from src.evidence import evidence_text as text
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 from src.review import review_gate
@@ -87,8 +91,8 @@ GROUP = "g1"
 KEYS = [BETA, EPSILON, GAMMA]
 MODELS = {role: model.ModelConfig(model=f"{role}-model", effort="high") for role in ("worker", "checker", "arbiter")}
 CONTACT = {"page": 1, "place": "Abstract", "quote": "The contact model resolves every collision between two particles."}
-TITLE = {"page": 1, "place": "Title", "quote": "Some unidentified paper title with several words."}
-IDENTITY = {"doi": "10.1/x", "title": "Some unidentified paper title with several words"}
+TITLE = {"page": 1, "place": "Title", "quote": "Some unidentified paper title with several words"}
+IDENTITY = {"branch": "lookup", "lookup": "title", "title": TITLE["quote"], "title_quote": TITLE}  # the query is the quote
 SEARCH = "Pages 1 and 2 state nothing of it"
 WORKER: dict[str, list[dict[str, Any]]] = {
     BETA: [
@@ -97,7 +101,7 @@ WORKER: dict[str, list[dict[str, Any]]] = {
         {"item": "implementations[B2]", "action": "keep", "quotes": [CONTACT]},
         *({"item": slot, "action": "keep"} for slot in manifest.SLOTS),
     ],
-    EPSILON: [{"item": "identity", "action": "propose_identity", "value": IDENTITY, "quotes": [TITLE]}],
+    EPSILON: [{"item": "identity", "action": "propose_identity", "value": IDENTITY}],
 }
 # The worker's answer of the disputed chain: matrix.scope kept without its search, which the gate refuses
 SCOPE_REFUSED = {
@@ -241,8 +245,8 @@ def test_the_arbiter_accepts_an_offered_ref_or_declines(choice: str, route: tupl
 
 
 # ---------------------------------------------------------------- the file protocol
-def _write_project(root: Path, cache: Path) -> Path:
-    """Write the in-memory project to a folder; a work with page texts gets a PDF of fake bytes and a cache file for them."""
+def _write_project(root: Path, cache: Path, *, classified: bool = True) -> Path:
+    """Write the in-memory project; a work with page texts gets a fake PDF, a cache file and (`classified`) a current classification check."""
     project = root / "demo"
     for name in ("taxonomy", "works", "resources", "pdfs"):
         (project / name).mkdir(parents=True)
@@ -256,6 +260,11 @@ def _write_project(root: Path, cache: Path) -> Path:
             data["metadata"]["pdf"]["sha256"] = sha256 = hashlib.sha256(pdf).hexdigest()
             (project / "pdfs" / f"{key}.pdf").write_bytes(pdf)
             _cache(cache, sha256, PAGES[key])
+            if classified:  # a current classification check, so its item is offered only where a case removes it
+                binding = schema.EvidenceBinding(pdf_sha256=sha256, pages_sha256=text._pages_sha256(PAGES[key]), extractor=text.TEXT_LAYER)
+                digest = checks.item_digest(schema.Work.model_validate(data), "classification", binding)
+                check = {"field": "classification", "outcome": "confirmed", "digest": digest, "evidence": binding.model_dump()}
+                data["checks"] = [*data["checks"], check | {"worker": "w", "checker": "c", "run": "old"}]
         store.write_record(project / "works" / f"{key}.yaml", schema.Work.model_validate(data))
     for key, resource in PROJECT.resources.items():
         store.write_record(project / "resources" / f"{key}.yaml", resource)
@@ -454,7 +463,7 @@ def test_a_chain_through_every_stage_gives_every_terminal_state(at: Callable[[st
         model.Candidate.model_validate(OBJECTIONS["matrix.scope"]["proposal"]),
         {"worker": "worker-model", "checker": "checker-model"},
     )
-    assert [(entry.work, entry.item, entry.value) for entry in outcome.identity] == [(EPSILON, "identity", IDENTITY)]
+    assert [(entry.work, entry.item, entry.value) for entry in outcome.identity] == [(EPSILON, "identity", {"proposal": IDENTITY, "identity": None})]
     assert [entry.reasons for entry in outcome.items if entry.state == "unresolved"] == [["not identified"], ["no PDF"]]
     record = model.StageRecord.model_validate_json((chain.folder / "checker.record.json").read_bytes())
     assert (sorted(record.bindings), record.upstream) == (sorted([ALPHA, BETA, EPSILON]), "worker")  # ALPHA: the added relation's target
@@ -668,6 +677,26 @@ def test_an_existing_group_and_a_run_folder_inside_the_project_are_refused(at: C
             stages.prepare_worker(chain.project, KEYS, chain.run, name, chain.cache, MODELS)
 
 
+def test_a_screening_key_that_is_no_openalex_id_is_refused_before_a_file_outside_the_ledger_is_read(
+    at: Callable[[str], Chain], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = at("prepared")
+    (chain.project / "candidates").mkdir()
+    outside = chain.project / "W1.yaml"  # `candidates/../W1.yaml`: a valid W1 candidate above the ledger
+    discovery = {"run": "r1", "route": "seed", "level": 0}
+    store.write_record(outside, schema.Candidate.model_validate({"id": "W1", "title": "Title W1", "discoveries": [discovery]}))
+    digest, noted = stages._digest, list[Path]()
+
+    def noting(path: Path) -> str | None:  # every file a stage notes is hashed here
+        noted.append(path.resolve())
+        return digest(path)
+
+    monkeypatch.setattr(stages, "_digest", noting)
+    with pytest.raises(ValueError, match=r"candidate id '\.\./W1' does not match"):
+        stages.prepare_worker(chain.project, ["../W1"], chain.run, "g2", chain.cache, MODELS, items="screening")
+    assert outside.resolve() not in noted
+
+
 def test_an_interrupted_preparation_leaves_no_group_and_its_files_in_a_hidden_folder(
     at: Callable[[str], Chain], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -714,7 +743,7 @@ def _append_blocks(chain: Chain) -> None:
         (lambda chain: (chain.folder / "outcome.yaml").write_text("run: edited\n"), "files differ.*outcome.yaml"),
         (lambda chain: _retitle(chain.project, BETA), f"owners differ.*works/{BETA}.yaml"),
         (lambda chain: _retitle(chain.project, DELTA), f"targets differ.*works/{DELTA}.yaml"),
-        (_edit_pages, f"bindings differ.*{BETA}"),
+        (_edit_pages, "manifest.yaml differs"),  # new page texts stale BETA's classification check: its item is offered now
         (_append_blocks, "taxonomy differ.*building_blocks.yaml"),
         (lambda chain: (chain.folder / "outcome.record.json").unlink(), "missing.*outcome.record.json"),
     ],
@@ -781,13 +810,13 @@ def _forge(entries: list[Any]) -> None:
 
 
 def _forge_doi(chain: Chain) -> None:
-    """Replace the DOI of the accepted identity proposal in its gated result and in the outcome alike."""
+    """Replace the title of the accepted identity lookup in its gated result and in the outcome alike."""
 
     def gated(entries: list[Any]) -> None:
-        next(entry for entry in entries if entry["item"] == "identity")["result"]["value"]["doi"] = "10.9/forged"
+        next(entry for entry in entries if entry["item"] == "identity")["result"]["value"]["proposal"]["title"] = "A forged title"
 
     _edit("worker.gated.yaml", gated)(chain)
-    _edit("outcome.yaml", lambda outcome: outcome["identity"][0]["value"].update(doi="10.9/forged"))(chain)
+    _edit("outcome.yaml", lambda outcome: outcome["identity"][0]["value"]["proposal"].update(title="A forged title"))(chain)
 
 
 def _gate_refusal(entries: list[Any]) -> None:
@@ -873,6 +902,24 @@ def test_a_metadata_group_shows_the_first_two_pages_each_alone_and_no_vocabulary
     chain.answer("worker", {"candidates": {KAPPA: [correct(PUBLISHED)]}})
     with pytest.raises(ValueError, match="differs"):  # the statement pass's ingest of a metadata group
         chain.ingest("worker")
+
+
+# what a metadata record bound before the classification: the seven taxonomy files and the vocabulary's fields then
+SEVEN = ["guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords"]
+SHOWN = {"tiers", "clusters", "questions", "blocks", "physics", "method_tags", "matrix", "roles"}
+
+
+def test_a_metadata_record_binds_what_it_bound_before_the_classification_so_a_vocabulary_edit_leaves_it_valid(
+    bibliographic: Mapping[str, Path], tmp_path: Path
+) -> None:
+    """A metadata chain recorded before the classification replays; a statements chain binds the vocabularies (test_review_classification)."""
+    chain = Chain(shutil.copytree(bibliographic["correcting"], tmp_path / "correcting"))
+    whole = json.loads(model.canonical_json(model.vocabulary(store.load_project(chain.project), stages._RELATION_ROLES)))  # as it was digested
+    vocabulary = hashlib.sha256(model.canonical_json({field: whole[field] for field in SHOWN}).encode("utf-8")).hexdigest()
+    records = [model.StageRecord.model_validate_json((chain.folder / f"{stage}.record.json").read_bytes()) for stage in ("worker", "checker")]
+    assert [(sorted(record.taxonomy), record.vocabulary) for record in records] == [(sorted(f"{name}.yaml" for name in SEVEN), vocabulary)] * 2
+    store.write_record(chain.project / "taxonomy" / "methods.yaml", [schema.VocabularyEntry(name="Lattice flows", description="d")])
+    _settle_dispute(chain, "adopt")  # its ingest replays the worker and checker records
 
 
 def test_the_metadata_tasks_state_where_quotes_and_reasons_go_and_that_a_refused_position_gets_an_objection(
@@ -1160,24 +1207,25 @@ def _reading(**fields: object) -> model.ImageReading:
 
 
 @pytest.mark.parametrize(
-    ("changed", "fields"),
+    ("base", "changed", "fields"),
     [
-        ({}, []),
-        ({"regions": REGIONS | {"year": "footer"}}, []),  # where a reader saw it does not count
-        ({"printed_byline": "Karl Kappa, Lena Lambda, Mia Mu"}, []),  # nor how a reader transcribed the byline
-        ({"page": 2}, ["page"]),
-        ({"version": "other"}, ["version"]),
-        ({"title": "Lattice Models of Granular Flows: A Review"}, ["title"]),
-        ({"names": [schema.AuthorName(family=family, given="K.") for family in ("Kappa", "Lambda", "Mu")]}, ["names"]),
-        ({"year": 2003}, ["year"]),
-        ({"year_kind": "online_first"}, ["year_kind"]),
-        ({"doi": "10.1/kappa"}, ["doi"]),
-        ({"byline": "compatible"}, ["byline"]),
+        ({}, {}, []),
+        ({}, {"regions": REGIONS | {"year": "footer"}}, []),  # where a reader saw it does not count
+        ({}, {"printed_byline": "Karl Kappa, Lena Lambda, Mia Mu"}, []),  # nor how a reader transcribed the byline
+        ({}, {"page": 2}, ["page"]),
+        ({}, {"version": "other"}, ["version"]),
+        ({}, {"title": "Lattice Models of Granular Flows: A Review"}, ["title"]),
+        ({}, {"names": [schema.AuthorName(family=family, given="K.") for family in ("Kappa", "Lambda", "Mu")]}, ["names"]),
+        ({}, {"year": 2003}, ["year"]),
+        ({}, {"year_kind": "online_first"}, ["year_kind"]),
+        ({"version": "other", "byline": "compatible"}, {"year": 2003, "year_kind": "online_first"}, []),  # another keeps the identified year
+        ({}, {"doi": "10.1/kappa"}, ["doi"]),
+        ({}, {"byline": "compatible"}, ["byline"]),
     ],
 )
-def test_two_readings_agree_only_in_every_compared_field(changed: Mapping[str, object], fields: list[str]) -> None:
-    base = _reading()
-    assert stages._differ(base, base.model_copy(update=dict(changed))) == fields
+def test_two_readings_agree_only_in_every_compared_field(base: Mapping[str, object], changed: Mapping[str, object], fields: list[str]) -> None:
+    reading = _reading(**base)
+    assert stages._differ(reading, reading.model_copy(update=dict(changed))) == fields
 
 
 ZOE = [{"family": "Zeta", "given": "Zoe"}]  # ZETA's identified author

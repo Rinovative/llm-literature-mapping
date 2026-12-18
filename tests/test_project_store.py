@@ -377,8 +377,8 @@ def test_stray_entries_in_record_and_taxonomy_folders_are_refused(project_dir: P
     (project_dir / "taxonomy" / "drafts").mkdir()
     assert violations(project_dir) == [
         "resources/sub: not a record file; only <key>.yaml files belong here",
-        "taxonomy/drafts: not a taxonomy file; only the seven taxonomy files belong here",
-        "taxonomy/typo.yaml: not a taxonomy file; only the seven taxonomy files belong here",
+        "taxonomy/drafts: not a taxonomy file; only the seven taxonomy files and the vocabularies belong here",
+        "taxonomy/typo.yaml: not a taxonomy file; only the seven taxonomy files and the vocabularies belong here",
         "works/notes.txt: not a record file; only <key>.yaml files belong here",
     ]
 

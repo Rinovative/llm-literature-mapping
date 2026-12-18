@@ -158,7 +158,7 @@ def _edit_project(project: Path) -> None:
     work["claims"]["result"] = {"text": "Contacts", "locator": UNVERIFIED}
     work["matrix"]["cells"] = {"mass": None}
     work["relations"] = [{"id": "r1", "role": "uses", "target": ALPHA, "detail": "uses it", "citing": UNVERIFIED}]
-    work["checks"] = [OLD_CHECK | {"checker": "c", "run": "old"}]
+    work["checks"] = [*work["checks"], OLD_CHECK | {"checker": "c", "run": "old"}]  # its classification check kept
     store.write_record(path, schema.Work.model_validate(work))
     path = project / "resources" / "rig.yaml"
     rig = store.read_yaml(path)
@@ -265,6 +265,9 @@ def test_apply_writes_the_accepted_outcomes_with_checks_audit_and_report(at: Cal
     assert report.replaced == sorted(TARGETS)
     project = store.load_project(root.project)
     beta, rig = project.works[BETA], project.resources["rig"]
+    classified = [check for check in beta.checks if check.field == manifest.CLASSIFICATION]  # the fixture's, kept: no item offered
+    assert [check.run for check in classified] == ["old"]
+    beta = beta.model_copy(update={"checks": [check for check in beta.checks if check not in classified]})
     written = {check.field: check.outcome for check in beta.checks}
     assert written == {
         "claims.result": "corrected",
@@ -864,7 +867,7 @@ def bibliographic(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Write the demo project with earlier checks of title and year on BETA and GAMMA."""
     root = tmp_path_factory.mktemp("bibliographic")
     (root / "cache").mkdir()
-    _write_project(root, root / "cache")
+    _write_project(root, root / "cache", classified=False)
     for key in (BETA, GAMMA):
         _rewrite(root / "demo", key, lambda work: work.update(checks=EARLIER))
     return root

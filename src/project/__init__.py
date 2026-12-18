@@ -13,8 +13,10 @@ Provides:
   works with a current checked bibliography and keeps every other work's key and PDF name, and `classify`, that naming
   eligibility of a work against its binding
 - schema: pydantic records of every project file (settings, taxonomy, works, resources, candidates) and `resolve_field`
-- store: `load_project` with cross-file validation, `validate_records`, `read_yaml`, `parse_yaml`, `dump_record` and
-  `write_record`
+- store: `load_project` with cross-file validation, `validate_records`, `classification_problems`, `read_yaml`,
+  `parse_yaml`, `dump_record` and `write_record`
+- vocabulary: `install`, the one installation of an approved area and method vocabulary into a project, retiring the
+  entries it no longer names
 """
 
 from . import project_candidates as candidates
@@ -24,5 +26,6 @@ from . import project_keys as keys
 from . import project_rekey as rekey
 from . import project_schema as schema
 from . import project_store as store
+from . import project_vocabulary as vocabulary
 
-__all__ = ["candidates", "checks", "ids", "keys", "rekey", "schema", "store"]
+__all__ = ["candidates", "checks", "ids", "keys", "rekey", "schema", "store", "vocabulary"]

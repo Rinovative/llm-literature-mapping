@@ -4,8 +4,8 @@ Responsibilities:
   - Check a migration snapshot whose round trip passes: the page is written, the count of the explaining rule and
     `unexplained 0` are printed, the script exits 0 and `--report` writes the report
   - Check a snapshot whose template titles lack the marker of the unchecked bibliographies: the rule `d2_marker`
-    explains it, and each work without checked bibliography is printed with its concrete reason (a declared PDF without
-    sha256, no PDF declared) and counted
+    explains it, and each work without checked bibliography, and without checked classification, is printed with its
+    concrete reason (a declared PDF without sha256, no PDF declared) and counted
   - Check a snapshot with an unexplained difference: the page is written and the script exits 1
   - Check a project that carries a check: the page is written, one line says that the round trip does not apply, the
     bibliography diagnostics are still printed, the script exits 0 and `--report` writes no file
@@ -62,7 +62,7 @@ def _changed_title(paper: dict[str, Any]) -> None:
 
 
 def _legacy_title(paper: dict[str, Any]) -> None:
-    paper["title"] = paper["title"].removesuffix(dataset.MARKERS["de"])  # the legacy page has no marker; `d2_marker` explains it
+    paper["title"] = paper["title"].split(dataset.MARKERS["de"])[0]  # the legacy page has no marker nor label; `d2_marker` explains both
 
 
 def _arguments(
@@ -129,6 +129,9 @@ def test_the_marker_of_an_unchecked_bibliography_is_explained_and_its_work_liste
     assert f"bibliography unchecked\t{_KEYS[0]}\tthe record of PDF {_KEYS[0]}.pdf has no sha256\n" in printed  # declared, not filed
     assert f"bibliography unchecked\t{_KEYS[1]}\tno PDF declared\n" in printed
     assert "unchecked bibliographies\t2\n" in printed
+    assert f"classification unchecked\t{_KEYS[0]}\tthe record of PDF {_KEYS[0]}.pdf has no sha256\n" in printed  # the same reasons
+    assert f"classification unchecked\t{_KEYS[1]}\tno PDF declared\n" in printed
+    assert "unchecked classifications\t2\n" in printed
 
 
 def test_an_unexplained_difference_writes_the_page_and_exits_1(

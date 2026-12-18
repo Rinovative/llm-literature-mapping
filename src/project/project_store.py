@@ -1,7 +1,10 @@
 """Loading, cross-file validation and writing of a literature project folder (docs/PLAN.md sections 4.2 and 4.4).
 
 Responsibilities:
-  - Read `project.yaml`, the seven taxonomy files, `works/` and `resources/` through a safe YAML loader and the schema models
+  - Read `project.yaml`, the seven taxonomy files, the two optional classification vocabularies (`areas.yaml`,
+    `methods.yaml`), `works/` and `resources/` through a safe YAML loader and the schema models
+  - Judge a classification bundle against the project's admitted domain (`classification_problems`), the one validator
+    of the review's gate and apply
   - Read any YAML file or text with that loader and refuse its repeated keys (`read_yaml`, `parse_yaml`, public for other YAML inputs)
   - Check the references between the files and refuse the folder with one error that lists every violation; the same
     checks on records in memory (`validate_records`), for a producer that validates a composed project before writing it
@@ -25,6 +28,9 @@ Design principles:
     that restores every character
   - The loaded project is immutable; its mappings are sorted by key
   - A PDF copy never replaces a file: `copy_pdf` creates its target exclusively, so no later copy overwrites a verified one
+  - A stored classification is not judged on load: legacy and imported values stay readable as unchecked input, and
+    only the review's decision must lie in the admitted domain; a retired vocabulary entry is no new choice but stays
+    valid for the work that stores it, and a list of retired entries alone requires and admits no new value
 
 This module does NOT:
   - Create or migrate project folders, assign keys, verify quotes or write any file but the one of `write_record` and the
@@ -48,6 +54,7 @@ from . import project_schema as schema
 
 PDF_SOURCES = Path("reports") / "pdf_sources.tsv"  # the file a project's PDFs were taken from, per work
 PDF_SOURCES_HEADER: tuple[str, ...] = ("key", "pdf_name", "legacy_path", "sha256")
+VOCABULARIES = ("areas", "methods")  # the optional taxonomy files of the classification fields of the same name; a missing one is empty
 _NO_WRAP = 10**9  # a width no string reaches, so the dumper never folds a long string
 # Data that references point into, by the name `_check_references` gives its source, and what the skipped checks are called.
 _REFERENCE_TARGETS: Mapping[str, str] = MappingProxyType(
@@ -64,7 +71,7 @@ _REFERENCE_TARGETS: Mapping[str, str] = MappingProxyType(
 
 @dataclass(frozen=True, slots=True)
 class Taxonomy:
-    """The seven taxonomy files in file order."""
+    """The seven taxonomy files in file order, then the two optional classification vocabularies (`VOCABULARIES`)."""
 
     guiding_questions: tuple[schema.GuidingQuestion, ...]
     topic_clusters: tuple[schema.TopicCluster, ...]
@@ -73,6 +80,8 @@ class Taxonomy:
     method_families: tuple[schema.CodeLabel, ...]
     physics: tuple[schema.CodeLabel, ...]
     keywords: tuple[schema.KeywordGroup, ...]
+    areas: tuple[schema.VocabularyEntry, ...] = ()
+    methods: tuple[schema.VocabularyEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,18 +245,20 @@ def _read[T](path: Path, adapter: TypeAdapter[T], errors: list[str], folder: Pat
 
 
 def _read_taxonomy(folder: Path, errors: list[str]) -> tuple[Taxonomy, set[str]]:
-    """Read the seven taxonomy files and refuse any other entry; return them with the names of the files that did not load."""
+    """Read the taxonomy files, a missing vocabulary as empty, and refuse any other entry; return them and the files that did not load."""
     directory = folder / "taxonomy"
     files = {f"{field.name}.yaml" for field in fields(Taxonomy)}
     if directory.is_dir():
         errors.extend(
-            f"taxonomy/{path.name}: not a taxonomy file; only the seven taxonomy files belong here"
+            f"taxonomy/{path.name}: not a taxonomy file; only the seven taxonomy files and the vocabularies belong here"
             for path in sorted(directory.iterdir())
             if path.name not in files
         )
     unloaded: set[str] = set()
 
     def read[M: BaseModel](name: str, adapter: TypeAdapter[list[M]]) -> tuple[M, ...]:
+        if name in VOCABULARIES and not ((path := directory / f"{name}.yaml").exists() or path.is_symlink()):  # a dangling link refuses
+            return ()
         items = _read(directory / f"{name}.yaml", adapter, errors, folder)
         if items is None:
             unloaded.add(name)
@@ -261,6 +272,8 @@ def _read_taxonomy(folder: Path, errors: list[str]) -> tuple[Taxonomy, set[str]]
         method_families=read("method_families", TypeAdapter(list[schema.CodeLabel])),
         physics=read("physics", TypeAdapter(list[schema.CodeLabel])),
         keywords=read("keywords", TypeAdapter(list[schema.KeywordGroup])),
+        areas=read("areas", TypeAdapter(list[schema.VocabularyEntry])),
+        methods=read("methods", TypeAdapter(list[schema.VocabularyEntry])),
     )
     return taxonomy, unloaded
 
@@ -433,6 +446,8 @@ def _check_references(
         ("taxonomy/building_blocks.yaml", "building block id", [entry.id for entry in taxonomy.building_blocks]),
         ("taxonomy/method_families.yaml", "method family code", [entry.code for entry in taxonomy.method_families]),
         ("taxonomy/physics.yaml", "physics code", [entry.code for entry in taxonomy.physics]),
+        ("taxonomy/areas.yaml", "area", [entry.name for entry in taxonomy.areas]),
+        ("taxonomy/methods.yaml", "method", [entry.name for entry in taxonomy.methods]),
         ("project.yaml", "tier key", [tier.key for tier in tiers]),
         ("project.yaml", "matrix column key", columns),
         ("project.yaml", "matrix code", codes),
@@ -487,6 +502,72 @@ def validate_records(
     if errors:
         lines = ["Invalid project records:", *(f"- {error}" for error in errors)]
         raise ValueError("\n".join(lines))
+
+
+def classification_problems(
+    value: schema.Classification,
+    settings: schema.ProjectSettings,
+    taxonomy: Taxonomy,
+    *,
+    stored: schema.Classification | None = None,
+    new: Mapping[str, str] = MappingProxyType({}),
+) -> list[str]:
+    """Return a reason per way a classification bundle leaves the project's admitted domain, none when it is admitted.
+
+    The one validator of a classification the review decides (module notes). A list's current entries decide whether
+    its field is required (`area`) or must be null, so a list of retired entries alone counts as none; `stored` is the
+    work's current bundle, whose retired `area` or `method` stays admitted for that field; `new` maps the fields
+    (`area`, `method`) whose value is proposed as a new entry of a list with current entries to its description, so
+    the value must stand outside that list and form a `schema.VocabularyEntry` with it.
+    """
+    problems: list[str] = []
+    tiers = {tier.key: tier.core for tier in settings.tiers}
+
+    def scalar(name: str, given: str | None, known: Collection[str]) -> None:
+        if known and given not in known:
+            problems.append(f"{name} {given!r} is no {name} of the project" if given is not None else f"{name} is required: the project has {name}s")
+        elif not known and given is not None:
+            problems.append(f"{name} must be null: the project has no {name}")
+
+    def listed(name: str, given: Sequence[str], known: Collection[str]) -> None:
+        if unknown := [entry for entry in given if entry not in known]:
+            problems.append(f"{name} {unknown} are no entries of the project")
+        if len(set(given)) != len(given):
+            problems.append(f"{name} repeat entries")
+
+    def chosen(name: str, given: str | None, entries: Sequence[schema.VocabularyEntry], *, required: bool) -> None:
+        active, retired = {entry.name for entry in entries if not entry.retired}, {entry.name for entry in entries if entry.retired}
+        kept = name not in new and given in retired and stored is not None and getattr(stored, name) == given  # the retired value it holds
+        if given is None:
+            if name in new or (required and active):
+                problems.append(f"{name} is required: the project lists {name}s" if name not in new else f"{name} is marked new without a value")
+        elif not active and not kept:
+            problems.append(f"{name} must be null: the project lists no current {name}")
+        elif name in new and given in active | retired:
+            problems.append(f"{name} {given!r} is marked new but stands in the project's list")
+        elif name in new:
+            try:
+                schema.VocabularyEntry(name=given, description=new[name])
+            except ValidationError as error:
+                problems.append(f"{name} {given!r} is no vocabulary entry: {'; '.join(entry['msg'] for entry in error.errors(include_url=False))}")
+        elif given not in active and not kept:
+            problems.append(f"{name} {given!r} is no current entry of the project's list; a new value is marked new")
+
+    scalar("tier", value.tier, tiers)
+    scalar("cluster", value.cluster, {cluster.key for cluster in taxonomy.topic_clusters})
+    listed("also_clusters", value.also_clusters, {cluster.key for cluster in taxonomy.topic_clusters})
+    if (value.cluster is None and value.also_clusters) or value.cluster in value.also_clusters:
+        problems.append("also_clusters hold neither the primary cluster nor any cluster without a primary")
+    listed("method_tags", value.method_tags, {entry.code for entry in taxonomy.method_families})
+    chosen("area", value.area, taxonomy.areas, required=True)
+    chosen("method", value.method, taxonomy.methods, required=False)
+    if value.contribution is None:
+        problems.append("contribution is required")
+    if value.method_short is not None and not value.method_short.strip():
+        problems.append("method_short is blank: null when the paper names no method")
+    if value.tier in tiers and value.core != tiers[value.tier]:
+        problems.append(f"core must be {tiers[value.tier]}, the core of tier {value.tier}")
+    return problems
 
 
 def load_project(folder: Path) -> Project:

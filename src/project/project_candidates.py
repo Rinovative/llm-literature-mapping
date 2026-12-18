@@ -26,6 +26,8 @@ Design principles:
     `schema.normalize_doi` for the comparison and stays as stored
   - Fail closed: a stray entry, a file name that is not its candidate's id, a DOI two candidate files share, an exclusion
     of no candidate and a repeated exclusion refuse the ledger
+  - A candidate id becomes a path only through `file`, which refuses an id that is no OpenAlex id before any path
+    exists, so no id names a file outside `candidates/`
 
 This module does NOT:
   - Take the project lock or check that a ledger it is given is current: the commands that call it hold
@@ -42,6 +44,7 @@ Notes:
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -99,6 +102,14 @@ def _read[T](path: Path, adapter: TypeAdapter[T], errors: list[str]) -> T | None
     else:
         return _valid(adapter, data, label, errors)
     return None
+
+
+def _candidate(path: Path, errors: list[str]) -> schema.Candidate | None:
+    """Return the validated candidate file, after appending its violations and a candidate id that is not the file name."""
+    candidate = _read(path, _CANDIDATE, errors)
+    if candidate is not None and candidate.id != path.stem:
+        errors.append(f"{FOLDER}/{path.name}: id {candidate.id!r} differs from the file name")
+    return candidate
 
 
 def _exclusions(path: Path, errors: list[str]) -> list[tuple[int, schema.CandidateExclusion]]:
@@ -163,9 +174,7 @@ def load(folder: Path) -> Ledger:
         if path.name == EXCLUSIONS and path.is_file():
             exclusions = _exclusions(path, errors)
         elif path.is_file() and path.suffix == ".yaml":
-            candidate = files[path.stem] = _read(path, _CANDIDATE, errors)
-            if candidate is not None and candidate.id != path.stem:
-                errors.append(f"{FOLDER}/{path.name}: id {candidate.id!r} differs from the file name")
+            files[path.stem] = _candidate(path, errors)
         else:
             errors.append(f"{FOLDER}/{path.name}: not a ledger entry; only <id>.yaml, {EXCLUSIONS} and {RUNS}/ belong here")
     _check(files, exclusions, errors)
@@ -173,6 +182,63 @@ def load(folder: Path) -> Ledger:
         raise ValueError("\n".join([f"Invalid candidate ledger {directory}:", *(f"- {error}" for error in errors)]))
     candidates = {name: candidate for name, candidate in sorted(files.items()) if candidate is not None}
     return Ledger(MappingProxyType(candidates), tuple(exclusion for _, exclusion in exclusions))
+
+
+def file(folder: Path, candidate_id: str) -> Path:
+    """Return the file `<folder>/candidates/<id>.yaml` of a candidate id, the one place that builds it.
+
+    Raises
+    ------
+    ValueError
+        If the id does not match `schema.OPENALEX_ID_PATTERN`, before a path is built from it.
+
+    """
+    if not re.fullmatch(schema.OPENALEX_ID_PATTERN, candidate_id):
+        msg = f"candidate id {candidate_id!r} does not match {schema.OPENALEX_ID_PATTERN}"
+        raise ValueError(msg)
+    return folder / FOLDER / f"{candidate_id}.yaml"
+
+
+def load_files(folder: Path, ids: Iterable[str]) -> Mapping[str, schema.Candidate]:
+    """Load and validate exactly the named candidate files of a project folder, for a stage that works on a few candidates.
+
+    Each file gets the validation `load` applies to it. The ledger-wide rules (a DOI held by two files, the exclusions)
+    are not applied, `exclusions.yaml` and the other files are not read.
+
+    Parameters
+    ----------
+    folder : Path
+        Project folder.
+    ids : Iterable[str]
+        The candidate ids, which name the files `<id>.yaml` (`file`).
+
+    Returns
+    -------
+    Mapping[str, schema.Candidate]
+        The candidates by id, every named one.
+
+    Raises
+    ------
+    ValueError
+        If an id is no OpenAlex id (`file`), before any file is touched; or if a named file is missing or invalid or its
+        candidate's id is not its file name, the message listing every violation.
+
+    """
+    names = list(dict.fromkeys(ids))
+    if invalid := [name for name in names if not re.fullmatch(schema.OPENALEX_ID_PATTERN, name)]:  # all named before a file is touched
+        msg = f"candidate ids {invalid} do not match {schema.OPENALEX_ID_PATTERN}"
+        raise ValueError(msg)
+    paths = {name: file(folder, name) for name in names}
+    errors: list[str] = []
+    found: dict[str, schema.Candidate] = {}
+    for name, path in paths.items():
+        if not path.is_file():
+            errors.append(f"{FOLDER}/{path.name}: no candidate file")
+        elif (candidate := _candidate(path, errors)) is not None:  # a misnamed one has its error: nothing is left out silently
+            found[name] = candidate
+    if errors:
+        raise ValueError("\n".join([f"Invalid candidate files of {folder / FOLDER}:", *(f"- {error}" for error in errors)]))
+    return MappingProxyType(found)
 
 
 def criteria_sha256(settings: schema.ProjectSettings) -> str:
@@ -184,7 +250,7 @@ def criteria_sha256(settings: schema.ProjectSettings) -> str:
 def _write(folder: Path, ledger: Ledger, candidate: schema.Candidate) -> Ledger:
     """Write the candidate's file and return the ledger holding it, the candidates in id order."""
     (folder / FOLDER).mkdir(exist_ok=True)
-    store.write_record(folder / FOLDER / f"{candidate.id}.yaml", candidate)
+    store.write_record(file(folder, candidate.id), candidate)
     return Ledger(MappingProxyType(dict(sorted({**ledger.candidates, candidate.id: candidate}.items()))), ledger.exclusions)
 
 

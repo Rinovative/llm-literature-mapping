@@ -34,9 +34,14 @@ Responsibilities:
     until it is removed; a Claude reader's prompt names the page images to open with Read, a Codex reader gets them
     attached with `-i` from that folder; the report notes a group whose two image readers run one model family (one
     model id prefix)
-  - Verify every finished group's chain and write the run's identification proposals and report, which names each
-    accepted identity reject with its reasons; read the proposals back strictly through the same model
-    (`read_proposals`) for the identification's next run
+  - Verify every finished group's chain and write the run's identification proposals (an index to each accepted
+    identity unit of the outcomes, module Notes) and report, which names each accepted identity reject with its reasons
+    and, in a statements run, each work whose classification stays pending (not accepted, or the work out of scope; in
+    a stopped group each work whose manifest there holds the item or leaves it out of scope) with its reasons and every
+    new vocabulary value worker and checker agreed on; read the proposals back strictly through the same model
+    (`read_proposals`) and replay them for the identification's next run (`accepted`: each unit and its deciding models
+    rebuilt from its group's frozen stage chain, a work still as it was reviewed gated again, any other, one whose PDF or
+    page texts are unavailable included, not replayed; no request, so after an apply of a mixed run as well)
 
 Design principles:
   - Every stage function, file write and file move runs on the main thread (the SIGTERM contract of `common.files`),
@@ -67,7 +72,7 @@ This module does NOT:
   - Gate answers, decide outcomes or write project records (`review_stages`, `review_apply`)
   - Delete a file: a file moved aside keeps its bytes under its new name, the hidden `.prepare-*` folder of an
     interrupted preparation stays where it is, listed in the report, and so does a `.superseded-*` folder
-  - Pass the proposals to the identification (its script does, through `read_proposals`)
+  - Pass the proposals to the identification or write identity fields (its script and the import do, through `accepted`)
 
 Notes:
   Run folder files beside the groups: `run.yaml`; per call `<group>.<stage>.call.<n>.out` (its raw stdout, created
@@ -75,7 +80,9 @@ Notes:
   status, timed out, interrupted, tokens, the reason it failed), a codex call's `.message` (the final message codex
   writes) and, when the call counts, `.answer.yaml` (linked as the stage's answer); moved aside
   `<group>.<stage>.gated.<n>.yaml` and `<group>.<stage>.answer.<n>.yaml` with the refusal in `.reason.txt` beside it;
-  and the derived `identification_proposals.yaml` and `report.md`, rewritten on every start.
+  and the derived `identification_proposals.yaml` and `report.md`, rewritten on every start. A proposal names the work,
+  group and ref of an accepted identity unit, the owner digest its outcome record binds, its binding, the deciding
+  models, and its gated proposal with the evidence (`review_gate`).
   Group state: no folder: prepare the worker; `outcome.record.json`: finished. No `worker.record.json` and a
   `models.yaml` other than this start's models: the folder, with any worker answer not yet ingested, is renamed whole to
   `<run>/.superseded-<group>.<n>` (n the first free number), the run folder synced, and the group prepared again. Else
@@ -138,17 +145,20 @@ from pathlib import Path
 from types import FrameType, MappingProxyType
 from typing import IO, Annotated, Any, Literal, Protocol
 
+import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
 import yaml
-from pydantic import AfterValidator, BaseModel, ConfigDict, TypeAdapter
+from pydantic import AfterValidator, BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 from src import common
 from src.extraction import extraction_inputs as inputs
 from src.project import project_candidates as candidates
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
+from src.sources import sources_identify as identify
 from src.sources import sources_search as search
 
-from . import review_apply, review_manifest
+from . import review_apply, review_gate, review_manifest
 from . import review_model as model
 from . import review_stages as stages
 
@@ -223,13 +233,20 @@ def _group_name(name: str) -> str:
 
 
 class Proposal(_Strict):
-    """An accepted identity proposal: the work, the DOI and title read from its PDF, its group and its ref."""
+    """An accepted identity proposal, an index to its group's outcome.
+
+    It names the work, group and ref, the sha256 of the work's record and the page texts it was decided on, the deciding
+    models, and the gated proposal with its evidence.
+    """
 
     work: schema.WorkKey
-    doi: str
-    title: str
     group: Annotated[str, AfterValidator(_group_name)]
     ref: schema.Sha256
+    owner: schema.Sha256
+    binding: schema.EvidenceBinding
+    decided: str
+    proposal: dict[str, JsonValue]
+    identity: dict[str, JsonValue] | None
 
 
 class Proposals(_Strict):
@@ -391,9 +408,9 @@ def _pinned(project: Path, plan: model.RunPlan, keys: Sequence[str]) -> None:
     """Refuse a planned candidate whose manifest, built from the current ledger and settings, differs from the digest its plan pinned."""
     if plan.screening is None or not keys:
         return
-    settings, ledger = store.load_project(project).settings, candidates.load(project)
-    built = {key: review_manifest.build_screening_manifest(ledger.candidates[key], settings) for key in keys if key in ledger.candidates}
-    if changed := [key for key in keys if key not in built or review_manifest.manifest_sha256(built[key]) != plan.screening.manifests[key]]:
+    settings, files = store.load_project(project).settings, candidates.load_files(project, keys)
+    built = {key: review_manifest.build_screening_manifest(candidate, settings) for key, candidate in files.items()}
+    if changed := [key for key in keys if review_manifest.manifest_sha256(built[key]) != plan.screening.manifests[key]]:
         msg = f"candidates {changed} are missing or changed their title, abstract or criteria since the run pinned them; nothing launched"
         raise ValueError(msg)
 
@@ -513,7 +530,9 @@ def _advance(run: _Run, group: _Group) -> str | None:
     while not group.stopped:
         if not os.path.lexists(folder):
             _pinned(run.project, run.plan, group.works)
-            stages.prepare_worker(run.project, group.works, run.run, group.name, run.cache, run.models, items=run.items)
+            stages.prepare_worker(
+                run.project, group.works, run.run, group.name, run.cache, run.models, items=run.items, reclassify=run.plan.reclassify
+            )
             continue
         if os.path.lexists(folder / "outcome.record.json"):
             return None
@@ -880,6 +899,29 @@ def _report(  # noqa: PLR0913 - the run's name and the five parts it reports
     return "\n".join(lines) + "\n"
 
 
+def _classifications(run: Path, outcomes: Sequence[model.GroupOutcome], stopped: Sequence[_Group]) -> str:
+    """Return a statements run's classification sections: pending works with state and reasons, then agreed new values.
+
+    A stopped group names each work whose manifest there holds the classification item or leaves the work out of scope.
+    """
+    units = [entry for outcome in outcomes for entry in outcome.items if entry.path in {review_manifest.CLASSIFICATION, ""}]
+    pending = [f"- {entry.work}: {'; '.join([entry.state, *entry.reasons])}" for entry in units if entry.state != "accepted"]
+    pending += [
+        f"- {found.key}: undecided, group {group.name} stopped: {group.reason}"
+        for group in stopped
+        for found in _manifests(run / group.name)
+        if not found.in_scope or any(item.path == review_manifest.CLASSIFICATION for item in found.items)
+    ]
+    agreed: list[str] = []
+    for entry in units:
+        if entry.state == "accepted" and entry.candidate is not None:
+            value = model.ClassificationValue.model_validate(entry.candidate.value)
+            agreed += [f"- {entry.work}: {field} {getattr(value, field)!r}: {description}" for field, description in value.new.items()]
+    lines = ["", "## Classification pending (not accepted, or the work out of scope)", "", *(pending or ["none"])]
+    lines += ["", "## New vocabulary values worker and checker agreed (apply adds them)", "", *(agreed or ["none"])]
+    return "\n".join(lines) + "\n"
+
+
 def _screening_report(outcomes: Sequence[model.GroupOutcome], pinned: model.ScreeningPlan, stopped: Sequence[_Group]) -> str:
     """Return the screening sections: each candidate's state, outcome and reasons or its stopped group, then the awaiting and the skipped ones.
 
@@ -914,6 +956,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     items: model.ItemMode = "statements",
     rescreen: _Rescreen = False,
     search_run: str | None = None,
+    reclassify: bool = False,
 ) -> RunResult:
     """Run or resume a review run: every group through its stages, then its identification proposals and report.
 
@@ -956,6 +999,9 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         A screening run's scope, pinned in its plan (`--search-run`) with that run's result digest and each planned
         candidate's support: only that complete search run's hits, the most supported first (module notes); never with
         named candidates. A resume must name the pinned one.
+    reclassify : bool
+        A statements run's `--reclassify`, kept in its plan (a resume must repeat it): every planned work in scope gets
+        its classification item, also one whose classification is checked; the previous bundle stays in the audit.
 
     Returns
     -------
@@ -1007,6 +1053,9 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     if (screening and works is not None) or (not screening and (rescreen is not False or search_run is not None)):
         msg = "a screening run selects candidates (default, --rescreen-all, --rescreen, --search-run), never works; only it selects candidates"
         raise ValueError(msg)
+    if reclassify and items != "statements":
+        msg = "--reclassify offers the classification items of a statements run; no other pass takes it"
+        raise ValueError(msg)
     if search_run is not None and not isinstance(rescreen, bool):
         msg = "--search-run scopes the default or the --rescreen-all selection, never the named candidates of --rescreen"
         raise ValueError(msg)
@@ -1017,7 +1066,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         msg = f"model ids must start with claude- or gpt-: {unknown}"
         raise ValueError(msg)
     resumed = screening and os.path.lexists(run / model.PLAN)  # its stored plan drives: no selection now, nor a check of its search run
-    plan = None if resumed else _plan(project, works, size, configs, items, rescreen, search_run)
+    plan = None if resumed else _plan(project, works, size, configs, items, rescreen, search_run).model_copy(update={"reclassify": reclassify})
     run.mkdir(parents=True, exist_ok=True)
     with review_apply.hold_run(run), _signals():
         plan = _settle(run, plan, (project.name, size, *_policy(rescreen), search_run))
@@ -1029,11 +1078,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
             stages.verify_chain(project, run, group.name, cache) for group in groups if os.path.lexists(run / group.name / "outcome.record.json")
         ]
         stopped = {group.name: group.reason for group in groups if group.stopped}
-        found = [
-            Proposal(work=item.work, **model.IdentityValue.model_validate(item.value).model_dump(), group=outcome.group, ref=str(item.ref))
-            for outcome in outcomes
-            for item in outcome.identity
-        ]
+        found = [_proposal(run, outcome.group, item) for outcome in outcomes for item in outcome.identity]
         proposals = Proposals(run=run.name, proposals=sorted(found, key=lambda proposal: proposal.work))
         common.files.replace_text(run / PROPOSALS, store.dump_record(proposals))
         summaries = {outcome.group: _summary(run / outcome.group, outcome) for outcome in outcomes}
@@ -1057,30 +1102,127 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
             pairs = sorted({(found.worker.model, found.checker.model) for found in read})
             family = [(worker, checker) for worker, checker in pairs if worker.split("-")[0] == checker.split("-")[0]]  # a family: its prefix
             report += "".join(f"\nImage readers of one model family: {worker}, {checker}.\n" for worker, checker in family)
+        if items == "statements":  # the gate refuses one model for worker and checker of a classification, one family it notes
+            report += _classifications(run, outcomes, [group for group in groups if group.stopped])
+            classified = [
+                name
+                for name in held
+                if not name.startswith(SUPERSEDED) and any(item.kind == "classification" for entry in _manifests(run / name) for item in entry.items)
+            ]
+            family = sorted(
+                {
+                    (held[name].worker.model, held[name].checker.model)
+                    for name in classified
+                    if len({getattr(held[name], role).model.split("-")[0] for role in ("worker", "checker")}) == 1
+                }
+            )
+            report += "".join(
+                f"\nClassification worker and checker of one model family (same family): {worker}, {checker}.\n" for worker, checker in family
+            )
         if plan.screening is not None:
             report += _screening_report(outcomes, plan.screening, [group for group in groups if group.stopped])
         common.files.replace_text(run / REPORT, report)
     return RunResult(report=run / REPORT, proposals=run / PROPOSALS, stopped=stopped)
 
 
-def read_proposals(path: Path) -> dict[str, model.IdentityValue]:
-    """Return the DOI and title by work key from an `identification_proposals.yaml` as `run` writes it.
+def _decided(item: model.ItemOutcome) -> str:
+    """Return the models that decided a unit as a proposal names them: `<role> <model>` by role, comma-separated."""
+    return ", ".join(f"{role} {name}" for role, name in item.decided.items())
+
+
+def _proposal(run: Path, group: str, item: model.ItemOutcome) -> Proposal:
+    """Return the export of an accepted identity unit: its outcome's ref, value and binding and the owner digest the outcome record binds."""
+    record = model.StageRecord.model_validate_json((run / group / "outcome.record.json").read_bytes())
+    value = item.value if isinstance(item.value, dict) else {}
+    return Proposal.model_validate(
+        {"work": item.work, "group": group, "ref": item.ref, "owner": record.owners[f"works/{item.work}.yaml"], "binding": item.binding}
+        | {"decided": _decided(item), "proposal": value.get("proposal"), "identity": value.get("identity")},
+    )
+
+
+def read_proposals(path: Path) -> dict[str, Proposal]:
+    """Return the proposals by work key of an `identification_proposals.yaml` as `run` writes it.
 
     Raises
     ------
     ValueError
-        Naming the file: no YAML, a missing `run` or `proposals`, an unknown field at either level, a work that is no
-        work key, a group that is no group name, a ref that is no sha256, a repeated work key, or a DOI or title that is
-        no `review_model.IdentityValue` (not a string with more than whitespace).
+        Naming the file: no YAML, a missing `run` or `proposals`, an unknown or missing field at either level, a work that
+        is no work key, a group that is no group name, a ref or owner that is no sha256, a binding that is no evidence
+        binding, a proposal that is no `review_model.IdentityValue`, or a repeated work key.
 
     """
     try:
         proposals = Proposals.model_validate(store.read_yaml(path))
-        found = {entry.work: model.IdentityValue(doi=entry.doi, title=entry.title) for entry in proposals.proposals}
+        for entry in proposals.proposals:
+            model.IdentityValue.model_validate(entry.proposal)
     except (ValueError, yaml.YAMLError) as error:  # a ValidationError and a decode error are ValueErrors
         msg = f"{path}: {error}"
         raise ValueError(msg) from error
     if repeated := sorted(work for work, count in Counter(entry.work for entry in proposals.proposals).items() if count > 1):
         msg = f"{path}: work keys repeated: {repeated}"
         raise ValueError(msg)
+    return {entry.work: entry for entry in proposals.proposals}
+
+
+def accepted(path: Path, project: Path, cache: Path) -> dict[str, identify.Accepted]:
+    """Return the proposals of a run's `identification_proposals.yaml` replayed against the project, for the identification.
+
+    Each must index an accepted identity unit that its group's frozen stage chain decides (`review_stages.frozen_unit`:
+    the worker's, the checker's and, where they decided, the correction's and the arbiter's records, each binding the one
+    before it and the files the live verification binds, all on one owner digest, PDF binding and pass of the work) with
+    the same value, binding, owner digest and deciding models, which the replay takes from that chain. On the work's
+    current record and page texts, when they are still those it was decided on (the owner digest and the binding), the
+    work's identity item rebuilt from them must equal the group's frozen manifest and
+    gating the unit's candidate again (`review_gate.gate`, no request) must give its ref, value and binding; a work
+    changed since (its proposal consumed or stale, which the identification tells apart and reports), one whose current
+    binding is unavailable included (no filed PDF, one PDFium cannot read, page texts the cache refuses), is not
+    replayed there (`replayed` False). The identification rechecks owner and binding under the project lock.
+
+    Raises
+    ------
+    ValueError
+        Naming the file and the work: a proposal `read_proposals` refuses, a group whose chain does not load or does not
+        decide the unit, a work that is no work of the project, or any of the above that does not hold.
+    FileNotFoundError
+        If the page-text cache folder is missing when a work's page texts are read.
+
+    """
+    run, loaded, found = path.resolve().parent, store.load_project(project), {}
+    for work, entry in read_proposals(path).items():
+        try:
+            unit, record = stages.frozen_unit(run, entry.group, work, entry.ref)
+            frozen = next((manifest for manifest in _manifests(run / entry.group) if manifest.key == work), None)
+            current, owner = loaded.works[work], hashlib.sha256((project / "works" / f"{work}.yaml").read_bytes()).hexdigest()
+        except (ValueError, OSError, KeyError, yaml.YAMLError) as error:
+            msg = f"{path}: work {work}: the group {entry.group} does not replay: {error!r}"
+            raise ValueError(msg) from error
+        texts = None
+        try:  # an unavailable current binding leaves the proposal not replayed (stale), never refused: only its chain must hold
+            texts = inputs.pdf_pages(project, current, cache)[1]
+        except (ValueError, OSError, pdfium.PdfiumError):
+            if not cache.is_dir():  # a missing cache folder is the caller's error, not page texts the work lost
+                raise
+        value = model.canonical_json({"proposal": entry.proposal, "identity": entry.identity})
+        problems = {
+            "it differs from the unit its group's stage chain decided": (value, entry.binding, entry.owner, entry.decided)
+            != (model.canonical_json(unit.value), unit.binding, record.owners.get(f"works/{work}.yaml"), _decided(unit))
+        }
+        replayed = texts is not None and owner == entry.owner and checks.binding(texts) == entry.binding  # the work as it was reviewed
+        if replayed and texts is not None:
+            manifest = review_manifest.build_manifest(loaded, work, texts, record.items)
+            gated = (
+                review_gate.gate(loaded, manifest, unit.candidate, {work: texts}, layouts={}, run=run.name, group=entry.group)
+                if unit.candidate is not None
+                else None
+            )
+            problems["the frozen input differs from the current record and page texts"] = frozen != manifest
+            problems["gated again it differs"] = not isinstance(gated, model.Gated) or (
+                model.canonical_json(gated.value),
+                gated.binding,
+                gated.ref,
+            ) != (value, entry.binding, entry.ref)
+        if broken := [problem for problem, holds in problems.items() if holds]:
+            msg = f"{path}: work {work}: the identity proposal {entry.ref} does not replay: {'; '.join(broken)}"
+            raise ValueError(msg)
+        found[work] = identify.Accepted(run.name, entry.ref, entry.owner, entry.binding, _decided(unit), entry.proposal, entry.identity, replayed)
     return found

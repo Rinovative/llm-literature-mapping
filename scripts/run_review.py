@@ -15,6 +15,7 @@ Notes:
   Usage (from the checkout):
     python scripts/run_review.py run --project P --run R --cache C [--works K ...] [--group-size N] [--parallel N]
     [--attempts N] [--timeout-min N] [--worker M:E] [--checker M:E] [--arbiter M:E] [--items statements|metadata]
+    [--reclassify] (statements only)
     python scripts/run_review.py run --project P --run R --cache C --items screening [--rescreen-all | --rescreen ID ...]
     [--search-run Q] [--group-size N] [--parallel N] [--attempts N] [--timeout-min N] [--worker M:E] [--checker M:E]
     [--arbiter M:E] (no --works; --search-run not with --rescreen; the cache is required but not read)
@@ -67,6 +68,7 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     rescreen.add_argument("--rescreen-all", action="store_true", help="screening: also candidates decided under the current criteria")
     rescreen.add_argument("--rescreen", nargs="+", metavar="ID", help="screening: exactly these candidates, in this order")
     run.add_argument("--search-run", metavar="Q", help="screening: only the hits of complete search run Q, the most supported first")
+    run.add_argument("--reclassify", action="store_true", help="statements: classify every selected work again, also one checked")
     for role in review.run.ROLES:
         default = review.run.DEFAULT_MODELS[role]
         run.add_argument(
@@ -100,6 +102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             items=args.items,
             rescreen=args.rescreen if args.rescreen is not None else args.rescreen_all,
             search_run=args.search_run,
+            reclassify=args.reclassify,
         )
         print(result.report)
         for group, reason in result.stopped.items():

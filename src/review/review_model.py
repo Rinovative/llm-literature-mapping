@@ -34,7 +34,8 @@ Notes:
   proposal id `n<k>`); `identity` (propose_identity, reject); `metadata` (correct with the whole `BibliographyValue`, also
   when it agrees with the record, or reject with a reason), the one item of a work in the metadata pass (`ItemMode`);
   `screening` (correct with a `ScreeningValue`), the one item `screening.decision` of a candidate in the screening pass,
-  owned by the candidate and bound to no PDF.
+  owned by the candidate and bound to no PDF; `classification` (correct with the whole `ClassificationValue`, also when
+  it agrees with the record, or reject with a reason), the item `classification` of a work in the statements pass.
 
 """
 
@@ -64,6 +65,7 @@ ItemKind = Literal[
     "identity",
     "metadata",
     "screening",
+    "classification",
 ]
 # what a run reviews: the statement items of its works, their title-page bibliography, or its candidates' abstracts
 ItemMode = Literal["statements", "metadata", "screening"]
@@ -113,7 +115,9 @@ class Vocabulary(_Strict):
     """The values an answer may use; `roles` are the offered relation roles with their meaning.
 
     Blocks, physics and the matrix codes are closed: the gate refuses other values. `questions` and `method_tags` (the
-    method families) are offered as guidance only, since an implementation's question and families are free text.
+    method families) are offered as guidance to an implementation, whose question and families are free text; a
+    classification takes tiers (with `core`), clusters, method tags, `areas`, `methods` (the current entries, retired
+    ones left out) and `contributions` (identifier to label) as closed lists.
     """
 
     tiers: list[TierEntry]
@@ -124,12 +128,20 @@ class Vocabulary(_Strict):
     method_tags: list[schema.CodeLabel]
     matrix: MatrixEntry | None
     roles: dict[str, str]
+    core_tiers: list[str]
+    areas: list[schema.VocabularyEntry]
+    methods: list[schema.VocabularyEntry]
+    contributions: dict[schema.Contribution, str]
 
 
 def vocabulary(project: store.Project, roles: Mapping[str, str]) -> Vocabulary:
     """Return the vocabulary of the project with the relation roles a step offers, each with its meaning."""
-    taxonomy, matrix = project.taxonomy, project.settings.matrix
+    taxonomy, matrix, settings = project.taxonomy, project.settings.matrix, project.settings
     return Vocabulary(
+        core_tiers=[tier.key for tier in settings.tiers if tier.core],
+        areas=[entry for entry in taxonomy.areas if not entry.retired],
+        methods=[entry for entry in taxonomy.methods if not entry.retired],
+        contributions=dict(schema.CONTRIBUTION_LABELS[settings.language]),
         tiers=[TierEntry(key=tier.key, label=tier.label, description=tier.description) for tier in project.settings.tiers],
         clusters=[ClusterEntry(key=cluster.key, label=cluster.label) for cluster in taxonomy.topic_clusters],
         questions=list(taxonomy.guiding_questions),
@@ -274,10 +286,49 @@ class DescribedByValue(_Strict):
 
 
 class IdentityValue(_Strict):
-    """DOI and title a worker reads from the title block of a PDF whose work is not identified."""
+    """An identity proposal for a work the code could not identify, its quotes in the value (`review_gate` module notes, identity).
 
-    doi: _Text
-    title: _Text
+    `select` names an offered row by its selector (`candidate`) with the title and byline quotes, or an identifier quote
+    linking the row where the PDF does not print its title; `lookup` requests a bounded lookup of a quoted DOI or arXiv id
+    (`identifier`, `identifier_quote`) or title (`title`, `title_quote`); `pdf` identifies the document from its PDF alone
+    with title, names in byline order and year, given explicitly (null when none is evidenced, else with its quote). The
+    fields given are those set (`model_fields_set`): a field of another branch is refused even when null.
+    """
+
+    branch: Literal["select", "lookup", "pdf"]
+    candidate: _Text | None = None
+    lookup: Literal["doi", "arxiv", "title"] | None = None
+    identifier: _Text | None = None
+    title: _Text | None = None
+    names: list[schema.AuthorName] = []
+    year: int | None = None
+    title_quote: Quote | None = None
+    byline_quote: Quote | None = None
+    identifier_quote: Quote | None = None
+    year_quote: Quote | None = None
+
+    @model_validator(mode="after")
+    def _branch(self) -> Self:
+        """Refuse a field its branch does not take, even null, and a missing one it needs: a pdf's year set, also null."""
+        given = self.model_fields_set - {"branch"}
+        filled = {name for name in given if getattr(self, name) not in (None, [])}
+        by_id = {"lookup", "identifier", "identifier_quote"} if self.lookup != "title" else {"lookup", "title", "title_quote"}
+        allowed, needed = {
+            "select": ({"candidate", "title_quote", "byline_quote", "identifier", "identifier_quote"}, {"candidate", "byline_quote"}),
+            "lookup": (by_id, by_id),
+            "pdf": ({"title", "names", "year", "title_quote", "byline_quote", "year_quote"}, {"title", "names", "title_quote", "byline_quote"}),
+        }[self.branch]
+        rules = {
+            f"{self.branch} takes only {sorted(allowed)}": given <= allowed,
+            f"{self.branch} needs {sorted(needed)}": needed <= filled,
+            "pdf needs its year, null when none is evidenced": self.branch != "pdf" or "year" in given,
+            "select needs a title or an identifier quote": self.branch != "select" or bool(filled & {"title_quote", "identifier_quote"}),
+            "an identifier exactly with its quote": (self.identifier is None) == (self.identifier_quote is None),
+            "a year exactly with its quote": (self.year is None) == (self.year_quote is None),
+        }
+        if broken := [rule for rule, holds in rules.items() if not holds]:
+            raise ValueError("; ".join(broken))
+        return self
 
 
 class BibliographyValue(_Strict):
@@ -303,6 +354,24 @@ class ScreeningValue(_Strict):
     reasons: list[schema.Reason]
 
 
+class ClassificationValue(_Strict):
+    """The whole classification bundle of a work; `new` names the fields whose value is proposed as a new list entry, with its description.
+
+    `method_short` is the name the paper gives its method, evidenced by the candidate's one quote, null when it names none.
+    """
+
+    tier: str | None
+    cluster: str | None
+    also_clusters: list[str]
+    method_tags: list[str]
+    area: str | None
+    contribution: schema.Contribution
+    method: str | None
+    method_short: _Text | None
+    core: bool
+    new: dict[Literal["area", "method"], _Text] = {}
+
+
 # The value model of each kind; a proposal or completeness addition takes the model of its list.
 VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
     {
@@ -317,6 +386,7 @@ VALUE_MODELS: Mapping[str, type[BaseModel]] = MappingProxyType(
         "identity": IdentityValue,
         "metadata": BibliographyValue,
         "screening": ScreeningValue,
+        "classification": ClassificationValue,
         "implementations": ImplementationValue,
         "relations": RelationValue,
         "application_evidence": EvidenceValue,
@@ -716,7 +786,9 @@ class ScreeningPlan(_Strict):
 class RunPlan(_Strict):
     """Content of `run.yaml`: the project folder name, the group size asked for, the groups (each name once), the models and what the run reviews.
 
-    `screening` is the pinned selection of a screening run, left out of the file of any other pass.
+    `screening` is the pinned selection of a screening run, left out of the file of any other pass; `reclassify` (only
+    in the statements pass, left out of the file when false) offers the classification item of every planned work in
+    scope, also of one with a current check (`review_manifest.build_manifest`).
     """
 
     project: str
@@ -725,6 +797,7 @@ class RunPlan(_Strict):
     models: Models
     items: ItemMode = "statements"
     screening: ScreeningPlan | None = Field(default=None, exclude_if=lambda value: value is None)
+    reclassify: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("groups")
     @classmethod
@@ -743,6 +816,9 @@ class RunPlan(_Strict):
             raise ValueError(msg)
         if self.screening is not None and sorted(self.screening.manifests) != sorted(key for group in self.groups for key in group.works):
             msg = "the pinned manifests are not exactly the planned candidates"
+            raise ValueError(msg)
+        if self.reclassify and self.items != "statements":
+            msg = "only a statements run reclassifies"
             raise ValueError(msg)
         return self
 

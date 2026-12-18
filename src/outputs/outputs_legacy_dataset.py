@@ -41,7 +41,9 @@ Notes:
   `resources[].workReason` by `described_by` and `resources[].connections[].reason` by `work_links[<id>]` of its link.
   `papers[].title` by the whole bibliography (all four bibliographic fields, `outputs_checks.bibliography_state`): bare
   when evidenced by code, `outputs_checks.AGENT_MARKERS` when verified by agent, the D2 marker when unverified
-  (`title_marker`); `papers[].id`, `cite`, `year` and the ordering fields stay data.
+  (`title_marker`), then ` [<label>]` of `outputs_checks.CLASSIFICATION_LABELS` while the work's classification is
+  not checked, the one visible per-work label of an unchecked or stale classification, outside the method, area, core,
+  tag and cluster values the page filters and lays out by; `papers[].id`, `cite`, `year` and the ordering fields stay data.
   `componentHierarchy[].d` stays unmarked: a taxonomy description without locator, not a statement about a paper.
   Relation rows keep the legacy order by `legacy.index`; only `edges` rows write it back as `idx`. A relation keeps
   its legacy kind and position only where the kind fits its role: `component_use` for role `uses_block` (a block
@@ -380,9 +382,10 @@ class _Projector:
 
 
 def title_marker(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work, language: str) -> str:
-    """Return the marker after a paper title by its bibliography's state (module notes): none by code, the agent's by agent, else D2's."""
+    """Return the marker after a paper title (module notes): by its bibliography's state, then the label of an unchecked classification."""
     state = checks.bibliography_state(bindings, work)
-    return "" if state == "code" else (checks.AGENT_MARKERS if state else MARKERS)[language]
+    marker = "" if state == "code" else (checks.AGENT_MARKERS if state else MARKERS)[language]
+    return marker + ("" if checks.checked(bindings, work, "classification") else f" [{checks.CLASSIFICATION_LABELS[language]}]")
 
 
 def link_row(link: schema.Link) -> dict[str, Any]:

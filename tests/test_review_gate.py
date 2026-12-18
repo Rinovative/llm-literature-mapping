@@ -8,8 +8,36 @@ Responsibilities:
   - Check the refusals: unknown item, page texts of another PDF or none for the cited work, an action the kind does not
     take, unknown vocabulary id, a target that is no project work, a wrong or empty endpoint, the removal of an
     implementation a relation names, a quote that is not accepted, a surplus quote, a missing primary quote, a `cited`
-    quote without target PDF, an identity quote off page 1 or a title that is no quote there, and a selected reading
-    that differs from the effective value as JSON
+    quote without target PDF, an identity proposal with quotes outside its value, and a selected reading that differs
+    from the effective value as JSON
+  - Check one accepted identity proposal per branch (a selection by its title, by a later page's short title beside an
+    arXiv id on page 1 that the row's PDF location names, by a quoted DOI and by an arXiv id among the row's locations
+    under a changed title; a DOI and an arXiv lookup; a PDF-only identity with an unknown year, also on a title page
+    after a blank cover, and one whose year quote is a date of the review history or a dataset's year in the abstract,
+    kept without year, while a year of the title block or of a copyright line below the abstract stays) with the
+    evidence it keeps, its ref included, and the refusals: a reference-list DOI, a quote on a page after the document's
+    reference heading, the same title under another byline, an offered but unrelated row, a printed id of another row,
+    an arXiv path on another host, a later page's alias or identifier without title on page 1, an unlabelled DOI on page
+    1 in place of the title, a stamp whose label stands before a longer DOI than the whole one of its quote, a selector
+    nobody offered, an id not printed, of another kind, holding an e-mail address or cut from a longer DOI of the page
+    that prints it whole elsewhere, a year not printed, a PDF-only byline short of a name or with a given name it does
+    not print, a title quoted from the abstract (a PDF-only one, and a selection's of a cited paper beside a shared
+    surname), a linked selection whose byline stands only below the abstract, a title page without abstract or section
+    heading, a byline above the title, a PDF-only title or year off the title page, a title lookup other than its quote
+    or with an e-mail address (also with a fullwidth at sign), a selection without title or id, a field of another
+    branch even null and a PDF-only identity without its year
+  - Check the earlier ends of an identity's title block on real front matter, each beside its near miss: a
+    letter-spaced heading above the byline ending the block before a later abstract (a letter-spaced other word above
+    it ending none), and a heading-like line (letter-spaced with a colon, after a line number, a sentence opening with
+    `Highlights`) above an abstract's title, byline and year; that such a line alone makes no block (a sentence opening
+    with `Highlights`, a `Highlights` line below a `Background` section with a year); that a PDF-only byline printed
+    again below a `Highlights` line and split there by a blank line is still refused; and that a glued letter only an
+    affiliation line of the block prints is refused for a selection (its marks from its quote) and gated for a PDF-only
+    identity (its marks from its page)
+  - Check that a PDF-only identity keeps no unmarked year printed between its abstract heading and a letter-spaced
+    heading, a whole `Highlights`, `Graphical abstract` or `Article info` line or a heading-like line after a line
+    number above it, and that a first page without an abstract or section heading has no title block: a thesis cover
+    page, an ACM run of upper-case author entries, a heading after a line-number gutter
   - Check the metadata pass: a published bundle gated with its four fields and typed bibliography, a title page on
     physical page 2, the identified casing kept for a name or title equal but for case, each named refusal (a quote
     found only across pages or only fuzzily, wrong author order, a missing author, a year standing only elsewhere on the
@@ -141,8 +169,8 @@ PREMISE = {"page": 2, "place": "Section 2", "quote": "We build on the contact mo
 LEARNS = {"page": 3, "place": "Section 4", "quote": "The graph network learns the particle interactions from simulation data."}
 DRUM = {"page": 3, "place": "Section 5", "quote": "Tests on a rotating drum confirm the rollout."}
 CONTACT = {"page": 1, "place": "Abstract", "quote": "The contact model resolves every collision between two particles."}
-TITLE = {"page": 1, "place": "Title", "quote": "Some unidentified paper title with several words."}
-IDENTITY = {"doi": "10.1/x", "title": "Some unidentified paper title with several words"}
+TITLE = {"page": 1, "place": "Title", "quote": "Some unidentified paper title with several words"}
+IDENTITY = {"branch": "lookup", "lookup": "title", "title": TITLE["quote"], "title_quote": TITLE}  # EPSILON's title, looked up
 IMPLEMENTATION = {"name": "Mass update", "question": "How to keep mass?", "task": "Keep mass", "how": "Updates pairwise", "physics": ["G"]}
 FREE_TEXT = {"question": "Which update keeps the mass?", "family": "Numerische Verfahren"}  # no guiding question, a group name
 
@@ -249,19 +277,409 @@ def test_one_candidate_per_kind_is_gated(candidate: dict[str, Any]) -> None:
     assert (result.item, result.binding, len(result.ref)) == (candidate["item"], checks.binding(texts(ALPHA)), 64)
 
 
+TITLE_BLOCK = "Some unidentified paper title with several words\nEve Epsilon\narXiv:2101.00002v1 [cs.LG]\ndoi: 10.1000/x"
+IDENTIFIED = (f"{TITLE_BLOCK}\nReceived 2020\nAbstract\nWe extend Lattice Models of Granular Flow to sand.",)  # another title in the abstract
+IDENTIFIED += ("Short Alias Title\nPreprint doi: 10.1000/x, received 2021\nThe method.\nReferences\n[1] M. Other, Another paper, doi 10.1000/y",)
+IDENTIFIED += ("Appendix A\nData: doi 10.1000/w",)  # after the reference list of page 2
+_ROWS = {  # EPSILON's pinned rows: title, authors, DOI, locations and type
+    "W5": ("Some unidentified paper title with several words", ["Eve Epsilon"], "10.1000/x", [], "article"),
+    "W7": ("Short Alias Title", ["Eve Epsilon"], None, ["https://arxiv.org/pdf/2101.00002v1.pdf"], "preprint"),  # the short title of page 2
+    "W8": ("A Completely Renamed Journal Version", ["Eve Epsilon"], "10.1000/z", ["https://arxiv.org/abs/2101.00002"], "article"),
+    "W9": ("Some unidentified paper title with several words", ["Max Other"], None, [], "article"),  # same title, another byline
+    "W6": ("Another paper", ["Eve Epsilon"], "10.1000/y", [], "article"),  # cited on page 2
+    "W4": ("A Mirrored Version", ["Eve Epsilon"], None, ["https://example.net/arxiv.org/abs/2101.00002"], "article"),  # no arXiv host
+    "W3": ("Lattice Models of Granular Flow", ["Kurt Epsilon"], None, [], "article"),  # the paper page 1's abstract cites, a shared surname
+    "W2": ("Sand Flow Measurements", ["Eve Epsilon"], "10.5281/zenodo.1", [], "dataset"),  # the record of the paper's data
+}
+_PINNED = [
+    {"source": "openalex", "id": key, "doi": doi, "title": title, "authors": authors, "locations": locations, "type": kind, "doi_refused": None}
+    for key, (title, authors, doi, locations, kind) in _ROWS.items()
+]
+BYLINE_E = {"page": 1, "place": "Title block", "quote": "Eve Epsilon"}
+ARXIV_E = {"page": 1, "place": "Title block", "quote": "arXiv:2101.00002v1 [cs.LG]"}
+DOI_E = {"page": 1, "place": "Title block", "quote": "doi: 10.1000/x"}
+ALIAS = {"page": 2, "place": "Running head", "quote": "Short Alias Title"}
+CITED = {"page": 2, "place": "References", "quote": "doi 10.1000/y"}
+RUNNING_DOI = {"page": 2, "place": "Running head", "quote": "Preprint doi: 10.1000/x"}  # the DOI on a later page
+RECEIVED = {"page": 2, "place": "Running head", "quote": "received 2021"}
+RECEIPT = {"page": 1, "place": "Title block", "quote": "Received 2020"}  # a date of the review history
+ABSTRACT_TITLE = {"page": 1, "place": "Abstract", "quote": "Lattice Models of Granular Flow"}
+APPENDIX = {"page": 3, "place": "Appendix", "quote": "Data: doi 10.1000/w"}  # a page after the reference heading
+PDF_ONLY = {
+    "branch": "pdf",
+    "title": TITLE["quote"],
+    "names": [{"family": "Epsilon", "given": "Eve"}],
+    "year": None,
+    "title_quote": TITLE,
+    "byline_quote": BYLINE_E,
+}
+
+
+def _identity(value: dict[str, Any], pages: tuple[str, ...] = IDENTIFIED) -> model.Gated | model.Refused:
+    """Judge an identity proposal on EPSILON with its pinned rows and the page texts (by default those that print its identifiers)."""
+    project = dataclasses.replace(PROJECT, works=dict(PROJECT.works))
+    data = PROJECT.works[EPSILON].model_dump(mode="json")
+    data["metadata"]["identification"] = {"reason": "title search: no candidate passes", "candidates": _PINNED}
+    project.works[EPSILON] = schema.Work.model_validate(data)
+    given = text.PageTexts(SHA[EPSILON], pages, BINDING.extractor, "f" * 64)
+    found = manifest.build_manifest(project, EPSILON, given, "metadata")
+    candidate = model.Candidate.model_validate({"item": "identity", "action": "propose_identity", "value": value})
+    return gate.gate(project, found, candidate, {EPSILON: given}, layouts={}, run="run-1", group="g1")
+
+
 @pytest.mark.parametrize(
-    ("value", "quote", "reason"),
+    ("value", "link"),
     [
-        ({"doi": "10.1/x", "title": "A different paper on granular flow"}, TITLE, "proposed title"),  # a genuine quote, another title
-        (IDENTITY, {"page": 2, "place": "Section 1", "quote": "The second page describes the method in detail."}, "start on page 1"),
+        ({"branch": "select", "candidate": "W5", "title_quote": TITLE, "byline_quote": BYLINE_E}, None),
+        (  # a later page's alias beside an arXiv id on page 1 that the row's PDF location names, version and suffix dropped
+            {"branch": "select", "candidate": "W7", "title_quote": ALIAS, "identifier": "arXiv:2101.00002", "identifier_quote": ARXIV_E}
+            | {"byline_quote": BYLINE_E},
+            "arxiv:2101.00002 names W7",
+        ),
+        (
+            {"branch": "select", "candidate": "W5", "identifier": "10.1000/X", "identifier_quote": DOI_E, "byline_quote": BYLINE_E},
+            "10.1000/x names W5",
+        ),
+        (
+            {"branch": "select", "candidate": "W8", "identifier": "arXiv:2101.00002", "identifier_quote": ARXIV_E, "byline_quote": BYLINE_E},
+            "arxiv:2101.00002 names W8",  # a changed title, linked by the arXiv id among the row's locations
+        ),
+        ({"branch": "lookup", "lookup": "doi", "identifier": "10.1000/x", "identifier_quote": DOI_E}, None),
+        ({"branch": "lookup", "lookup": "arxiv", "identifier": "2101.00002v1", "identifier_quote": ARXIV_E}, None),
+        (PDF_ONLY, None),
+    ],
+    ids=["select", "linked-later-page-alias", "quoted-doi", "changed-title-link", "lookup-doi", "lookup-arxiv", "pdf-unknown-year"],
+)
+def test_an_identity_proposal_of_each_branch_is_gated_with_its_evidence(value: dict[str, Any], link: str | None) -> None:
+    result = _identity(value)
+    assert isinstance(result, model.Gated), result
+    assert isinstance(result.value, dict)
+    evidence = result.value["identity"]
+    assert result.value["proposal"] == value
+    assert (evidence is None) == (value["branch"] == "lookup")
+    if isinstance(evidence, dict):  # the verified locators, the link, the binding and the ref the identification keeps
+        assert (evidence["branch"], evidence["link"], evidence["binding"], evidence["run"], evidence["ref"]) == (
+            value["branch"],
+            link,
+            result.binding and result.binding.model_dump(mode="json"),
+            "run-1",
+            result.ref,
+        )
+        assert isinstance(evidence["byline"], dict)
+        assert evidence["byline"]["status"] in {"verified", "verified_normalized"}
+
+
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ({"branch": "lookup", "lookup": "doi", "identifier": "10.1000/y", "identifier_quote": CITED}, "before a reference heading"),
+        ({"branch": "select", "candidate": "W9", "title_quote": TITLE, "byline_quote": BYLINE_E}, "names none of the authors"),
+        ({"branch": "select", "candidate": "W6", "title_quote": TITLE, "byline_quote": BYLINE_E}, "no title quote prints the candidate's"),
+        (
+            {"branch": "select", "candidate": "W5", "title_quote": TITLE, "identifier": "arXiv:2101.00002", "identifier_quote": ARXIV_E}
+            | {"byline_quote": BYLINE_E},
+            "does not name the candidate W5",  # a printed id of another row
+        ),
+        ({"branch": "select", "candidate": "W404", "title_quote": TITLE, "byline_quote": BYLINE_E}, "no offered candidate"),
+        ({"branch": "lookup", "lookup": "doi", "identifier": "10.1000/q", "identifier_quote": DOI_E}, "printed as a whole token"),
+        ({"branch": "lookup", "lookup": "doi", "identifier": "2101.00002", "identifier_quote": ARXIV_E}, "a doi lookup names arxiv"),
+        (PDF_ONLY | {"year": 2020, "year_quote": BYLINE_E}, "no four-digit year printed"),
+        (PDF_ONLY | {"names": [{"family": "Epsilon", "given": "Eve"}, {"family": "Other"}]}, "does not show the names"),
+        (PDF_ONLY | {"names": [{"family": "Epsilon", "given": "Max"}]}, "does not show the names"),  # a given name the byline lacks
+        (PDF_ONLY | {"title": ABSTRACT_TITLE["quote"], "title_quote": ABSTRACT_TITLE}, "must stand in the title block of page 1"),
+        ({"branch": "select", "candidate": "W5", "byline_quote": BYLINE_E}, "select needs a title or an identifier quote"),
+        ({"branch": "lookup", "lookup": "doi", "identifier": "10.1000/w", "identifier_quote": APPENDIX}, "after the reference heading on page 2"),
+        (
+            {"branch": "select", "candidate": "W7", "title_quote": ALIAS, "byline_quote": BYLINE_E},
+            "the title quote stands on page 2, not on the title page 1",
+        ),
+        (
+            {"branch": "select", "candidate": "W5", "identifier": "10.1000/x", "identifier_quote": RUNNING_DOI, "byline_quote": BYLINE_E},
+            "nor does an identifier quoted on page 1",  # an identifier on a later page still needs the title
+        ),
+        (
+            {"branch": "select", "candidate": "W4", "title_quote": TITLE, "identifier": "arXiv:2101.00002", "identifier_quote": ARXIV_E}
+            | {"byline_quote": BYLINE_E},
+            "does not name the candidate W4",  # an arXiv path on another host is no arXiv location
+        ),
+        (PDF_ONLY | {"title": "Short Alias Title", "title_quote": ALIAS}, "the title quote stands on page 2, not on the title page 1"),
+        (PDF_ONLY | {"year": 2021, "year_quote": RECEIVED}, "the year quote does not stand on the title page 1"),
+        ({"branch": "lookup", "lookup": "title", "title": "Some unidentified paper title", "title_quote": TITLE}, "queries its title quote exactly"),
+        ({"branch": "select", "candidate": "W5", "title_quote": TITLE, "byline_quote": BYLINE_E, "year": None}, "select takes only"),
+        ({name: value for name, value in PDF_ONLY.items() if name != "year"}, "pdf needs its year, null when none is evidenced"),
+        (  # the title of a paper the abstract cites, beside a shared surname
+            {"branch": "select", "candidate": "W3", "title_quote": ABSTRACT_TITLE, "byline_quote": BYLINE_E},
+            "the title quote and after it the byline quote must stand in the title block of page 1",
+        ),
+    ],
+    ids=[
+        "reference-doi",
+        "same-title-wrong-byline",
+        "unrelated-publication",
+        "conflicting-id",
+        "not-offered",
+        "id-not-printed",
+        "id-of-another-kind",
+        "year-not-printed",
+        "byline-short-of-a-family",
+        "pdf-invented-given-name",
+        "pdf-title-from-the-abstract",
+        "select-without-title-or-id",
+        "after-the-reference-list",
+        "unlinked-later-page-alias",
+        "later-page-identifier-without-title",
+        "arxiv-path-on-another-host",
+        "pdf-title-off-the-title-page",
+        "pdf-year-off-the-title-page",
+        "title-lookup-other-than-its-quote",
+        "null-field-of-another-branch",
+        "pdf-without-its-year",
+        "select-title-from-the-abstract",
     ],
 )
-def test_an_identity_proposal_needs_its_quote_and_its_title_on_page_one(value: dict[str, str], quote: dict[str, Any], reason: str) -> None:
-    assert reason in _refused({"item": "identity", "action": "propose_identity", "value": value, "quotes": [quote]}, EPSILON)
+def test_an_identity_proposal_without_evidence_is_refused(value: dict[str, Any], reason: str) -> None:
+    result = _identity(value)
+    assert isinstance(result, model.Refused), result
+    assert reason in "; ".join(result.reasons)
+
+
+@pytest.mark.parametrize(
+    ("value", "page", "reason"),
+    [
+        (  # the quote stops inside a longer DOI of the page, which prints the short one elsewhere
+            {"branch": "lookup", "lookup": "doi", "identifier": "10.1000/x", "identifier_quote": DOI_E},
+            "doi: 10.1000/x-extra\nSee also 10.1000/x",
+            "printed as a whole token in its quote and its page",
+        ),
+        (
+            {"branch": "lookup", "lookup": "title", "title": "Flow Notes, eve@example.org"}
+            | {"title_quote": {"page": 1, "place": "Title", "quote": "Flow Notes, eve@example.org"}},
+            "Flow Notes, eve@example.org",
+            "holds no e-mail address, URL or phone number",
+        ),
+        (
+            {"branch": "lookup", "lookup": "doi", "identifier": "10.1000/eve@example.org"}
+            | {"identifier_quote": {"page": 1, "place": "Title block", "quote": "doi: 10.1000/eve@example.org"}},
+            "doi: 10.1000/eve@example.org",
+            "holding an e-mail address or a URL",
+        ),
+        (  # a DOI page 1 prints without its label, as running text cites one
+            {"branch": "select", "candidate": "W5", "identifier": "10.1000/x", "byline_quote": BYLINE_E}
+            | {"identifier_quote": {"page": 1, "place": "Title block", "quote": "Published as 10.1000/x"}},
+            "Published as 10.1000/x",
+            "nor does an identifier quoted on page 1",
+        ),
+        (PDF_ONLY, TITLE_BLOCK, "prints no abstract or section heading"),
+        (PDF_ONLY, f"Eve Epsilon\n{TITLE['quote']}\nAbstract\nWe study sand.", "the title quote and after it the byline quote"),
+        (  # a version link whose byline the page prints only below its abstract
+            {"branch": "select", "candidate": "W5", "identifier": "10.1000/x", "identifier_quote": DOI_E, "byline_quote": BYLINE_E},
+            f"{TITLE['quote']}\ndoi: 10.1000/x\nAbstract\nWe study sand.",
+            "the byline quote must stand in the title block of page 1",
+        ),
+        (  # an unlabelled whole DOI and a labelled one cut from a longer DOI in one quote: no stamp
+            {"branch": "select", "candidate": "W5", "identifier": "10.1000/x", "byline_quote": BYLINE_E}
+            | {"identifier_quote": {"page": 1, "place": "Title block", "quote": "See also 10.1000/x doi: 10.1000/x"}},
+            f"{TITLE['quote']}\nEve Epsilon\nSee also 10.1000/x\ndoi: 10.1000/x-extra\nAbstract\nWe study sand.",
+            "nor does an identifier quoted on page 1 with its label link it",
+        ),
+        (
+            {"branch": "lookup", "lookup": "title", "title": "Flow Notes, eve\N{FULLWIDTH COMMERCIAL AT}example.org"}
+            | {"title_quote": {"page": 1, "place": "Title", "quote": "Flow Notes, eve\N{FULLWIDTH COMMERCIAL AT}example.org"}},
+            "Flow Notes, eve\N{FULLWIDTH COMMERCIAL AT}example.org",
+            "holds no e-mail address, URL or phone number",
+        ),
+        (  # the labelled DOI of the paper's data names a row of no publication type: no link
+            {"branch": "select", "candidate": "W2", "identifier": "10.5281/zenodo.1", "byline_quote": BYLINE_E}
+            | {"identifier_quote": {"page": 1, "place": "Title block", "quote": "doi: 10.5281/zenodo.1"}},
+            f"{TITLE['quote']}\nEve Epsilon\ndoi: 10.5281/zenodo.1\nAbstract\nWe study sand.",
+            "nor does an identifier quoted on page 1 with its label link it",
+        ),
+    ],
+    ids=[
+        "doi-cut-beside-a-whole-one",
+        "title-with-an-e-mail",
+        "doi-with-an-e-mail",
+        "unlabelled-doi",
+        "pdf-without-heading",
+        "pdf-byline-first",
+        "linked-byline-below-the-abstract",
+        "stamp-cut-from-a-longer-doi",
+        "title-with-a-fullwidth-at",
+        "labelled-doi-of-a-dataset-row",
+    ],
+)
+def test_an_identity_proposal_is_refused_by_the_page_around_its_quotes(value: dict[str, Any], page: str, reason: str) -> None:
+    result = _identity(value, (f"{page}\nEve Epsilon",))
+    assert isinstance(result, model.Refused), result
+    assert reason in "; ".join(result.reasons)
+
+
+def test_a_pdf_identity_takes_no_year_from_a_date_of_the_review_history() -> None:
+    result = _identity(PDF_ONLY | {"year": 2020, "year_quote": RECEIPT})
+    assert isinstance(result, model.Gated), result  # not refused as a whole: the year stays null
+    assert isinstance(result.value, dict)
+    assert (result.value["identity"]["year"], result.value["identity"]["title"] is not None) == (None, True)
+
+
+@pytest.mark.parametrize(
+    ("page", "quote", "kept"),
+    [
+        ("Abstract\nWe use the 1998 dataset.", "We use the 1998 dataset", None),  # a year the abstract names dates no document
+        ("Journal of Flow 12 (1998) 1-10\nAbstract\nWe study sand.", "Journal of Flow 12 (1998) 1-10", "Journal of Flow 12 (1998) 1-10"),
+        ("Abstract\nWe study sand.\n\N{COPYRIGHT SIGN} 1998 Elsevier", "\N{COPYRIGHT SIGN} 1998 Elsevier", "\N{COPYRIGHT SIGN} 1998 Elsevier"),
+        # a marker on another line of the quote dates no year: the year's own line is judged
+        (
+            "Abstract\nWe study sand.\n\N{COPYRIGHT SIGN} Elsevier\nWe use the 1998 dataset.",
+            "\N{COPYRIGHT SIGN} Elsevier\nWe use the 1998 dataset",
+            None,
+        ),
+        ("\N{COPYRIGHT SIGN} Elsevier\nReceived 1998\nAbstract\nWe study sand.", "\N{COPYRIGHT SIGN} Elsevier\nReceived 1998", None),
+        # a review-history date wrapped before its year: the marker anywhere in the quote or on the line above the year
+        ("Received 12 May\n1998\nAbstract\nWe study sand.", "Received 12 May\n1998", None),
+        ("Received 12 May\n1998\nAbstract\nWe study sand.", "1998", None),
+    ],
+    ids=[
+        "abstract-dataset",
+        "title-block-journal-line",
+        "copyright-line-below-the-abstract",
+        "marker-on-another-line-of-the-quote",
+        "receipt-on-the-year-line",
+        "receipt-wrapped-in-the-quote",
+        "receipt-wrapped-above-the-quoted-year",
+    ],
+)
+def test_a_pdf_identity_keeps_a_year_only_where_its_quote_dates_the_document(page: str, quote: str, kept: str | None) -> None:
+    value = PDF_ONLY | {"year": 1998, "year_quote": {"page": 1, "place": "Title page", "quote": quote}}
+    result = _identity(value, (f"{TITLE['quote']}\nEve Epsilon\n{page}",))
+    assert isinstance(result, model.Gated), result  # never refused for it: without evidence the year stays null
+    assert isinstance(result.value, dict)
+    assert (result.value["identity"]["year"] or {}).get("quote") == kept
+
+
+def test_a_pdf_identity_takes_no_year_from_its_title_beside_a_publication_marker() -> None:
+    title = {"page": 1, "place": "Title block", "quote": "A study of the 1998 dataset"}  # the year inside the title quote
+    year = {"page": 1, "place": "Title block", "quote": "Published: A study of the 1998 dataset"}
+    value = PDF_ONLY | {"title": title["quote"], "title_quote": title, "year": 1998, "year_quote": year}
+    result = _identity(value, (f"{year['quote']}\nEve Epsilon\nAbstract\nWe study sand.",))
+    assert isinstance(result, model.Gated), result
+    assert isinstance(result.value, dict)
+    assert result.value["identity"]["year"] is None
+
+
+def test_a_pdf_identity_takes_its_title_page_as_the_first_page_with_text() -> None:
+    moved = {"page": 2, "place": "Title block"}
+    value = PDF_ONLY | {"title_quote": TITLE | moved, "byline_quote": BYLINE_E | moved}
+    assert isinstance(_identity(value, ("", IDENTIFIED[0])), model.Gated)  # a blank cover before the title page
+
+
+SELECTED = {"branch": "select", "candidate": "W5", "title_quote": TITLE, "byline_quote": BYLINE_E}
+CAPITAL_E = {"page": 1, "place": "Title block", "quote": "EVE EPSILON"}
+GLUED_E = {"page": 1, "place": "Title block", "quote": "Eve Epsilona"}
+HIGHLIGHT = "• The surrogate captures complex particle dynamics in a high-energy ball mill."  # Garrido Nuñez's, repaired
+GUTTER = "\n7\na Department of Marine System Engineering, Graduate School of Engineering, Osaka Metropolitan\n"  # Higaki's
+FIGURE = "Applications\nInteractive Control\nFig. 1. We propose a unified transformer-based neural simulator for Lagrangian particle dynamics."
+ACM = (  # Wang's ACM author run, EVE EPSILON its last entry: marks after the names, the comma split onto the next line or kept
+    "MINGHAO GUO\N{ASTERISK OPERATOR}\n, University of British Columbia, Canada\nHENG ZHANG\N{ASTERISK OPERATOR}\N{DAGGER}\n"
+    ", MIT CSAIL, USA\nEVE EPSILON, University of British Columbia, Canada"
+)
+COVER = (  # Al-Shemmeri's thesis cover, the whole first page
+    "A Data Driven Approach to\nProcess & Product Simulations\nof Coffee Roasting\nA thesis by\nMark Al-Shemmeri\nA thesis submitted to the\n"
+    "University of Birmingham\nfor the degree of\nDOCTOR OF ENGINEERING\nFormulation Engineering\nSchool of Chemical Engineering\n"
+    "College of Engineering and Physical Sciences\nUniversity of Birmingham\nJuly 2024"
+)
+THESIS = {
+    "branch": "pdf",
+    "title": "A Data Driven Approach to Process & Product Simulations of Coffee Roasting",
+    "names": [{"family": "Al-Shemmeri", "given": "Mark"}],
+    "year": 2024,
+    "title_quote": {"page": 1, "place": "Cover", "quote": "A Data Driven Approach to\nProcess & Product Simulations\nof Coffee Roasting"},
+    "byline_quote": {"page": 1, "place": "Cover", "quote": "Mark Al-Shemmeri"},
+    "year_quote": {"page": 1, "place": "Cover", "quote": "July 2024"},
+}
+NO_BLOCK, OUTSIDE = "prints no abstract or section heading", "must stand in the title block of page 1"
+AFFILIATED = f"{TITLE['quote']}\nEve Epsilona\naDepartment of Engineering\nAbstract\nWe study sand."  # the mark "a" on its line alone
+DATED = PDF_ONLY | {"year": 2024, "year_quote": {"page": 1, "place": "Abstract", "quote": "Dataset from 2024"}}  # an unmarked year
+ABOVE = "Actual Paper Title\nActual Author"  # a page's own title and byline, above a heading-like line
+ABSTRACTED = f"{TITLE['quote']}\nEve Epsilon\nDataset from 2024"  # title, byline and year of an abstract's text
+
+
+@pytest.mark.parametrize(
+    ("value", "page", "reason"),
+    [
+        (  # the byline below a letter-spaced heading, which ends the block before a later abstract
+            SELECTED,
+            f"{TITLE['quote']}\nG R A P H I C A L  A B S T R A C T\nEve Epsilon\nAbstract\nWe study sand.",
+            OUTSIDE,
+        ),
+        (SELECTED, f"{TITLE['quote']}\nE L S E V I E R\nEve Epsilon\nAbstract\nWe study sand.", None),  # letter-spaced, no heading
+        (SELECTED, f"{TITLE['quote']}\nEve Epsilon\nHighlights of the mill follow.\n{HIGHLIGHT}", NO_BLOCK),  # heading-like alone: no block
+        # a front-matter line makes no block either: the year of a Background section above it stays outside (review t4100, 1)
+        (DATED, f"{TITLE['quote']}\nEve Epsilon\nBackground\nDataset from 2024\nHighlights\nText", NO_BLOCK),
+        # a heading-like line above an abstract's title, byline and year ends the block that the later abstract would end
+        (DATED, f"{ABOVE}\nA B S T R A C T:\n{ABSTRACTED}\nAbstract\nWe study sand.", OUTSIDE),
+        (DATED, f"{ABOVE}\n10 Abstract\n{ABSTRACTED}\nAbstract\nWe study sand.", OUTSIDE),  # after a line number
+        (DATED, f"{ABOVE}\nHighlights of the mill follow.\n{ABSTRACTED}\nAbstract\nWe study sand.", OUTSIDE),
+        # every byline occurrence up to the abstract still shows the names: below Highlights a blank line splits one (review t4115, 3)
+        (PDF_ONLY, f"{TITLE['quote']}\nEve Epsilon\nHighlights\nEve\n\nEpsilon\nAbstract", "does not show the names"),
+        (SELECTED | {"byline_quote": GLUED_E}, AFFILIATED, "names none of the authors"),  # a selection's marks from its quote alone
+        (PDF_ONLY | {"byline_quote": GLUED_E}, AFFILIATED, None),  # a PDF-only identity's marks from its page
+    ],
+    ids=[
+        "byline-below-a-letter-spaced-heading",
+        "letter-spaced-other-word",
+        "highlights-sentence",
+        "highlights-line-below-a-background-section",
+        "spaced-heading-with-a-colon-before-a-heading",
+        "numbered-heading-like-line-before-a-heading",
+        "highlights-sentence-before-a-heading",
+        "byline-split-below-a-highlights-line",
+        "glued-letter-of-an-affiliation-line",
+        "pdf-glued-letter-of-an-affiliation-line",
+    ],
+)
+def test_a_title_block_ends_at_front_matter_without_changing_marks_or_byline_refusals(value: dict[str, Any], page: str, reason: str | None) -> None:
+    result = _identity(value, (page,))
+    if reason is not None:
+        assert isinstance(result, model.Refused), result
+        assert reason in "; ".join(result.reasons)
+        return
+    assert isinstance(result, model.Gated), result
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["H I G H L I G H T S", "Highlights", "Graphical abstract", "Article info:", "10 Abstract"],
+    ids=["letter-spaced-heading", "highlights-line", "graphical-abstract-line", "article-info-line", "numbered-heading-like-line"],
+)
+def test_a_pdf_identity_takes_no_unmarked_year_from_below_its_title_block(heading: str) -> None:
+    result = _identity(DATED, (f"{TITLE['quote']}\nEve Epsilon\n{heading}\nDataset from 2024\nAbstract\nWe study sand.",))
+    assert isinstance(result, model.Gated), result  # title and byline stand in the block, which the heading ends above the year's line
+    assert isinstance(result.value, dict)
+    assert result.value["identity"]["year"] is None
+
+
+@pytest.mark.parametrize(
+    ("value", "page"),
+    [
+        (THESIS, COVER),
+        (SELECTED | {"byline_quote": CAPITAL_E}, f"{TITLE['quote']}\n{ACM}\n{FIGURE}"),
+        (SELECTED, f"1\n1 {TITLE['quote']}\n2 Eve Epsilon{GUTTER}12\n13 Abstract\n14 This research enhances graph neural network"),
+    ],
+    ids=["thesis-cover", "acm-author-run", "heading-after-a-line-number"],
+)
+def test_a_first_page_without_an_abstract_or_section_heading_has_no_title_block(value: dict[str, Any], page: str) -> None:
+    result = _identity(value, (page,))  # whatever else the page prints, the code cannot decide it cleanly
+    assert isinstance(result, model.Refused), result
+    assert NO_BLOCK in "; ".join(result.reasons)
+
+
+def test_an_identity_proposal_takes_its_quotes_only_in_its_value() -> None:
+    candidate = {"item": "identity", "action": "propose_identity", "value": IDENTITY, "quotes": [TITLE]}
+    assert "surplus evidence" in _refused(candidate, EPSILON)
 
 
 def test_the_binding_is_that_of_the_cited_pdf_whose_page_texts_must_be_given() -> None:
-    proposal = {"item": "identity", "action": "propose_identity", "value": IDENTITY, "quotes": [TITLE]}
+    proposal = {"item": "identity", "action": "propose_identity", "value": IDENTITY}
     assert _gated(proposal, EPSILON).binding == checks.binding(texts(EPSILON))
     assert "its record names" in _refused(proposal, EPSILON, given={EPSILON: texts(EPSILON, SHA[ALPHA])})  # under ALPHA's PDF
     assert "no page texts" in _refused({"item": "relations", "action": "keep"}, given={BETA: texts(BETA)})
@@ -293,8 +711,8 @@ def test_additions_keep_their_proposal_and_get_provisional_ids() -> None:
     added = _gated({"item": "implementations", "action": "add", "proposal": "n1", "value": IMPLEMENTATION, "quotes": [UPDATE]})
     assert isinstance(added.value, dict)
     assert (added.candidate.proposal, added.value["legacy_id"]) == ("n1", f"{ALPHA}-n1")
-    identity = _gated({"item": "identity", "action": "propose_identity", "value": IDENTITY, "quotes": [TITLE]}, EPSILON)
-    assert identity.value == IDENTITY
+    identity = _gated({"item": "identity", "action": "propose_identity", "value": IDENTITY}, EPSILON)
+    assert identity.value == {"proposal": IDENTITY, "identity": None}
 
 
 @pytest.mark.parametrize(
@@ -1252,7 +1670,7 @@ def test_other_headings_before_the_title_block_and_the_title_again_after_one_sti
 
 HEAD = "LATTICE MODELS OF GRANULAR FLOW: A REVIEW\nLena Lambda • Mia Mu\nPublished online 12 March 2004\nLattice models are reviewed here."
 CITED = "To cite this article: Karl Kappa, Lena Lambda and Mia Mu (2004) LATTICE MODELS OF GRANULAR FLOW: A REVIEW, Lattice Studies\n"
-LINKED = "To link to this article: https://doi.org/10.1/x\nPublished online 12 March 2004"
+LINKED = "To link to this article: https://doi.org/10.1000/x\nPublished online 12 March 2004"
 
 
 @pytest.mark.parametrize(

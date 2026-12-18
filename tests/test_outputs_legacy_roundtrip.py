@@ -8,7 +8,9 @@ Responsibilities:
     or a missing marker on an unchecked one stays unexplained, also where both sides hold the record's title alike
     bare or with another language's marker; an equal title that is not the record's stays clean, also one that merely
     starts with it; a title verified by agent on page images is explained with the agent's marker, and stays
-    unexplained where both sides hold it bare
+    unexplained where both sides hold it bare; the label of an unchecked classification follows the marker, and a
+    title both sides hold alike without it, or with it while bibliography and classification are checked, stays
+    unexplained
   - Check that a difference no rule explains fails the round trip: a projected value that is not the record's at the
     exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on the text of an item
     checked against the current binding (an implementation, a work link), a table type change, a changed row order of
@@ -132,7 +134,8 @@ def _project() -> store.Project:
     ]
     resources[1] = _checked(resources[1], "work_links[l1]")
     taxonomy = store.Taxonomy((), (), (), (), (), (), ())
-    return store.Project(settings, taxonomy, {_KEY: _checked(work, "implementations[B2]")}, {item.key: item for item in resources})
+    work = work.model_copy(update={"checks": [_checked(work, path).checks[0] for path in ("implementations[B2]", "classification")]})
+    return store.Project(settings, taxonomy, {_KEY: work}, {item.key: item for item in resources})
 
 
 def _reference() -> dataset.PagePayloads:
@@ -309,6 +312,7 @@ def _bibliography_checked(work: schema.Work, evidence: schema.EvidenceBinding | 
         (False, "First", "First", {}, []),  # an equal title that is not the record's
         (False, "Canonical analysis", "Canonical analysis", {}, []),  # an equal title that only starts with the record's
         (True, "Canonical", "Canonical", {}, []),
+        (True, "Canonical [Einordnung ungeprüft]", "Canonical [Einordnung ungeprüft]", {}, [("papers", "P1", "title")]),  # an obsolete label
     ],
     ids=[
         "marker",
@@ -322,6 +326,7 @@ def _bibliography_checked(work: schema.Work, evidence: schema.EvidenceBinding | 
         "unrelated-title-alike",
         "prefix-title-alike",
         "checked-alike",
+        "obsolete-label-alike",
     ],
 )
 def test_compare_explains_a_paper_title_only_with_the_marker_of_its_bibliography_status(
@@ -347,6 +352,25 @@ def test_compare_explains_a_title_verified_by_agent_with_the_agent_s_marker(
     images = schema.ImageBinding(pdf_sha256=_BINDING.pdf_sha256, pages=[1], images_sha256="c" * 64, render="png/1")
     project = _with(_bibliography_checked(_project().works[_KEY], images))
     reference = _change("papers", lambda rows: rows[0].update(title="Canonical"))
+    report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
+    assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
+
+
+@pytest.mark.parametrize(
+    ("template", "projected", "counts", "unexplained"),
+    [
+        ("Canonical", f"{_TITLE} [Einordnung ungeprüft]", {("d2_marker", "papers"): 1}, []),  # the template holds the record's title
+        (_TITLE, _TITLE, {}, [("papers", "P1", "title")]),  # the label missing on both sides alike
+        (f"{_TITLE} [Einordnung ungeprüft]", f"{_TITLE} [Einordnung ungeprüft]", {}, []),  # both sides hold the marker and the label
+    ],
+    ids=["label", "label-missing-alike", "label-alike"],
+)
+def test_compare_explains_a_paper_title_with_the_label_of_its_unchecked_classification(
+    template: str, projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]]
+) -> None:
+    work = _project().works[_KEY]
+    project = _with(work.model_copy(update={"checks": [check for check in work.checks if check.field != "classification"]}))
+    reference = _change("papers", lambda rows: rows[0].update(title=template))
     report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
     assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
 

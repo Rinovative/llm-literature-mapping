@@ -2,8 +2,11 @@
 
 Responsibilities:
   - Decide whether a work is in scope: its PDF filed with its sha256 and page texts, the work identified and the PDF
-    identity check (`sources_identify.pdf_identity`) `match`; otherwise name the reason
-  - List the items of an in-scope work (module notes), each with its current value, its readings and the quote-required
+    identity check (`sources_identify.pdf_identity`) `match`, or its accepted identity evidence (`metadata.identity`)
+    bound to these page texts (`sources_identify.evidenced`, the rule of the identification and the intake too), so a
+    verified version link with another title is not checked by title again; otherwise name the reason
+  - List the items of an in-scope work (module notes), the classification item only while it is unchecked or on
+    `reclassify`, each with its current value, its readings and the quote-required
     rule of `project_checks.quote_required`, the resource-owned items that name or cite the work included; in the
     metadata pass its one bibliographic item instead
   - Offer a filed PDF with text whose work is not identified one `identity` item, and list as `not_reviewed` the
@@ -31,7 +34,9 @@ Notes:
   Scope reasons in order: `no PDF`, `PDF not filed` (no sha256 or no page texts), `not identified`, `no_text` (also a
   garbled text layer: the identity check reads only `evidence.text.usable_pages`), `mismatch`. Page texts of another PDF
   than the record's sha256 are refused.
-  Item order: `claims.<name>` for each slot of `ProjectSettings.claims`; `matrix.scope` and `matrix.cells.<column>` for
+  Item order: `claims.<name>` for each slot of `ProjectSettings.claims`; `classification` (the whole bundle, not
+  quote-required) while it is not checked against the binding of the page texts (`project_checks.is_checked`), with
+  `reclassify` always, so a vocabulary change alone offers no checked work again; `matrix.scope` and `matrix.cells.<column>` for
   every configured column when the project has a matrix; `implementations[<id>]`, `relations[<id>]`,
   `application_evidence[<id>]`; per resource in key order `@<key>:described_by` and `@<key>:work_links[<id>]` naming the
   work and `@<key>:product.setup` whose locator cites the work's PDF; the work's proposals, then the resources'
@@ -47,11 +52,12 @@ Notes:
   Metadata pass (`items="metadata"`): the same scope rule; an in-scope work has the one item `metadata.bibliography`
   (kind `metadata`, quote-required for its byline) whose value is the record's title, display authors, year and citation
   label (`bibliography_item`, which the image route's outcome also names); an out-of-scope work has only the identity
-  item as above, and only when text stands on the first `sources_identify.TEXT_PAGES` pages, the pages its task shows;
-  no manifest lists alternatives as not reviewed. Of the scope reasons, `IMAGE_SCOPES` (`no_text`, `mismatch`, both of
-  an identified work) leave the title page to the image readers.
-  Identity item: offered only for text on usable pages (`evidence.text.usable_pages`), never for a blank or garbled
-  text layer.
+  item as above; no manifest lists alternatives as not reviewed. Of the scope reasons, `IMAGE_SCOPES` (`no_text`,
+  `mismatch`, both of an identified work) leave the title page to the image readers.
+  Identity item: offered only for text on usable pages (`evidence.text.usable_pages`, any page, all of which its task
+  shows), never for a blank or garbled text layer. Its value is the frozen input of the proposal: the record's DOI,
+  title, authors and year, and from the pinned inputs (`metadata.identification`) the reason the code could not identify
+  it, every offered row with its `selector` (`sources_identify.offered`) and the lookups so far without their rows.
   Screening pass: a candidate's manifest holds its id, title, abstract (unchanged) with the sha256 of its UTF-8 bytes,
   the ordered inclusion criteria with their digest and the one item `screening.decision` (owner kind `candidate`, no
   readings, no PDF); its discoveries and decisions are not part of it, so a later discovery leaves it unchanged.
@@ -78,6 +84,7 @@ IDENTITY = "identity"  # id and path of the identity item
 BIBLIOGRAPHY = "metadata.bibliography"  # id and path of the metadata item of the metadata pass
 IMAGE_SCOPES = frozenset({"no_text", "mismatch"})  # the scope reasons of an identified work the image readers take (`review_stages`)
 SCREENING = "screening.decision"  # id and path of a candidate's one item in the screening pass
+CLASSIFICATION = "classification"  # id and path of a work's classification item in the statements pass
 CELL_PREFIX = "matrix.cells."
 
 type _Owner = schema.Work | schema.Resource
@@ -118,7 +125,15 @@ def _current(owner: _Owner, path: str, kind: model.ItemKind) -> object:
     if kind == "completeness":
         return [entry.legacy_id if isinstance(entry, schema.Implementation) else entry.id for entry in getattr(owner, path)]
     if kind == "identity" and isinstance(owner, schema.Work):
-        return {"doi": owner.metadata.doi, "title": owner.metadata.title}
+        pinned = owner.metadata.identification
+        rows = [{"selector": name, **row.model_dump(mode="json")} for name, row in identify.offered(owner).items()]
+        lookups = [lookup.model_dump(mode="json", exclude={"candidates"}) for lookup in pinned.lookups] if pinned else []
+        metadata = owner.metadata
+        return {"doi": metadata.doi, "title": metadata.title, "authors": metadata.authors, "year": metadata.year} | {
+            "reason": pinned.reason if pinned else None,
+            "candidates": rows,
+            "lookups": lookups,
+        }
     return schema.resolve_field(owner, path)
 
 
@@ -198,7 +213,8 @@ def _scope(work: schema.Work, texts: evidence.text.PageTexts | None) -> str | No
     if work.metadata.identified_from is None:
         return "not identified"
     status = identify.pdf_identity(work, evidence.text.usable_pages(texts)).status
-    return None if status == "match" else status
+    # an accepted proposal's PDF evidence on these page texts stands for the title check
+    return None if status == "match" or identify.evidenced(work, work.metadata.identified_from, checks.binding(texts)) else status
 
 
 def _has_text(pages: Sequence[str]) -> bool:
@@ -215,7 +231,7 @@ def bibliography_item(work: schema.Work) -> model.Item:
 
 
 def build_manifest(
-    project: store.Project, key: str, texts: evidence.text.PageTexts | None, items: model.ItemMode = "statements"
+    project: store.Project, key: str, texts: evidence.text.PageTexts | None, items: model.ItemMode = "statements", *, reclassify: bool = False
 ) -> model.WorkManifest:
     """Return the manifest of one work.
 
@@ -229,8 +245,10 @@ def build_manifest(
         Page texts of the work's filed PDF; None when the PDF is not filed.
     items : model.ItemMode
         What the run reviews: the statement items (module notes), or in the metadata pass one `metadata.bibliography`
-        item per work in scope, the scope alike, the identity item only for text on the first pages, and no
-        alternative listed as not reviewed.
+        item per work in scope, the scope and the identity item alike, and no alternative listed as not reviewed.
+    reclassify : bool
+        Offer the `classification` item of an in-scope work in the statements pass also while its classification is
+        checked against the binding of its page texts (`--reclassify`); without it only while it is not.
 
     Returns
     -------
@@ -251,8 +269,7 @@ def build_manifest(
     work = project.works[key]
     reason = _scope(work, texts)
     usable = () if texts is None else evidence.text.usable_pages(texts)  # a blank or garbled text layer shows no text
-    shown = usable[: identify.TEXT_PAGES] if items == "metadata" else usable  # the pages its task shows
-    identity = [_item(work, IDENTITY, "identity", key)] if reason == "not identified" and _has_text(shown) else []
+    identity = [_item(work, IDENTITY, "identity", key)] if reason == "not identified" and _has_text(usable) else []
     if items == "metadata":
         return model.WorkManifest(key=key, in_scope=reason is None, reason=reason, items=[bibliography_item(work)] if reason is None else identity)
     resources = project.resources.values()
@@ -265,6 +282,8 @@ def build_manifest(
         return model.WorkManifest(key=key, in_scope=False, reason=reason, items=identity, not_reviewed=lines + unlinked)
     settings = project.settings
     found = [_item(work, f"claims.{name}", "statement", key) for name in settings.claims]
+    if texts is not None and (reclassify or not checks.is_checked(work, CLASSIFICATION, checks.binding(texts))):
+        found.append(_item(work, CLASSIFICATION, "classification", key))
     if settings.matrix is not None:
         found.append(_item(work, "matrix.scope", "statement", key))
         found += [_item(work, f"{CELL_PREFIX}{column.key}", "cell", key) for column in settings.matrix.columns]

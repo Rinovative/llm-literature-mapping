@@ -5,7 +5,8 @@ Responsibilities:
     the intake retains that is not filed (by sha256; its given file may be gone), and decide each one: `filed` (a
     work's record holds its sha256), `attached` (identified by its own DOI with PDF identity `match`, or a pending
     candidate of the intake without persisted names by the identification its stage holds, with PDF identity `match`
-    against its snapshot's current page texts and without a request or an agent call, as the work of the one record
+    against its snapshot's current page texts or identity evidence bound to them (`sources_identify.evidenced`, a
+    version selected under another title) and without a request or an agent call, as the work of the one record
     that holds the found OpenAlex id or DOI and declares no PDF), `conflict` (that work stores another OpenAlex id or
     declares a PDF, another work declares its bare PDF name or a file in `pdfs/` holds it in other case, several works
     hold the found work, another PDF of the run that is no twin goes to that work too, or a twin goes first, module
@@ -14,7 +15,8 @@ Responsibilities:
     twins): a staged one-work project outside the project under a temporary key, usable text on its first pages (else
     pending with the reason of module Notes, Text on the first pages: a blank or garbled text layer `OCR pending` with
     the commands of the text recovery and of the rerun in the report), the identification
-    (`sources_identify.identify_works`, by the PDF's own DOI or by the DOI of an accepted identity proposal), the
+    (`sources_identify.identify_works`, by the PDF's own DOI or by an accepted identity proposal: a row the review
+    selected or the PDF alone, while a lookup only pins rows for the next run's review), the
     title-page check (`review.run.run` with `items="metadata"`, then `review.apply.apply`, or `recover` after a
     crash), until it is identified, its four bibliographic checks are current and its key surnames transliterate
     (`project_rekey.classify`; ready); else, or when its stage fails, it stays pending with the reason. An import with
@@ -37,10 +39,10 @@ Responsibilities:
 
 Design principles:
   - Deterministic identification: a PDF is identified by its own DOI (`sources_identify.identify_by_pdf_doi`: the
-    title-block gate and the answer of the found work's own DOI), or by the DOI of the review's identity proposal, and
-    the found work must pass `sources_identify.pdf_identity` with `match`; there is no title search, since a title read
-    from a PDF is no record title; every DOI that identified a candidate is kept and finds its holders (the proposed
-    DOI of its applied current run also before its state stores it)
+    title-block gate and the answer of the found work's own DOI), or by the review's identity proposal, and the found
+    work must pass `sources_identify.pdf_identity` with `match`; there is no title search of its own, since a title read
+    from a PDF is no record title (the review's title lookup only pins rows for the next review to select); every DOI
+    that identified a candidate is kept and finds its holders (the DOI its record stores also before its state stores it)
   - Keys from checked data (D6): a created work's key, legacy id, PDF name and bibliography locators are set together
     from its checked bibliography; its checks and audit are the stage's, carried verbatim (the bibliographic digest
     excludes the locators' sources), and must be current against the bytes and page texts that are published; a
@@ -125,7 +127,8 @@ Notes:
   Twins (PDFs of the run that identify the same work):
     linked by a shared OpenAlex id or DOI, as `_holders` finds holders. A found PDF is one identified by its own DOI
     outside the intake, or a pending candidate of the intake without persisted names whose staged work holds an
-    identification that its snapshot's current page texts `match` (PDF identity), under its original path. Each PDF is
+    identification that its snapshot's current page texts `match` (PDF identity, or its identity evidence bound to
+    them: `sources_identify.evidenced`), under its original path. Each PDF is
     decided against its holder alone first, so a conflict of the holder's state (another OpenAlex id, a declared PDF, a
     declared or physical bare name, several holders) is never a twin's, and a found PDF that meets one is not advanced
     (one outside the intake stays outside it, a retained one stays retained). A found PDF that no work holds is staged
@@ -301,11 +304,17 @@ def _identify(client: http.JsonClient, path: Path) -> _Found | None:
 
 
 def _staged_found(work: schema.Work, dois: Iterable[str]) -> _Found | None:
-    """Return the identity of a staged work as its identification stored it, with the DOIs that identified it; None without one."""
-    doi = schema.normalize_doi(work.metadata.doi or "")
-    if work.metadata.identified_from is None or not (identity := work.metadata.openalex_id or doi):
+    """Return the identity of a staged work as its identification stored it, with the DOIs that identified it; None without one.
+
+    A work identified from its PDF alone (an accepted `pdf` identity proposal, `identified_from` the PDF) is identified
+    without an OpenAlex id or DOI: its identity names the PDF's sha256, which no other work holds.
+    """
+    metadata = work.metadata
+    doi, source = schema.normalize_doi(metadata.doi or ""), metadata.identified_from
+    document = f"pdf:{metadata.pdf.sha256}" if source is not None and source.artifact == "pdf" and metadata.pdf else ""
+    if source is None or not (identity := metadata.openalex_id or doi or document):
         return None
-    return _Found(identity, work.metadata.openalex_id, frozenset({doi, *dois} - {""}), {})
+    return _Found(identity, metadata.openalex_id, frozenset({doi, *dois} - {""}), {})
 
 
 def _holders(found: _Found, works: Mapping[str, schema.Work]) -> list[str]:
@@ -401,17 +410,19 @@ def _staged_work(folder: Path, sha256: str) -> schema.Work:
 
 
 def _retained(folder: Path, state: _State, cache: Path) -> _Found | None:
-    """Return the identity a candidate's staged work holds if the snapshot's current page texts `match` it (PDF identity), else None.
+    """Return the identity a candidate's staged work holds if the snapshot's current page texts `match` it, else None.
 
-    Its DOIs are the state's and the one of an accepted identity proposal of its applied current run, which identified
-    the work but enters the state only with the next run (module Notes: order); nothing is requested.
+    They match it by the PDF identity check, or by the identity evidence of an accepted proposal bound to them
+    (`sources_identify.evidenced`, a version link under another title included). Its DOIs are the state's and the one its
+    record stores (an accepted identity proposal's DOI enters the state only with the next run, module Notes: order);
+    nothing is requested.
     """
-    work, run = _staged_work(folder, state.sha256), folder / _RUNS / f"r{state.run}"
-    offered = review.run.read_proposals(run / review.run.PROPOSALS).get(work.key) if (run / review.apply.REPORT).exists() else None
-    if (found := _staged_found(work, [*state.dois, schema.normalize_doi(offered.doi if offered else "")])) is None:
+    work = _staged_work(folder, state.sha256)
+    if (found := _staged_found(work, state.dois)) is None:
         return None
-    usable = evidence.text.usable_pages(identify.load_texts(_snapshot(folder, state.sha256), cache))
-    return found if identify.pdf_identity(work, usable).status == "match" else None
+    texts = identify.load_texts(_snapshot(folder, state.sha256), cache)
+    matched = identify.pdf_identity(work, evidence.text.usable_pages(texts)).status == "match"
+    return found if matched or identify.evidenced(work, work.metadata.identified_from, checks.binding(texts)) else None
 
 
 def _read_state(folder: Path) -> _State:
@@ -544,20 +555,20 @@ def _advance(folder: Path, client: http.JsonClient, env: Mapping[str, str], tran
     if problem := _text_reason(identify.load_texts(pdf, cache)):
         return _write_state(folder, state, stage="pending", reason=problem)
     unidentified: list[str] = []  # why the identifications of this import failed, while the work stays unidentified
-    for _ in range(2):  # once more only for the identity proposal of a run applied here
+    for _ in range(3):  # again for the identity proposal of a run applied here, once more for the review a lookup's rows need
         run = folder / _RUNS / f"r{state.run}"
         offered = review.run.read_proposals(run / review.run.PROPOSALS).get(key) if (run / review.apply.REPORT).exists() else None
         if _staged_found(_staged_work(folder, state.sha256), ()) is None:
             if offered is None and (found := _identify(client, pdf)) is not None:  # its DOIs kept before the record names it
                 state = _write_state(folder, state, dois=tuple(sorted({*state.dois, *found.dois})))
-            proposals = None if offered is None else {key: offered.doi}
+            proposals = None if offered is None else review.run.accepted(run / review.run.PROPOSALS, stage, cache / _PAGES)
             (result,) = identify.identify_works(stage, cache, proposals=proposals, env=env, transport=transport).works
-            reason = f"the proposed DOI {offered.doi} does not identify the PDF" if offered else "not identified"
+            reason = f"the identity proposal {offered.ref} ({result.proposal}) did not identify the PDF" if offered else "not identified"
             unidentified = [] if result.found is not None else [*unidentified, f"{reason}: {result.reason}"]
         if run.exists() and state.model_dump(include={"binding", "record"}) != _digests(folder, state.sha256, cache):  # new texts or record
             work = _staged_work(folder, state.sha256)
-            proposed = [offered.doi, work.metadata.doi or ""] if offered is not None and _staged_found(work, ()) is not None else []
-            dois = tuple(sorted({*state.dois, *map(schema.normalize_doi, proposed)} - {""}))
+            proposed = (work.metadata.doi or "") if offered is not None and _staged_found(work, ()) is not None else ""  # the DOI it stores
+            dois = tuple(sorted({*state.dois, schema.normalize_doi(proposed)} - {""}))
             state = _write_state(folder, state, stage="pending", run=state.run + 1, binding=None, record=None, dois=dois)
             run = folder / _RUNS / f"r{state.run}"
         if (run / review.apply.REPORT).exists():  # applied, and unchanged since: its outcome stands
@@ -634,14 +645,10 @@ def _names(
 
 
 def _final(work: schema.Work, names: keys.WorkNames) -> schema.Work:
-    """Return the staged work under its final key, legacy id and PDF name, the bibliography's locators citing that PDF."""
-    data = work.model_dump(mode="json")
-    data |= {"key": names.key, "legacy_id": names.key}
+    """Return the staged work under its final key, legacy id and PDF name, every PDF source reference citing that PDF (`project_rekey.relocated`)."""
+    data = rekey.relocated(work, names.key, names.pdf_name).model_dump(mode="json")
+    data["legacy_id"] = names.key
     data["display"]["title"] = data["metadata"]["title"]
-    data["metadata"]["pdf"]["name"] = names.pdf_name
-    for name in ("title", "byline", "year"):
-        if (locator := data["metadata"]["bibliography"][name]) is not None:
-            locator["source"]["ref"] = names.pdf_name
     return schema.Work.model_validate(data)
 
 
@@ -762,8 +769,9 @@ def _decide(project: Path, client: http.JsonClient, intake: Path, given: Sequenc
     by a failed request (`http.SourceError`, which stages it unidentified), and a retained candidate whose state does
     not load (under its intake folder) are pending with the reason, never staged. A candidate with an intake folder
     whose state loads keeps its original path; pending without persisted names (an interrupted publication never,
-    Rino's decision 29.1), with a staged identification that its snapshot's current page texts `match`, it is a found
-    PDF (`_retained`: its DOIs include an accepted proposal's) decided without a request or an agent call; a stage that
+    Rino's decision 29.1), with a staged identification that its snapshot's current page texts `match` or its identity
+    evidence binds, it is a found PDF (`_retained`: its DOIs include the one its record stores) decided without a request
+    or an agent call; a stage that
     does not load or does not match leaves it to its intake. Each found PDF is decided against its holder alone: one
     that no work holds is staged or advanced, twins included, and so is one that would attach while another found PDF
     of its work would attach too, so the publication decides between them (module Notes: twins).

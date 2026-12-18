@@ -35,8 +35,12 @@ Responsibilities:
     through the intake, as one is whose page texts no longer match its identification; one whose attachment stopped
     before its intake was marked filed is filed under its original path when given again under another path, its
     intake then filed; a retained identified
-    candidate whose holder declares a PDF is a conflict without an agent call, one killed after its identity proposal
-    identified it meets the holder of the proposed DOI too, without a request or an agent call, and an interrupted
+    candidate whose holder declares a PDF is a conflict without an agent call, one killed after its selection
+    identified it meets the holders of its OpenAlex id and DOI, without a request or an agent call, also a version
+    selected under another title by its bound identity evidence; a work identified
+    from its PDF alone is created with a quoted year, every PDF source reference rebased to its final PDF name, and
+    waits without one; a PDF-only identity replayed on a forced OCR entry of a project's work, checked by the metadata
+    pass and re-keyed has its evidence relocated, while one without year stays retained with that reason; an interrupted
     publication that meets a holder without PDF is never attached; a checked byline without
     transliteration stays pending without an agent call on the rerun; an import interrupted after the identification
     and page texts that change after the check of a ready or publishing candidate give a fresh run; an apply killed in
@@ -71,7 +75,8 @@ Design principles:
     written by `write_record` from small dictionaries, so no fixture file and no real content is versioned
   - The agents are the fake script of test_review_run: the worker submits each staged work's identified authors as the
     byline of another version, or of the published version with its title and a configured year quote, makes the
-    configured identity proposal or rejects the identity with the configured reason, and the checker confirms every
+    configured identity proposal (a fixed value, or a title lookup and then the selection of the first offered row) or
+    rejects the identity with the configured reason, and the checker confirms every
     position; a failing agent, also one asked for an identity without a configured answer, is `false`
   - Interruptions are failures injected into the publication of one file or the sync of one folder, as a killed
     process leaves it where a temporary file matters; a kill inside the intake is a `SystemExit`, since an `OSError` there is one PDF's failure
@@ -146,14 +151,14 @@ ELSEWHERE = {  # file in the folder beside the inbox: page texts
 }
 SCANNED = ["Sand Flow in Silos\nIdabelle Ray and Maximilian Moe\ndoi 10.1000/scan.", ""]
 WANG = ["Lattice Gas Flow\nAlexander Weiming Longjiang 王\ndoi 10.1000/wang."]
-QUIET = {"value": {"doi": "10.1000/quiet", "title": "Quiet Paper on Sand Piles"}, "quote": "Quiet Paper on Sand Piles"}
+QUIET = {"title": "Quiet Paper on Sand Piles", "byline": "Philippina Augustina Poe"}  # looked up by its title, then its row selected
 JETS = "Granular Jets in Narrow Channels"  # the title of a work whose preprint DOI is an alias: its own DOI is the journal's
 REJECT = {"reason": "the title page names no identifier"}
 UNREADABLE = pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file or folder of mode 000")
 
 
 def _answer(number: int, title: str, year: int, authors: tuple[str, ...], doi: str) -> tuple[int, dict[str, Any]]:
-    return 200, oa_work(number, title, year, authors) | {"doi": f"https://doi.org/{doi}"}
+    return 200, oa_work(number, title, year, authors) | {"doi": f"https://doi.org/{doi}", "type": "article"}  # a journal article
 
 
 ANSWERS = {
@@ -167,6 +172,10 @@ ANSWERS = {
     ),
     f"{OPENALEX}/doi:10.1000/scan": _answer(11, "Sand Flow in Silos", 2024, ("Idabelle Ray", "Maximilian Moe"), "10.1000/scan"),
     f"{OPENALEX}/doi:10.1000/quiet": _answer(12, "Quiet Paper on Sand Piles", 2022, ("Philippina Augustina Poe",), "10.1000/quiet"),
+    f"{OPENALEX}?per_page=5&search=Quiet+Paper+on+Sand+Piles": (
+        200,
+        {"results": [_answer(12, "Quiet Paper on Sand Piles", 2022, ("Philippina Augustina Poe",), "10.1000/quiet")[1]]},
+    ),
     f"{OPENALEX}/doi:10.1000/wang": _answer(13, "Lattice Gas Flow", 2023, ("Alexander Weiming Longjiang 王",), "10.1000/wang"),
     f"{OPENALEX}/doi:10.1000/alias": _answer(14, "Granular Jets", 2024, ("Adalberta Josephina Alias",), "10.1000/canonical"),
     f"{OPENALEX}/doi:10.1000/canonical": _answer(14, "Granular Jets", 2024, ("Adalberta Josephina Alias",), "10.1000/canonical"),
@@ -174,8 +183,9 @@ ANSWERS = {
         15, "Neural Operators Revisited", 2023, ("Annabelle Lin", "Bonifacio Su", "Cyprian Wu"), "10.1000/sequel"
     ),
     f"{OPENALEX}/doi:10.1000/ancient": _answer(16, "Sand Clocks", 999, ("Aurelia Quintina Hourglass",), "10.1000/ancient"),
-    f"{OPENALEX}/doi:10.1000/preprint": _answer(17, JETS, 2024, ("Adalberta Josephina Alias",), "10.1000/journal"),  # an alias DOI
+    f"{OPENALEX}/doi:10.48550/arxiv.2401.00017": _answer(17, JETS, 2024, ("Adalberta Josephina Alias",), "10.1000/journal"),  # its preprint
     f"{OPENALEX}/doi:10.1000/journal": _answer(17, JETS, 2024, ("Adalberta Josephina Alias",), "10.1000/journal"),
+    f"{OPENALEX}/doi:10.1000/drums": _answer(18, "Avalanches in Rotating Drums", 2023, ("Ottokar Wenzeslaus Drummond",), "10.1000/drums"),
 }
 
 
@@ -185,10 +195,26 @@ class Agents:
     def __init__(self, folder: Path, identity: Mapping[str, Any] | None = None, published: Mapping[str, str] | None = None) -> None:
         """Keep the fake's folder, the worker's identity answer and the year quote of each staged work it reads as the published version.
 
-        The identity answer is a proposal, or a rejection with a reason; without one an identity call fails.
+        The identity answer is a fixed proposal value (`value`) or one by work key (`values`), a title and byline to look up
+        and then select by (`_identity`), or a rejection with a reason; without one an identity call fails.
         """
         self.folder, self.identity, self.published = folder, identity, published or {}
         self.calls: list[tuple[Path, str]] = []  # the group folder and the stage of each call
+
+    def _identity(self, key: str, candidates: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Return the configured value, else a lookup of the configured title and, once rows are offered, the first row's selection."""
+        assert self.identity is not None
+        if "value" in self.identity or "values" in self.identity:
+            return dict(self.identity["value"] if "value" in self.identity else self.identity["values"][key])
+        if not candidates:
+            return self._quoted("lookup", lookup="title", title=self.identity["title"])
+        return self._quoted("select", candidate=candidates[0]["selector"], byline=self.identity["byline"])
+
+    def _quoted(self, branch: str, *, byline: str | None = None, **value: str) -> dict[str, Any]:
+        """Return the identity value of the branch with the configured title, and byline when given, quoted on page 1."""
+        assert self.identity is not None
+        quotes = {"title_quote": self.identity["title"]} | ({"byline_quote": byline} if byline else {})
+        return {"branch": branch, **value} | {name: {"page": 1, "place": "Title page", "quote": quote} for name, quote in quotes.items()}
 
     def _worker(self, group: Path) -> dict[str, Any] | None:
         """Return the worker's answer, None for a group with an identity item but no identity answer to give."""
@@ -211,8 +237,7 @@ class Agents:
                 elif self.identity is not None and "reason" in self.identity:
                     found = {"item": item["id"], "action": "reject", "reason": self.identity["reason"]}
                 elif self.identity is not None:
-                    quote = {"page": 1, "place": "Title", "quote": self.identity["quote"]}
-                    found = {"item": item["id"], "action": "propose_identity", "value": self.identity["value"], "quotes": [quote]}
+                    found = {"item": item["id"], "action": "propose_identity", "value": self._identity(manifest["key"], item["value"]["candidates"])}
                 else:
                     return None
                 candidates.setdefault(manifest["key"], []).append(found)
@@ -651,26 +676,28 @@ def test_a_stopped_check_stays_pending_and_a_later_import_takes_the_identity_pro
     agents = Agents(project.parent / "fake", identity=QUIET)
     (result,) = _run(project, "elsewhere/quiet.pdf", launcher=agents).pdfs
     assert (result.outcome, result.key) == ("created", "2022_Poe_Quiet_Paper")
-    folder = _candidate(project, "elsewhere/quiet.pdf") / "runs"
-    assert [(group.parent.name, stage) for group, stage in agents.calls] == [("r1", "worker"), ("r1", "checker"), ("r2", "worker"), ("r2", "checker")]
+    folder = _candidate(project, "elsewhere/quiet.pdf") / "runs"  # r1 looks its title up, r2 selects the pinned row, r3 checks the work
+    assert [(group.parent.name, stage) for group, stage in agents.calls] == [
+        (run, stage) for run in ("r1", "r2", "r3") for stage in ("worker", "checker")
+    ]
     work = store.load_project(project).works["2022_Poe_Quiet_Paper"]
     assert (work.metadata.doi, work.metadata.identified_from, _current(project, work)) == (
         "10.1000/quiet",
         schema.SourceRef(artifact="openalex", ref="W12"),
         True,
     )
-    assert sorted(path.name for path in folder.iterdir()) == ["r1", "r2"]
+    assert sorted(path.name for path in folder.iterdir()) == ["r1", "r2", "r3"]
     assert [result.outcome for result in _run(project, "elsewhere/quiet.pdf", launcher=agents).pdfs] == ["filed"]
     assert set(store.load_project(project).works) == before | {"2022_Poe_Quiet_Paper"}
 
 
-def _killed_after_its_proposal(project: Path, path: str, agents: Agents) -> None:
-    """Run an import of the PDF that is killed once the identity proposal of its applied run identified the staged work."""
+def _killed_after_its_proposal(project: Path, path: str, agents: Agents, branch: str = "lookup") -> None:
+    """Run an import of the PDF that is killed once an identification applied an identity proposal of the branch to the staged work."""
     identify_works = importer.identify.identify_works
 
     def interrupted(*arguments: Any, **options: Any) -> Any:  # noqa: ANN401 - the identification's arguments and report
         report = identify_works(*arguments, **options)
-        if options.get("proposals"):  # the staged record is identified by now, the intake state not yet written
+        if any(entry.proposal["branch"] == branch for entry in (options.get("proposals") or {}).values()):  # the intake state not yet written
             msg = "injected kill"
             raise SystemExit(msg)
         return report
@@ -683,23 +710,119 @@ def _killed_after_its_proposal(project: Path, path: str, agents: Agents) -> None
 
 def test_an_import_interrupted_after_the_identification_gives_a_fresh_run_on_the_next_import(project: Path) -> None:
     agents = Agents(project.parent / "fake", identity=QUIET)
-    _killed_after_its_proposal(project, "elsewhere/quiet.pdf", agents)
+    _killed_after_its_proposal(project, "elsewhere/quiet.pdf", agents)  # its lookup pinned the rows
     (result,) = _run(project, "elsewhere/quiet.pdf", launcher=agents).pdfs
-    assert (result.outcome, result.key) == ("created", "2022_Poe_Quiet_Paper")
-    assert [(group.parent.name, stage) for group, stage in agents.calls] == [("r1", "worker"), ("r1", "checker"), ("r2", "worker"), ("r2", "checker")]
+    assert (result.outcome, result.key) == ("created", "2022_Poe_Quiet_Paper")  # its consumed lookup runs no route: r2 selects, r3 checks
+    assert [(group.parent.name, stage) for group, stage in agents.calls] == [
+        (run, stage) for run in ("r1", "r2", "r3") for stage in ("worker", "checker")
+    ]
     assert "10.1000/quiet" in _intake(project, "elsewhere/quiet.pdf")[0]["dois"]
 
 
-def test_a_candidate_killed_after_its_proposal_identified_it_meets_the_holder_of_the_proposed_doi_too(project: Path) -> None:
-    (project.parent / "elsewhere" / "jets.pdf").write_bytes(_pdf([f"{JETS}. Adalberta Josephina Alias. Abstract: jets."]))  # no DOI
-    proposal = {"value": {"doi": "10.1000/preprint", "title": JETS}, "quote": JETS}
-    _killed_after_its_proposal(project, "elsewhere/jets.pdf", Agents(project.parent / "fake", identity=proposal))
-    for key, doi in (("2024_Journal", "10.1000/journal"), ("2024_Preprint", "10.1000/preprint")):  # each holds a DOI that identified it
-        store.write_record(project / "works" / f"{key}.yaml", schema.Work.model_validate(_work(key, JETS, doi=doi)))
+def test_a_candidate_killed_after_its_selection_identified_it_meets_the_holders_of_its_identity(project: Path) -> None:
+    _killed_after_its_proposal(project, "elsewhere/quiet.pdf", Agents(project.parent / "fake", identity=QUIET), "select")
+    for key, holds in (("2022_Quiet", {"doi": "10.1000/QUIET"}), ("2022_Sand_Piles", {"openalex_id": "W12"})):  # its DOI and its id
+        data = _work(key, "Quiet Paper on Sand Piles")
+        data["metadata"] |= holds
+        store.write_record(project / "works" / f"{key}.yaml", schema.Work.model_validate(data))
     api, agents = FakeApi(ANSWERS), Agents(project.parent / "fake")
-    (result,) = _run(project, launcher=agents, transport=api).pdfs  # a found PDF, its proposed DOI read from its applied run
-    assert (result.outcome, result.key, result.reason) == ("conflict", None, "work W17 is held by the works 2024_Journal, 2024_Preprint")
+    (result,) = _run(project, launcher=agents, transport=api).pdfs  # a found PDF: the identity its staged record holds
+    assert (result.outcome, result.key, result.reason) == ("conflict", None, "work W12 is held by the works 2022_Quiet, 2022_Sand_Piles")
     assert (api.calls, agents.calls) == ([], [])
+
+
+def test_a_candidate_killed_after_a_changed_title_selection_is_retained_by_its_identity_evidence(project: Path) -> None:
+    page = "Drum Flow Notes\nOttokar Wenzeslaus Drummond\ndoi: 10.1000/drums\nAbstract: drums."  # W18's version under another title
+    (project.parent / "elsewhere" / "drums.pdf").write_bytes(_pdf([page]))
+    quotes = {"identifier_quote": "doi: 10.1000/drums", "byline_quote": "Ottokar Wenzeslaus Drummond"}
+    value = {"branch": "select", "candidate": "W18", "identifier": "10.1000/drums"} | {
+        name: {"page": 1, "place": "Title page", "quote": quote} for name, quote in quotes.items()
+    }
+    _killed_after_its_proposal(project, "elsewhere/drums.pdf", Agents(project.parent / "fake", identity={"value": value}), "select")
+    for key, holds in (("2023_Avalanches", {"openalex_id": "W18"}), ("2023_Drums", {"doi": "10.1000/DRUMS"})):  # its id and its DOI
+        data = _work(key, "Avalanches in Rotating Drums")
+        data["metadata"] |= holds
+        store.write_record(project / "works" / f"{key}.yaml", schema.Work.model_validate(data))
+    api, agents = FakeApi(ANSWERS), Agents(project.parent / "fake")
+    (result,) = _run(project, launcher=agents, transport=api).pdfs  # a found PDF by the evidence its staged record holds, title aside
+    assert (result.outcome, result.reason) == ("conflict", "work W18 is held by the works 2023_Avalanches, 2023_Drums")
+    assert (api.calls, agents.calls) == ([], [])
+
+
+@pytest.mark.parametrize("year", [2021, None], ids=["dated", "undated"])
+def test_a_work_identified_from_its_pdf_alone_is_created_with_a_quoted_year_and_waits_without_one(project: Path, year: int | None) -> None:
+    page = "A Thesis on Sand Ripples\nOttilie Brunhilde Quast\nUniversity of Nowhere, 2021\nAbstract: ripples."  # no DOI, no source row
+    (project.parent / "elsewhere" / "thesis.pdf").write_bytes(_pdf([page]))
+    value: dict[str, Any] = {"branch": "pdf", "title": "A Thesis on Sand Ripples", "names": [{"family": "Quast", "given": "Ottilie Brunhilde"}]}
+    quotes = {"title_quote": value["title"], "byline_quote": "Ottilie Brunhilde Quast", **({"year_quote": "Nowhere, 2021"} if year else {})}
+    value |= {"year": year} | {name: {"page": 1, "place": "Title page", "quote": quote} for name, quote in quotes.items()}
+    agents, api = Agents(project.parent / "fake", identity={"value": value}), FakeApi(ANSWERS)
+    (result,) = _run(project, "elsewhere/thesis.pdf", launcher=agents, transport=api).pdfs
+    assert [stage for _, stage in agents.calls] == ["worker", "checker", "worker", "checker"]  # the proposal, then the check of the work
+    if year is None:  # no year is invented: the identified work keeps waiting
+        assert (result.outcome, "identified from its PDF alone without an evidenced year" in result.reason) == ("pending", True)
+        return
+    assert (result.outcome, result.key) == ("created", "2021_Quast_Thesis_on_Sand")
+    work = store.load_project(project).works["2021_Quast_Thesis_on_Sand"]
+    source, identity = work.metadata.identified_from, work.metadata.identity
+    assert (source.artifact if source else None, work.metadata.doi, work.metadata.openalex_id, api.calls) == ("pdf", None, None, [])
+    assert identity is not None
+    assert identity.year is not None  # its evidence and identification cite the filed PDF, as every other PDF source reference does
+    assert _pdf_refs(work.model_dump(mode="json")) == {result.pdf_name}
+
+
+def _pdf_refs(value: object) -> set[str]:
+    """Return the ref of every PDF source reference in a record's JSON outside its audit, which is history."""
+    if isinstance(value, list):
+        return set().union(*map(_pdf_refs, value))
+    if not isinstance(value, dict):
+        return set()
+    own = {value["ref"]} if value.get("artifact") == "pdf" else set()
+    return own.union(*(_pdf_refs(item) for name, item in value.items() if name != "audit"))
+
+
+RIPPLES, DUNES = "1999_Ripples_Draft", "1999_Dunes_Draft"
+LIFECYCLE = {  # work: its text layer, broken in the title block, and the page OCR reads, a year printed only on the ripples' one
+    RIPPLES: ("A Thes1s on Sand R1pples by 0tt1l1e", "A Thesis on Sand Ripples\nOttilie Brunhilde Quast\nUniversity of Nowhere, 2021\nAbstract."),
+    DUNES: ("Dune5 W1thout Date5", "Dunes Without Dates\nAdalbert Theodor Dune\nUniversity of Elsewhere\nAbstract: dunes."),
+}
+
+
+def _pdf_only(title: str, byline: tuple[str, str], year: str | None) -> dict[str, Any]:
+    """Return a PDF-only identity proposal quoting its title, its byline (given names, family) and its year, if any, on page 1."""
+    quotes = {"title_quote": title, "byline_quote": " ".join(byline)} | ({"year_quote": year} if year else {})
+    value = {"branch": "pdf", "title": title, "names": [{"family": byline[1], "given": byline[0]}], "year": int(year[-4:]) if year else None}
+    return value | {name: {"page": 1, "place": "Title page", "quote": quote} for name, quote in quotes.items()}
+
+
+def test_a_pdf_only_identity_replayed_on_forced_ocr_is_checked_and_relocated_by_the_rekey(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache, runs, recognised = project.parent / "cache", project.parent / "review", {}
+    for key, (layer, page) in LIFECYCLE.items():
+        data = _pdf([layer])
+        (project / "pdfs" / f"{key}.pdf").write_bytes(data)
+        store.write_record(project / "works" / f"{key}.yaml", schema.Work.model_validate(_work(key, "Draft", pdf=hashlib.sha256(data).hexdigest())))
+        recognised[hashlib.sha256(data).hexdigest()] = (page,)
+    monkeypatch.setattr(ocr, "recognize_pages", lambda data, _threads: recognised[hashlib.sha256(data).hexdigest()])
+    forced = [text.recover_page_texts(project / "pdfs" / f"{key}.pdf", cache / "pages", threads=1, force=True) for key in LIFECYCLE]
+    assert forced == ["recovered", "recovered"]  # the usable but broken text layers replaced by OCR
+    values = {RIPPLES: _pdf_only("A Thesis on Sand Ripples", ("Ottilie Brunhilde", "Quast"), "Nowhere, 2021")}
+    values[DUNES] = _pdf_only("Dunes Without Dates", ("Adalbert Theodor", "Dune"), None)
+    agents = Agents(project.parent / "fake", identity={"values": values})
+    review_run.run(project, runs / "r1", cache / "pages", works=list(LIFECYCLE), items="metadata", launcher=agents)
+    accepted = review_run.accepted(runs / "r1" / review_run.PROPOSALS, project, cache / "pages")
+    api = FakeApi({})
+    report = importer.identify.identify_works(project, cache, keys=list(LIFECYCLE), proposals=accepted, env={}, transport=api)
+    assert ([entry.replayed for entry in accepted.values()], [result.route for result in report.works], api.calls) == ([True] * 2, ["pdf"] * 2, [])
+    review_run.run(project, runs / "r2", cache / "pages", works=list(LIFECYCLE), items="metadata", launcher=Agents(project.parent / "fake"))
+    review_apply.apply(project, runs / "r2", cache / "pages")
+    works = store.load_project(project).works
+    assert [_current(project, works[key]) for key in LIFECYCLE] == [True, True]  # the four checks on the OCR page texts
+    rekeyed = rekey.rekey_project(project, project.parent / "rekeyed", cache / "pages")
+    assert rekeyed.retained[DUNES] == (rekey.UNRESOLVED, "identified from its PDF alone without an evidenced year")
+    work = store.load_project(project.parent / "rekeyed").works[rekeyed.keys[RIPPLES]]
+    assert work.metadata.pdf is not None
+    assert work.metadata.identity is not None
+    assert (work.key, _pdf_refs(work.model_dump(mode="json"))) == ("2021_Quast_Thesis_on_Sand", {work.metadata.pdf.name})  # its evidence relocated
 
 
 @pytest.mark.parametrize("stage", ["ready", "publishing"])

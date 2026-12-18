@@ -6,7 +6,8 @@ Responsibilities:
     or verified by agent, `project_checks.bibliography_basis`); every other work keeps its key and
     PDF name as a reservation, with the status `UNCHECKED` (no declared, filed or readable PDF, or missing or stale
     checks) or `UNRESOLVED` (checked, but a key surname of `project_keys.citation_authors` has no transliteration); the
-    one classification against a binding is `classify`, which the import of new PDFs applies too
+    one classification against a binding is `classify`, which the import of new PDFs applies too, as it files a staged
+    work under its final key and PDF name with the one rewrite of its references (`relocated`)
   - Derive the admitted works' keys and PDF names in one `project_keys.assign_names` call from the checked year, title and
     byline families, next to the reservations, the works whose key equals their unsuffixed key first (so a changed work
     never takes such a key) and then the others, each group in the sorted order of the current keys
@@ -211,7 +212,7 @@ def _rename_shared(record: BaseModel, data: dict[str, Any], renames: _Renames) -
         if isinstance(node, schema.SourceRef) and node.artifact == "pdf":
             dumped["ref"] = renames.pdfs.get(node.ref, node.ref)
         elif isinstance(node, BaseModel):
-            pending += [(getattr(node, name), dumped[name]) for name in type(node).model_fields]
+            pending += [(getattr(node, name), dumped[name]) for name in type(node).model_fields if name in dumped]  # a None left out stays out
         elif isinstance(node, list):
             pending += zip(node, dumped, strict=True)
         elif isinstance(node, dict):
@@ -394,18 +395,31 @@ def _refuse_source(source: Path, project: store.Project) -> None:
             raise ValueError(msg)
 
 
+def relocated(work: schema.Work, key: str, pdf_name: str) -> schema.Work:
+    """Return a work under a new key whose declared PDF has a new name, every reference rewritten as the re-key does (module notes).
+
+    Its relations keep their targets; the import files a staged work under its final names with it.
+    """
+    pdf = {work.metadata.pdf.name: pdf_name} if work.metadata.pdf is not None else {}
+    return _rekeyed_work(work, _Renames({relation.target: relation.target for relation in work.relations} | {work.key: key}, pdf, {}))
+
+
 def classify(work: schema.Work, binding: schema.EvidenceBinding) -> keys.CitationAuthors | tuple[str, str]:
     """Return the key surnames of a work whose four bibliographic checks are current against the binding, else its status and reason.
 
     The checks count on one evidence, the page texts or the page images (`project_checks.bibliography_basis`), so a work
     verified by agent on its title-page images is admitted also where its text layer is unusable. The status is
     `UNCHECKED` with the paths of the missing or stale checks (or their mixed evidence), or `UNRESOLVED` with the error
-    that names the key surname without transliteration (`project_keys.citation_authors`).
+    that names the key surname without transliteration (`project_keys.citation_authors`), or for a work identified from
+    its PDF alone without year (no year is invented, so it keeps its key with this reason).
     """
     unchecked = sorted(path for path in schema.BIBLIOGRAPHIC_PATHS if not checks.is_checked(work, path, binding))
     bibliography = work.metadata.bibliography
     if checks.bibliography_basis(work, binding) is None or bibliography is None:  # a basis implies a bibliography
         return UNCHECKED, f"missing or stale checks of {', '.join(unchecked)}" if unchecked else checks.MIXED_EVIDENCE
+    source = work.metadata.identified_from
+    if source is not None and source.artifact == "pdf" and work.metadata.year is None:
+        return UNRESOLVED, "identified from its PDF alone without an evidenced year"
     try:
         return keys.citation_authors([name.family for name in bibliography.names])
     except ValueError as error:  # the message names the surname

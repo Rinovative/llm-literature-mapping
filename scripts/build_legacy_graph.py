@@ -5,8 +5,9 @@ Responsibilities:
   - Compute the current binding of each work's PDF from the page-text cache, so a text is unmarked only when the review
     checked its item against the current PDF (D2)
   - Project the records onto the page payloads and write them into a copy of the template page
-  - Print each work whose bibliography is not checked with the reason (its paper title carries the D2 marker) and
-    their count, also where the round trip does not apply
+  - Print each work whose bibliography is not checked with the reason (its paper title carries the D2 marker), each
+    work whose classification is not checked with the reason (its title carries the classification label), and their
+    counts, also where the round trip does not apply
   - Where the round trip applies (`legacy_roundtrip.applies`: no check and no audit entry of another run than the
     migration), compare the template's own payloads with the written ones, write the Markdown report, print the counts
     per rule and payload key and exit 1 on any unexplained difference; otherwise print one line saying that the project
@@ -65,6 +66,10 @@ def main() -> None:
     for key, problem in problems.items():
         print(f"bibliography unchecked\t{key}\t{problem}")
     print(f"unchecked bibliographies\t{len(problems)}")
+    unclassified = outputs.checks.unchecked_classifications(bindings, unbound, loaded)
+    for key, problem in unclassified.items():
+        print(f"classification unchecked\t{key}\t{problem}")
+    print(f"unchecked classifications\t{len(unclassified)}")
     if not outputs.legacy_roundtrip.applies(loaded):
         print("the project carries review changes, so the round trip (the migration's acceptance) does not apply")
         return

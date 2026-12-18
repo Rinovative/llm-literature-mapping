@@ -4,6 +4,8 @@ Responsibilities:
   - Look a DOI up at `api.crossref.org/works/<doi>` and return it as a `SourceWork` without id, open-access data or references
   - Return the year of the print or issue date Crossref gives for a DOI (`issue_year`), which the identification takes as a
     work's year before the OpenAlex year
+  - Search titles (`search_title`, `/works?query.bibliographic=…&rows=5`), the fallback of an identity lookup by title
+    that OpenAlex misses
 
 Design principles:
   - An answer belongs to the queried DOI only when its `message.DOI` is that DOI after normalisation; an answer without
@@ -17,10 +19,11 @@ Design principles:
     `date-parts` starts with a list that starts with an integer (no boolean)
 
 This module does NOT:
-  - Search titles, read reference lists or send requests itself (sources_http)
+  - Decide whether a search hit is the work, read reference lists or send requests itself (sources_http)
 
 Notes:
   Answer fields read: `message.DOI`, `message.title[0]`, `message.author[].given|family|name`, `message.issued.date-parts[0]`,
+  `message.container-title[0]`, `message.type`, `message.URL` (a search: the same of each `message.items[]`),
   `message.published-print`, `message.journal-issue.published-print` and `message.journal-issue.published-online`
   (`date-parts[0][0]`, for the issue year).
 
@@ -110,19 +113,47 @@ def work_by_doi(client: http.JsonClient, doi: str) -> openalex.SourceWork | None
     """
     normalized = schema.normalize_doi(doi)
     message = _message(client, normalized)
-    if message is None:
-        return None
-    titles = message.get("title")
+    return None if message is None else _work(message, normalized)
+
+
+def _first(value: object) -> str | None:
+    """Return the first entry of a list of strings, None for anything else."""
+    return value[0] if isinstance(value, list) and value and isinstance(value[0], str) else None
+
+
+def _work(message: dict[str, Any], normalized: str) -> openalex.SourceWork:
+    """Return the `SourceWork` of a Crossref message object for the normalised DOI."""
     year, date = _date(message)
-    authors = message.get("author")
+    authors, url = message.get("author"), message.get("URL")
     return openalex.SourceWork(
         source="crossref",
         id=None,
         doi=normalized,
-        title=titles[0] if isinstance(titles, list) and titles and isinstance(titles[0], str) else None,
+        title=_first(message.get("title")),
         authors=tuple(name for entry in (authors if isinstance(authors, list) else []) if (name := _author(entry))),
         year=year,
         publication_date=date,
         open_access=None,
         referenced_ids=(),
+        venue=_first(message.get("container-title")),
+        type=message.get("type") if isinstance(message.get("type"), str) else None,
+        locations=(url,) if isinstance(url, str) else (),
     )
+
+
+def search_title(client: http.JsonClient, title: str) -> tuple[openalex.SourceWork, ...]:
+    """Return the first `SEARCH_RESULTS` works of a Crossref bibliographic search for the title, in Crossref order; an item without DOI is skipped.
+
+    Raises
+    ------
+    SourceError
+        If the answer holds no `message.items` list.
+
+    """
+    data = client.get(HOST, "/works", {"query.bibliographic": title, "rows": str(openalex.SEARCH_RESULTS)})
+    message = data.get("message") if data is not None else None
+    items = message.get("items") if isinstance(message, dict) else None
+    if not isinstance(items, list):
+        msg = f"Crossref answered the title search for {title!r} without a message.items list"
+        raise http.SourceError(msg)
+    return tuple(_work(item, schema.normalize_doi(doi)) for item in items if isinstance(item, dict) and isinstance(doi := item.get("DOI"), str))

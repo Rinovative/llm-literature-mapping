@@ -1,4 +1,4 @@
-"""Tests of the page-text reader, its sha256-keyed cache and the recovery of a blank text layer by OCR.
+"""Tests of the page-text reader, its sha256-keyed cache and the recovery of an unusable text layer by repair or OCR.
 
 Responsibilities:
   - Check page order and text of a small PDF with a text layer, and a PDF without one
@@ -7,8 +7,22 @@ Responsibilities:
     and the missing cache folder
   - Check the usable-text rule at its boundaries: a text layer with just over `GARBLED_SHARE` long tokens is garbled,
     one at the share is not, a blank one is unusable and an OCR entry is never garbled
-  - Check the recovery per branch: recovered (and served afterwards), a garbled text layer recovered and its OCR entry of
-    long tokens then left alone, has_text, nothing_recognised, another page count,
+  - Check the separator-font repair: the exact repaired page of separators that each come right after a hidden NUL and
+    of a character above the Basic Multilingual Plane before one, only the letters of the separator font changed, a
+    page without one equal to its text range, and near misses refused (two letters, 19 letters, an uppercase letter,
+    one NUL short, as many NULs each right after its letter, each in a garbled layer, so the signature alone refuses
+    it; one font; genuine letters: a variable `g` in 20 lines without NULs), and a garbled page refused whose second
+    font meets the signature with such variables, each right after a hidden NUL, but does not lower its share of long
+    tokens
+  - Check the repair branches of the recovery: a garbled layer repaired without OCR (and served), a usable one never,
+    also where a font meets the signature (a variable `g` in 20 lines, each right after a hidden NUL), so a forced
+    recovery recognises it and keeps its OCR entry, a PDF garbled by four separated pages whose fifth page holds those
+    variables recognised whole and its OCR entry kept under `force`, a forced OCR entry replaced by its repaired layer,
+    and a repaired entry never recovered again
+  - Check the recovery per branch: recovered (and served afterwards), a garbled text layer without separator font
+    recovered by OCR and its OCR entry of long tokens then left alone, has_text, a usable text layer forced once and
+    its OCR entry then unchanged, nothing_recognised, another page count, a publication whose folder sync fails after
+    its rename (repair and OCR: the new entry is served and a rerun gives has_text),
     a held lock (one with undecodable content included), a failing engine, two processes on one PDF, a recovery that
     finished before the lock was taken, a PDF changed before the lock was taken, and a blank OCR entry (refused)
   - Check that a SIGTERM or SIGINT while the lock is created or removed still removes it and then ends with exit status
@@ -19,7 +33,13 @@ Responsibilities:
     removal fails
 
 Design principles:
-  - The PDFs are hand-written, minimal and built once per session in the test, so no binary fixture is versioned
+  - The PDFs are hand-written, minimal and built in the test, so no binary fixture is versioned; a separator font is
+    Courier (/F2) printing code 0 and one letter after each Helvetica (/F1) word, as the font `F15` of the Elsevier
+    PDFs does: PDFium extracts code 0 as a NUL without text index (a /ToUnicode value <00000067> would give that NUL a
+    text index); /F1 names code 1 `u1D465`, one character above the Basic Multilingual Plane that the text range loses
+    as it loses the mathematical letters of those PDFs (a /ToUnicode value <D835DC65> gives two characters it keeps);
+    the letters join five words into one token longer than `GARBLED_TOKEN` per line, so the text layer is garbled as
+    theirs is; /F3 (Times) prints the variables of a second font beside such words
   - Tampered cache files start from the file the code published, so each case changes exactly one property
   - The OCR engine is substituted through `evidence_ocr._engine`; only the page-count case replaces
     `recognize_pages`, because rendering fixes the page count the engine sees, and the cases before the lock replace
@@ -80,16 +100,32 @@ except locks.LockError:
 
 def _pdf(page_texts: list[str | None]) -> bytes:
     """Build a PDF with one page per entry; None gives an empty page, a string a Helvetica line."""
-    count = len(page_texts)
+    return _pdf_of([b"" if content is None else f"BT /F1 12 Tf 20 150 Td ({content}) Tj ET".encode() for content in page_texts])
+
+
+def _separated(words: list[str], separators: str = "g") -> bytes:
+    """Return a content stream of the words in /F1, five to a line, each followed in /F2 by code 0 and the next letter of `separators`."""
+    operators = ["BT 20 280 Td 10 TL"]
+    for number, word in enumerate(words):
+        operators.append(f"/F1 8 Tf ({word}) Tj /F2 8 Tf (\\000{separators[number % len(separators)]}) Tj")
+        if number % 5 == 4:
+            operators.append("T*")
+    return " ".join([*operators, "ET"]).encode()
+
+
+def _pdf_of(streams: list[bytes]) -> bytes:
+    """Build a PDF with one page per content stream and the fonts /F1 (Helvetica, code 1 named u1D465), /F2 (Courier) and /F3 (Times)."""
+    count = len(streams)
     kids = " ".join(f"{3 + i} 0 R" for i in range(count))
-    font = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+    helvetica = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [1 /u1D465] >> >>"
+    courier = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"
+    times = "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>"
+    font = f"<< /Font << /F1 {helvetica} /F2 {courier} /F3 {times} >> >>"
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode()]
     objects.extend(
         f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents {3 + count + i} 0 R /Resources {font} >>".encode() for i in range(count)
     )
-    for content in page_texts:
-        stream = b"" if content is None else f"BT /F1 12 Tf 20 150 Td ({content}) Tj ET".encode()
-        objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    objects.extend(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream" for stream in streams)
     body = b"%PDF-1.4\n"
     offsets = []
     for number, obj in enumerate(objects, start=1):
@@ -246,6 +282,16 @@ def test_a_text_layer_with_text_is_left_alone(two_page_pdf: Path, tmp_path: Path
     assert [path.name for path in tmp_path.iterdir()] == [entry.name]
 
 
+def test_a_forced_recovery_recognises_a_usable_text_layer_once(two_page_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _substitute(monkeypatch, _reads_recognised)  # a title block with broken glyphs reads as a usable text layer
+    entry, _ = _entry(two_page_pdf, tmp_path)
+    assert text.recover_page_texts(two_page_pdf, tmp_path, threads=1, force=True) == "recovered"
+    assert json.loads(entry.read_text(encoding="utf-8"))["pages"] == [RECOGNISED, RECOGNISED]
+    recovered = entry.read_bytes()
+    assert text.recover_page_texts(two_page_pdf, tmp_path, threads=1, force=True) == "has_text"  # no separator font: never recognised again
+    assert (entry.read_bytes(), built) == (recovered, [1])
+
+
 def _layer(pages: tuple[str, ...], extractor: str = text.TEXT_LAYER) -> text.PageTexts:
     return text.PageTexts("0" * 64, pages, extractor, text._pages_sha256(pages))
 
@@ -262,7 +308,7 @@ def test_a_text_layer_is_usable_unless_blank_or_garbled_and_an_ocr_entry_never_g
 
 def test_a_garbled_text_layer_is_recovered_and_its_ocr_entry_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf = tmp_path / "garbled.pdf"
-    pdf.write_bytes(_pdf(["SantiagogGarridogNunezgandgOthers", "SecondgPagegOfgTheggarbledgLayer"]))  # spaces read as "g"
+    pdf.write_bytes(_pdf(["SantiagogGarridogNunezgandgOthers", "SecondgPagegOfgTheggarbledgLayer"]))  # a "g" of the text font: no repair
     cache = tmp_path / "cache"
     cache.mkdir()
     entry, _ = _entry(pdf, cache)
@@ -274,6 +320,135 @@ def test_a_garbled_text_layer_is_recovered_and_its_ocr_entry_kept(tmp_path: Path
     assert [path.name for path in cache.iterdir()] == [entry.name]
     assert text.recover_page_texts(pdf, cache, threads=1) == "has_text"  # an OCR entry of long tokens is never garbled
     assert built == [1]
+
+
+WORDS = [  # 25 words, real "g" among them
+    *["Accelerating", "granular", "dynamics", "simulations", "with", "a", "graph", "neural", "network", "surrogate", "for"],
+    *["complex", "high", "energy", "ball", "milling", "by", "Santiago", "Garrido", "Nunez", "Dingena", "Schott", "and"],
+    *["Johan", "Padding"],
+]
+MATH = "x\\001"  # an x and code 1, which /F1 reads as U+1D465: a character above the Basic Multilingual Plane, lost in the range
+VARIABLES = b" ".join([b"BT 20 280 Td 10 TL", *[b"/F2 8 Tf (g) Tj /F1 8 Tf ( = 0.5) Tj T*"] * 20, b"ET"])  # a genuine variable g
+PAIRED_VARIABLES = VARIABLES.replace(b"(g)", b"(\\000g)")  # a hidden NUL right before each genuine g: the separator signature
+
+
+def _cached(tmp_path: Path, streams: list[bytes]) -> tuple[Path, Path]:
+    """Write a PDF of the content streams and an empty cache folder; return both."""
+    pdf, cache = tmp_path / "separated.pdf", tmp_path / "cache"
+    pdf.write_bytes(_pdf_of(streams))
+    cache.mkdir()
+    return pdf, cache
+
+
+def test_a_separator_font_is_repaired_and_a_page_without_one_reads_as_the_text_layer() -> None:
+    words = [*WORDS[:3], MATH, *WORDS[3:]]  # U+1D465 stands before a separator, and each separator comes with a hidden NUL
+    plain = b"BT /F1 12 Tf 20 150 Td (A plain page) Tj /F2 12 Tf (gg) Tj ET"  # two "g" of a second font: no separator font
+    data = _pdf_of([_separated(words), plain])
+    layer, repaired = text._extract(data, "0" * 64), text._repaired(data, "0" * 64)
+    assert repaired is not None
+    assert repaired.extractor == text.REPAIRED_LAYER
+    lines = ["".join(f"{word} " for word in words[start : start + 5]) for start in range(0, len(words), 5)]
+    assert repaired.pages[0] == "\r\n".join(lines).replace(MATH, "x")  # each separator a space; U+1D465 lost as in the range
+    changed = [(old, new) for old, new in zip(layer.pages[0], repaired.pages[0], strict=True) if old != new]
+    assert changed == [("g", " ")] * len(words)  # only the separator letters change, the "g" of the text font stay
+    assert repaired.pages[1] == layer.pages[1]  # parity with the text range
+
+
+def test_a_page_whose_characters_do_not_rebuild_its_text_range_is_not_repaired(monkeypatch: pytest.MonkeyPatch) -> None:
+    data, unicode = _pdf_of([_separated(WORDS)]), text.pdfium_c.FPDFText_GetUnicode
+    monkeypatch.setattr(text.pdfium_c, "FPDFText_GetUnicode", lambda handle, index: ord("x") if index == 0 else unicode(handle, index))
+    assert text._repaired(data, "0" * 64) is None  # the repair would change more than separator letters: OCR instead
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [
+        _separated(WORDS, "gh"),
+        _separated(WORDS[:19]),
+        _separated(WORDS, "G"),
+        b"BT /F1 12 Tf 20 150 Td (Plain) Tj ET",
+        _separated(WORDS).replace(b"(\\000g)", b"(g)", 1),
+        VARIABLES,
+        _separated(WORDS).replace(b"(\\000g)", b"(g\\000)"),  # as many hidden NULs as letters, each right after its letter
+    ],
+    ids=["two-letters", "nineteen", "uppercase", "one-font", "one-nul-short", "genuine-letters", "nuls-after"],
+)
+def test_a_near_miss_is_no_separator_font(stream: bytes) -> None:
+    assert text._repaired(_pdf_of([stream]), "0" * 64) is None
+
+
+def test_a_garbled_layer_with_a_separator_font_is_repaired_without_ocr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf, cache = _cached(tmp_path, [_separated(WORDS)])
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(pdf, cache)
+    assert text.usable_pages(text.load_page_texts(pdf, cache)) == ()  # each line one token: garbled
+    assert text.recover_page_texts(pdf, cache, threads=1) == "repaired"
+    monkeypatch.setattr(text, "_extract", _no_extraction)
+    served = text.load_page_texts(pdf, cache)  # the validator accepts the repaired entry
+    assert (served.extractor, served.pages[0].split(), built) == (text.REPAIRED_LAYER, WORDS, [])
+    assert text.usable_pages(served) == served.pages
+    assert [path.name for path in cache.iterdir()] == [entry.name]
+
+
+def test_a_usable_layer_is_never_repaired_also_where_a_font_meets_the_separator_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf, cache = _cached(tmp_path, [PAIRED_VARIABLES])
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, before = _entry(pdf, cache)
+    assert json.loads(before)["pages"][0].split() == ["g", "=", "0.5"] * 20  # a usable text layer
+    assert text._repaired(pdf.read_bytes(), "0" * 64) is None  # its repair would print 20 lines of "  = 0.5"
+    assert text.recover_page_texts(pdf, cache, threads=1, force=True) == "recovered"  # forced: OCR, as before the repair existed
+    recovered = entry.read_bytes()
+    assert json.loads(recovered)["extractor"] == ocr.EXTRACTOR
+    assert text.recover_page_texts(pdf, cache, threads=1, force=True) == "has_text"  # nor is its OCR entry replaced by the repair
+    assert (entry.read_bytes(), built) == (recovered, [1])
+    assert [path.name for path in cache.iterdir()] == [entry.name]
+
+
+def test_a_garbled_pdf_goes_to_ocr_whole_where_a_page_of_genuine_letters_meets_the_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf, cache = _cached(tmp_path, [*[_separated(WORDS)] * 4, PAIRED_VARIABLES])  # 20 of 80 tokens long: garbled as a whole
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(pdf, cache)
+    assert text._repaired(pdf.read_bytes(), "0" * 64) is None  # its repair would print 20 lines of "  = 0.5" on page 5
+    assert text.recover_page_texts(pdf, cache, threads=1) == "recovered"  # no page repaired, all recognised
+    recovered = entry.read_bytes()
+    assert json.loads(recovered)["pages"] == [RECOGNISED] * 5
+    assert text.recover_page_texts(pdf, cache, threads=1, force=True) == "has_text"  # nor is its OCR entry replaced by the repair
+    assert (entry.read_bytes(), built) == (recovered, [1])
+    assert [path.name for path in cache.iterdir()] == [entry.name]
+
+
+def test_a_page_is_not_repaired_where_a_second_font_meeting_the_signature_does_not_lower_its_share_of_long_tokens() -> None:
+    words = _separated(WORDS * 4) + b" "  # 20 lines of one long token each, then 20 lines of "g = 0.5" beside them: 20 of 80 tokens long
+    plain, paired = (stream.replace(b"/F2", b"/F3").replace(b"BT 20 280", b"BT 250 280") for stream in (VARIABLES, PAIRED_VARIABLES))
+    assert text._repaired(_pdf_of([words + plain]), "0" * 64) is not None  # /F2 alone lowers the page's share from 1/4 to 0
+    assert text._repaired(_pdf_of([words + paired]), "0" * 64) is None  # /F3 meets the signature too, and alone raises it to 1/3
+
+
+def test_a_forced_recovery_replaces_an_ocr_entry_by_its_repaired_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf, cache = _cached(tmp_path, [_separated(WORDS)])
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(pdf, cache)
+    record = {**json.loads(entry.read_bytes()), "extractor": ocr.EXTRACTOR, "pages": [RECOGNISED], "pages_sha256": text._pages_sha256([RECOGNISED])}
+    entry.write_text(json.dumps(record), encoding="utf-8")  # an OCR entry published before the repair existed
+    before = entry.read_bytes()
+    assert text.recover_page_texts(pdf, cache, threads=1) == "has_text"
+    assert entry.read_bytes() == before
+    assert text.recover_page_texts(pdf, cache, threads=1, force=True) == "repaired"
+    served = text.load_page_texts(pdf, cache)
+    assert (served.extractor, served.pages[0].split(), built) == (text.REPAIRED_LAYER, WORDS, [])
+    assert [path.name for path in cache.iterdir()] == [entry.name]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_repaired_entry_is_never_recovered_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, force: bool) -> None:
+    pdf, cache = _cached(tmp_path, [_separated(WORDS)])
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(pdf, cache)
+    assert text.recover_page_texts(pdf, cache, threads=1) == "repaired"
+    before = entry.read_bytes()
+    assert text.recover_page_texts(pdf, cache, threads=1, force=force) == "has_text"
+    assert (entry.read_bytes(), built) == (before, [])
+    assert [path.name for path in cache.iterdir()] == [entry.name]
 
 
 def test_nothing_recognised_leaves_the_entry(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,6 +466,28 @@ def test_another_page_count_is_refused(blank_pdf: Path, tmp_path: Path, monkeypa
         text.recover_page_texts(blank_pdf, tmp_path, threads=1)
     assert entry.read_bytes() == before
     assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+@pytest.mark.parametrize(("stream", "extractor"), [(_separated(WORDS), text.REPAIRED_LAYER), (b"", ocr.EXTRACTOR)], ids=["repair", "ocr"])
+def test_a_publication_failing_after_its_rename_has_published_the_new_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bytes, extractor: str
+) -> None:
+    pdf, cache = _cached(tmp_path, [stream])
+    _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(pdf, cache)
+
+    def failing_sync(_folder: Path) -> NoReturn:
+        msg = "sync failed"
+        raise OSError(msg)
+
+    monkeypatch.setattr(text.files, "sync_folder", failing_sync)  # the folder sync after the rename, the commit point
+    with pytest.raises(OSError, match="sync failed"):
+        text.recover_page_texts(pdf, cache, threads=1)
+    published = entry.read_bytes()
+    assert text.load_page_texts(pdf, cache).extractor == extractor  # the new entry is served
+    assert text.recover_page_texts(pdf, cache, threads=1) == "has_text"
+    assert entry.read_bytes() == published
+    assert [path.name for path in cache.iterdir()] == [entry.name]
 
 
 @pytest.mark.parametrize(

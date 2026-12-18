@@ -10,7 +10,8 @@ Responsibilities:
     with `review_gate.gate`, write `<stage>.gated.yaml` and last `<stage>.record.json`; check a prepared stage before
     its call as its ingest first checks it, an image reader's own folder too (`verify_task`)
   - Decide every unit's next stage or terminal state with one table (`transition`), write `outcome.yaml` with its
-    record (`finish`) and replay a whole chain against the project, the PDFs and the files (`verify_chain`)
+    record (`finish`) and replay a whole chain against the project, the PDFs and the files (`verify_chain`), or rebuild
+    one accepted identity unit from a finished group's frozen chain alone, its decision and provenance (`frozen_unit`)
   - In the metadata pass, send each work whose code outcome is admitted (`admitted`) to two blind image readers and,
     when they differ, a third (`prepare_image`, `ingest_image`), and decide its bibliography from two agreeing readings
 
@@ -50,8 +51,9 @@ Notes:
   from the models it is given, and every later call reads them from the file the worker's record binds.
   Pass (`review_model.ItemMode`): `prepare_worker` and `ingest_worker` are given it, every record binds it (`items`),
   and every later call reads it from `worker.record.json`. The metadata pass builds the manifests with their one
-  `metadata.bibliography` item, shows each PDF's first `sources_identify.TEXT_PAGES` pages, each rendered alone, its own
-  instructions and no vocabulary, relation target or completeness slot; the stage records still bind the whole page texts.
+  `metadata.bibliography` item, shows each PDF's first `sources_identify.TEXT_PAGES` pages (every page with an identity
+  item), each rendered alone, its own instructions and no vocabulary, relation target or completeness slot; the stage
+  records still bind the whole page texts.
   A checker's ok there needs a gated worker position: an ok for a position the gate refused refuses the answer.
   The screening pass works on candidates of the ledger (`project_candidates`) instead of works: a group's keys are
   candidate ids, each manifest the candidate's frozen title, abstract and criteria
@@ -70,7 +72,10 @@ Notes:
   and models, every file of the stages done before it, whose records it verifies, and its own task, answer and gated
   file, an image stage's with the page images of its folder, or its outcome), the owner records, every work record
   (relation targets), the page texts the stage used (`project_checks.binding`), the vocabulary digest, the models and
-  the upstream record. A YAML group file is parsed
+  the upstream record. Only a statements stage, where the classification lives, binds the vocabularies `areas.yaml`
+  and `methods.yaml` and the vocabulary's classification fields (`_CLASSIFYING`); a metadata stage binds the seven
+  other taxonomy files and the vocabulary without them, as before the classification, so its recorded chain replays
+  and a vocabulary edit leaves it valid. A YAML group file is parsed
   from the very bytes noted for it (`project_store.parse_yaml`); the store loads the project from its paths, so the
   project is loaded between two reads of its files.
   Transition table (`transition`; W the worker's position, C the checker's proposal, both gated or refused):
@@ -80,6 +85,16 @@ Notes:
   Replies (`_offered`, one table for the task and the answer): adopt (C gated) and reject (a checker-only addition)
   name C's ref, keep (W gated) and answer name W's. An arbiter case shows the checker's objection, the worker's reply
   with its reason and the gated options.
+  Classification (statements pass): the gate is given the group's models and refuses a classification candidate when
+  worker and checker run the same model; a checker's ok for a refused classification position refuses the answer, as
+  in the metadata pass; a bundle with a new vocabulary value (`new`) is accepted only through the worker's position
+  the checker confirms or the checker's proposal the worker adopts, an arbiter's choice of one is `refused`. An
+  accepted classification names the reason that decided it: the arbiter's, else the checker's verdict reason first. A
+  group prepared with `reclassify` (`prepare_worker`) offers the classification item of each work in scope also while
+  it is checked: every later call takes the stored manifests only when they equal those of the current project built
+  in the mode of the run's plan (`run.yaml`, `RunPlan.reclassify`), without a plan built either without or with it.
+  Every task of a group whose manifests hold a classification item ends with the inclusion criteria by index, as a
+  screening task does, so `core` without tiers is judged against them; the tasks of any other group show none.
   An out-of-scope work gives one `unresolved` outcome (item `work`); accepted identity proposals (`propose_identity`)
   are listed in `identity` of the outcome, not in `items`, while an accepted identity reject is an item whose first
   reason is `rejected: <its reason>`.
@@ -102,8 +117,9 @@ Notes:
     breaks, the render profile). A reader's prepare writes these images into its folder, and every call requires each
     reader's folder to hold exactly them, byte for byte, so a changed, missing, further or substituted image refuses,
     also under a task edited to bind it. Both readers get the same task; the third only the works the two leave to it.
-    Agreement (`_differ`): status, page, version, title and names cleaned as stored, year, year kind, DOI and byline
-    fit; the region cues and the printed byline do not count. Two agreeing readings decide. Readers that differ, or
+    Agreement (`_differ`): status, page, version, title and names cleaned as stored, DOI and byline fit, and year and
+    year kind between two published readings only (another version keeps the identified year, whatever date its page
+    prints); the region cues and the printed byline do not count. Two agreeing readings decide. Readers that differ, or
     exactly one `insufficient_evidence`, go to the third reader, accepted only when it agrees with a reader that read;
     both insufficient, or the third reader on a reader's model, leave the work open with the reason.
     Policy (`_agreed`): the names, title and year of each reading of the deciding pair pass the gate's bundle rule first
@@ -111,7 +127,8 @@ Notes:
     open: a published title blank once cleaned, a year of other than four digits, a name part blank once cleaned or
     holding a line break, a digit, a marker or a separator, an all-capitals copy; the values are the first reading's,
     names and title in the gate's casing (one equal to the identified one but for case keeps the identified casing).
-    A published version needs a visible publication year (year kind `publication`) and takes the read title, names
+    The readers answer another version for a page that prints no publication year (`_IMAGES`); a published reading
+    whose year kind is not `publication` leaves the work open, and a published version takes the read title, names
     and year; another version keeps the identified title and year, and the identified authors unless both say the
     byline is `wrong` and the read names do not show the identified people in order by the gate's loose attestation
     (`review_gate.shows_identified`: initials, a missing middle name): as read when the read names are the identified
@@ -175,10 +192,13 @@ _RELATION_ROLES: Mapping[str, str] = MappingProxyType(
     },
 )
 _GROUP_NAME = re.compile(r"(?!apply(?:\.abandoned\.[0-9]+)?$)[A-Za-z0-9][A-Za-z0-9._-]*")  # apply reserves its staging names
-_TAXONOMY = tuple(f"{field.name}.yaml" for field in dataclasses.fields(store.Taxonomy))
+_TAXONOMY = tuple(f"{field.name}.yaml" for field in dataclasses.fields(store.Taxonomy) if field.name not in store.VOCABULARIES)
+_VOCABULARIES = tuple(f"{name}.yaml" for name in store.VOCABULARIES)  # the classification's lists, bound by a statements stage alone
+_CLASSIFYING = frozenset({"core_tiers", "areas", "methods", "contributions"})  # the vocabulary fields only a classification reads
 _MANIFESTS = TypeAdapter(list[model.Manifest])
 _JUDGED = TypeAdapter(list[model.Judged])
 _UNFIT = "does not fit its unit: a completeness slot takes only keep, an addition an add with its proposal id"
+_UNAGREED = "a new vocabulary value needs the agreement of worker and checker, not an arbiter's choice"
 _MINIMUM = f"at least {evidence.quotes.MIN_QUOTE_CHARS} letters and digits"
 _QUOTE = (  # the minimum length goes into the braces
     "A quote is verbatim from the page texts in the language of the PDF, never translated, with {}: {{page, place, quote}}, "
@@ -191,6 +211,39 @@ _FORMAT = (
     "Write every string in double quotes, since YAML reads an unquoted NO, Yes, On or Off as a boolean; pages and "
     "reading indices are plain integers.",
 )
+_IDENTITY = (  # the identity item of a work the code could not identify (review_gate module notes, identity)
+    "An identity item's value shows the record's DOI, title, authors and year, why the code could not identify the work, "
+    "the offered source rows, each with its selector, and the lookups so far. Answer it with propose_identity and one "
+    "value, the quotes in the value (each {page, place, quote}, never from the document's first reference heading on; "
+    "quotes stays empty), or reject with a reason when none of the branches holds.",
+    "The title block, the same for every branch, is the text of the first page with text up to its abstract or first "
+    "heading: a line opening with Abstract, Summary, Keywords, Introduction or 1 Introduction or their German forms. "
+    "A heading-like line above it ends the block earlier: a line whose letters alone spell one of these headings or "
+    "Highlights, Graphical abstract or Article info (A.B.S.T.R.A.C.T.:, A B S T R A C T, a whole line Highlights), or "
+    "that opens with such a whole word, also after a line number (10 Abstract, Highlights of the study), so a title "
+    "opening with such a word stands outside it. A first page without a line opening with such an abstract or section "
+    "heading has no title block, also a thesis cover page, a page of authors in upper case or one whose heading follows "
+    "a line number of the margin (13 Abstract), and there select and pdf are refused.",
+    "branch select: candidate the selector of the offered row that is this PDF's publication or its version, "
+    "byline_quote the byline from the title block, and "
+    "title_quote where that title block prints the row's title above the byline, or identifier and identifier_quote: a "
+    "DOI or arXiv id (arXiv:2505.02974) page 1 prints of this PDF itself, quoted with its label (doi:, DOI, "
+    "https://doi.org/, arXiv:) as the page prints them together, that the row holds (its DOI, or the arXiv id among its "
+    "locations), the version link, only for a row of a publication type (an article, review, preprint, conference paper, "
+    "book chapter or dissertation; a dataset, software, report, book or untyped row only by its title, with no "
+    "identifier); a later page's short title counts only beside that link.",
+    "branch lookup: lookup doi or arxiv with identifier and identifier_quote, an identifier this PDF prints of itself, "
+    "never one of a cited work; or lookup title with title and title_quote, the title exactly as quoted and never an "
+    "e-mail address, URL or phone number. A lookup only finds rows, offered for a selection in a later review.",
+    "branch pdf, when no row is this document and the PDF itself establishes it (a thesis, a preprint, a manuscript, or "
+    "a conference paper or journal article that no offered row is), also after a lookup found no row that is this "
+    "document, all on its title page, the first page with text: title as printed with title_quote and after it names every author "
+    "in byline order {family, given} with byline_quote, both from the title block, "
+    "and year with year_quote where the title block outside its title and byline, or a line with ©, Copyright, Published, "
+    "arXiv:, erschienen or veröffentlicht, prints this document's year on that line itself (a received, revised, accepted "
+    "or submitted date there or on the line above, a year in the title, or in the abstract or text, gives year null), "
+    "else year null and no year_quote.",
+)
 _WORKER = (
     "Review every item of the manifests against the page texts of its work (pages: the page file by work key).",
     "Write worker.answer.yaml with candidates: a map from work key to a list of candidates; answer every item of the "
@@ -200,18 +253,18 @@ _WORKER = (
     "add, or reject with a reason; completeness keep or add; identity propose_identity, or reject with a reason.",
     "value only with correct, add and propose_identity: statement and setup {text}; cell {code, label}; implementation "
     "its fields with how and transfer as text; relation {role, target, detail}; evidence {role, description}; "
-    "resource_link {role, reason}; described_by {reason}; identity {doi, title} from the title block on page 1.",
+    "resource_link {role, reason}; described_by {reason}; identity as the identity instructions say.",
     "Quote destinations: a statement, a setup and a cell with a positive code take a primary quote and any supporting "
     "ones; an implementation's quotes support how, and a transfer needs exactly one premise quote; a relation exactly "
-    "one quote of the citing work and an optional cited quote in the target work; evidence one or more; described_by, "
-    "resource_link and identity exactly one (identity on page 1, and the title must itself stand there). A surplus "
-    "quote refuses the candidate.",
+    "one quote of the citing work and an optional cited quote in the target work; evidence one or more; described_by "
+    "and resource_link exactly one; identity none (its quotes stand in the value). A surplus quote refuses the candidate.",
     "An empty statement or cell kept, and a ? or en-dash cell, take no quote but search: what was searched for the explicit absence.",
     "readings: the indices of the item's readings the resulting value agrees with (a cell per component); a proposal selects none.",
     "An addition to a completeness slot (implementations, relations, application_evidence) is an add with a proposal "
     "id n<k> unique within the work; a relation target is the key of another work of targets, a block id for uses_block.",
     "Use only the ids and codes of the vocabulary where it is closed: matrix codes combined with +, physics codes, "
     "block ids and relation roles; guiding questions and method families are guidance.",
+    *_IDENTITY,
     *_FORMAT,
 )
 _CHECKER = (
@@ -246,6 +299,27 @@ _ARBITER = (
     "the option that holds, or decline when none does; a declined item stays unchanged and unchecked.",
     _FORMAT[-1],
 )
+_CLASSIFICATION = (  # the classification item of the statements pass (review_gate module notes, classification)
+    "The classification item decides the work's whole bundle: action correct with the complete value {tier, cluster, "
+    "also_clusters, method_tags, area, contribution, method, method_short, core, new}, also when it agrees with the "
+    "current value (current value and readings are unchecked prior readings), or reject with a reason when the pages "
+    "do not decide it.",
+    "Use only the vocabulary's keys, codes and names: tier (null without tiers), cluster (null without clusters), "
+    "also_clusters (further clusters the work substantially belongs to, never the primary), method_tags (method family "
+    "codes), area (the subject studied, from areas; null when the project lists none), contribution (from "
+    "contributions), method (the technical procedure the contribution rests on, from methods, a dataset or software work "
+    "the one it rests on; null when none applies).",
+    "core: with tiers true exactly for a tier of core_tiers; without tiers true when the work is central to the project's research question.",
+    "method_short: the name the paper itself gives its method, with exactly one quote of the work that contains it as "
+    "whole words (a current method_short_locator is the quote stored with it, no field of the answer); null with no "
+    "quote when the paper names none.",
+    "new: only for an area or method no listed entry fits, {area or method: when to choose the new entry}, its name the "
+    "value; it is admitted only when the checker agrees with ok or the worker adopts the checker's proposal.",
+)
+_CLASSIFICATION_REVIEW = (
+    "A classification position the gate refused gets an objection, never ok. Check every field of the bundle against "
+    "the pages and the vocabulary descriptions independently, and a new value only where no listed entry fits.",
+)
 _SAME = (  # another version keeps the current names (the gate's loose attestation, review_gate module notes)
     "the byline shows the current authors in the current order (the same family names, accents aside; each given part "
     "printed as the current given names, each word as itself or its initial and an initial also as a word it starts "
@@ -257,8 +331,11 @@ _SAME = (  # another version keeps the current names (the gate's loose attestati
 _BUNDLE = (
     "A metadata.bibliography item is answered with action correct and the complete value {version, names, title, year, "
     "title_quote, byline_quote, year_quote}, also when it agrees with the current value, or with reject and a reason when "
-    "a component is missing or ambiguous; an identity item with propose_identity {doi, title} and one quote on page 1, or reject.",
-    "version: published when the PDF is the published version of the work, other for a preprint, a report or an unclear version.",
+    "a component the chosen version needs is missing or ambiguous (a missing publication year makes the version other, "
+    "never a reject); an identity item as the identity instructions say.",
+    "version: published when the PDF is the published version of the work and its page prints that version's publication "
+    "year, other for a preprint, a report, an unclear version and a published version whose page prints no such year (an "
+    "online-first or in-press article, a page dated only by copyright, submission or acceptance).",
     "names: every author in byline order, {family, given}, given null when the byline prints none, family without comma "
     "or parenthesis. Names and title in their conventional mixed case, never in all capitals, also where the page prints "
     "them in capitals (the quotes stay verbatim; letters are compared case aside); one equal to the current value but for "
@@ -268,7 +345,7 @@ _BUNDLE = (
     "for an article in a volume or issue the year of that volume or issue (the version of record), never an earlier "
     "online-first date; title_quote, byline_quote and year_quote each {page, place, quote}, all on the same page, 1 or 2: "
     "the first page that prints the title. A page with only a copyright, submission, online-first or ambiguous date gives "
-    "no publication year: reject.",
+    "no publication year: answer the version other.",
     "other: title and year exactly the current ones (year null when it is null), no title_quote and no year_quote, the "
     f"byline_quote required. When {_SAME}, names are the current authors, each split so that 'given family' is the "
     "current name; otherwise, also for a byline in another script, the names as printed.",
@@ -301,14 +378,17 @@ _BUNDLE = (
     "The title quote holds the whole title, the year quote the phrase that dates the document.",
     "The quotes stand only in the value (title_quote, byline_quote, year_quote); quotes, cited, premise and search stay out.",
     "In a candidate, reason goes only with reject; every verdict gives its reason.",
+    *_IDENTITY,
     _QUOTE.format(f"{_MINIMUM} (the byline_quote no minimum: it is the whole author run instead)"),
     *_FORMAT[1:],
 )
 _REVIEW = (
-    "Verify independently: the version; the title with its subtitle; the complete byline, every person in count and "
-    "order (a byline quote that leaves out an author is wrong); that the year is the publication year of this document, "
-    "for an article in a volume or issue that volume's or issue's year, not a submission, acceptance, online-first or "
-    f"copyright date. For another version, the current author list stays when {_SAME}, "
+    "Verify independently, for every version: the version (published only when the page prints the year of that version, "
+    "otherwise other) and the complete byline, every person in count and order (a byline quote that leaves out an author "
+    "is wrong). For a published version: the printed title with its subtitle, and that the year is the year of that "
+    "version, for an article in a volume or issue that volume's or issue's year, not a submission, acceptance, "
+    "online-first or copyright date. For another version: title and year exactly the current ones, and the current "
+    f"author list stays when {_SAME}, "
     "and is otherwise the names as printed, also for a byline in another script.",
 )
 _WHOLE_REPLIES = (  # the replies of a pass whose item takes one complete candidate
@@ -361,12 +441,19 @@ _INSTRUCTIONS: Mapping[model.ItemMode, Mapping[model.Stage, Sequence[str]]] = Ma
                 ),
             },
         ),
-        "statements": MappingProxyType({"worker": _WORKER, "checker": _CHECKER, "correction": _CORRECTION, "arbiter": _ARBITER}),
+        "statements": MappingProxyType(
+            {
+                "worker": (*_WORKER, *_CLASSIFICATION),
+                "checker": (*_CHECKER, *_CLASSIFICATION_REVIEW, *_CLASSIFICATION),
+                "correction": (*_CORRECTION, *_CLASSIFICATION),
+                "arbiter": (*_ARBITER, *_CLASSIFICATION),
+            },
+        ),
         "metadata": MappingProxyType(
             {
                 "worker": (
                     "Decide the title-page bibliography of every item of the manifests from the page texts of its work "
-                    "(pages: the first two physical pages of its PDF, a blank page kept numbered).",
+                    "(pages: the first two physical pages of its PDF, a blank page kept numbered; every page for a work with an identity item).",
                     "Write worker.answer.yaml with candidates: a map from work key to a list of candidates, exactly one per item.",
                     *_BUNDLE,
                 ),
@@ -403,7 +490,9 @@ _IMAGES = (  # the one task of every image reader (module notes, image route)
     "and year, year_kind, doi, byline and discrepancy where they apply; status insufficient_evidence with only a reason, "
     "when the images show no legible title page.",
     "version: published when the page shows the published version of the work (a journal volume or issue, a proceedings "
-    "volume), other for a preprint, a report, a thesis or an unclear version.",
+    "volume) and prints its publication year (for an article in a volume or issue that volume's or issue's year), other "
+    "for a preprint, a report, a thesis, an unclear version and a published version without such a year (an online-first "
+    "or in-press article, a page dated only by copyright, submission or acceptance).",
     "title: the whole printed title with its subtitle; names: every author in byline order, {family, given}, given null "
     "when the byline prints none; both as printed (accents, initials, hyphens, particles), in conventional mixed case, "
     "never in all capitals.",
@@ -604,22 +693,25 @@ def _vocabulary(loaded: store.Project) -> model.Vocabulary:
     return model.vocabulary(loaded, _RELATION_ROLES)
 
 
-def _pages(group: _Group) -> dict[str, str]:
-    """Return the page file of every work with items, by key."""
-    return {key: f"{key}.pages.txt" for key, manifest in group.manifests.items() if manifest.items and key in group.texts}
+def _pages(manifests: Iterable[model.Manifest], texts: Collection[str]) -> dict[str, str]:
+    """Return the page file of every work with items whose page texts the group has (`texts`, by key), by key."""
+    return {manifest.key: f"{manifest.key}.pages.txt" for manifest in manifests if manifest.items and manifest.key in texts}
 
 
-def _stage_files(group: _Group, stage: model.Stage, before: Sequence[model.Stage]) -> list[str]:
-    """Return the group files a stage reads or writes (module notes, records); an image stage's own are its folder's page images too."""
+def _stage_files(folder: Path, pages: Iterable[str], stage: model.Stage, before: Sequence[model.Stage]) -> list[str]:
+    """Return the group files a stage reads or writes (module notes, records), the page files given; an image stage's own include its images.
+
+    The one rule of the records a stage writes (`_identity`) and of the frozen replay (`frozen_unit`).
+    """
 
     def own(name: model.Stage) -> list[str]:
         if name == "outcome":
             return ["outcome.yaml"]
-        images = sorted(f"{name}/{path.name}" for path in place(group.folder, name).glob("*.png")) if name in IMAGE_STAGES else []
+        images = sorted(f"{name}/{path.name}" for path in place(folder, name).glob("*.png")) if name in IMAGE_STAGES else []
         return [*images, _own(name, "task.yaml"), _own(name, "answer.yaml"), f"{name}.gated.yaml"]
 
     upstream = [file for done in before for file in (*own(done), f"{done}.record.json")]
-    return [*_pages(group).values(), "manifest.yaml", "models.yaml", *upstream, *own(stage)]
+    return [*pages, "manifest.yaml", "models.yaml", *upstream, *own(stage)]
 
 
 def _stage_texts(group: _Group, stage: model.Stage) -> _Texts:
@@ -633,20 +725,23 @@ def _stage_texts(group: _Group, stage: model.Stage) -> _Texts:
 def _identity(group: _Group, stage: model.Stage, before: Sequence[model.Stage], texts: Mapping[str, evidence.text.PageTexts]) -> dict[str, Any]:
     """Return the bound state of a stage as JSON: project, group and taxonomy files, owner and target records, bindings, vocabulary, models.
 
-    A screening stage binds its run's pinned selection as well (`plan`, module notes).
+    A screening stage binds its run's pinned selection as well (`plan`, module notes); only a statements stage binds the
+    classification's vocabulary files and fields, so a metadata stage binds what it bound before them.
     """
     project, read, manifests = group.project, group.read, group.manifests.values()
     resources = sorted({item.owner for manifest in manifests for item in manifest.items if item.owner_kind == "resource"})
     owners = [f"works/{key}.yaml" for key in group.manifests] + [f"resources/{key}.yaml" for key in resources]
-    shown = group.items != "screening"  # a screening stage binds its candidates by their manifests alone (module notes)
+    shown, classifying = group.items != "screening", group.items == "statements"  # what a stage's items read (module notes, records)
+    vocabulary = _vocabulary(group.loaded).model_dump(mode="json", exclude=None if classifying else set(_CLASSIFYING)) if shown else None
+    pages = _pages(manifests, group.texts).values()
     identity = {
         "project": {"folder": project.resolve().name, "sha256": read.digest(project / "project.yaml")},
-        "files": {name: read.digest(group.folder / name) for name in _stage_files(group, stage, before)},
-        "taxonomy": {name: read.digest(project / "taxonomy" / name) for name in _TAXONOMY if shown},
+        "files": {name: read.digest(group.folder / name) for name in _stage_files(group.folder, pages, stage, before)},
+        "taxonomy": {name: read.digest(project / "taxonomy" / name) for name in (*_TAXONOMY, *(_VOCABULARIES if classifying else ())) if shown},
         "owners": {path: read.digest(project / path) for path in owners if shown},
         "targets": {key: read.digest(project / "works" / f"{key}.yaml") for key in group.loaded.works if shown},
         "bindings": {key: checks.binding(found).model_dump(mode="json") for key, found in sorted(texts.items())},
-        "vocabulary": hashlib.sha256(model.canonical_json(_vocabulary(group.loaded) if shown else None).encode("utf-8")).hexdigest(),
+        "vocabulary": hashlib.sha256(model.canonical_json(vocabulary).encode("utf-8")).hexdigest(),
         "models": group.models.model_dump(mode="json"),
     }
     if not shown:  # the selection the run pinned in `run.yaml`, parsed from the bytes noted for it
@@ -696,19 +791,23 @@ def _verify(group: _Group, stage: model.Stage, upstream: _Upstream) -> None:
 
 
 def _manifests(  # noqa: PLR0913 - the project and its loaded state, the keys, their page texts, the pass and the files read
-    project: Path, loaded: store.Project, keys: Sequence[str], texts: Mapping[str, evidence.text.PageTexts], items: model.ItemMode, read: _Reads
+    project: Path,
+    loaded: store.Project,
+    keys: Sequence[str],
+    texts: Mapping[str, evidence.text.PageTexts],
+    items: model.ItemMode,
+    read: _Reads,
+    *,
+    reclassify: bool = False,
 ) -> dict[str, model.Manifest]:
     """Return the manifests of the keys from the current project; a screening key's from its candidate file, noted before the ledger loads."""
     if items != "screening":
-        return {key: review_manifest.build_manifest(loaded, key, texts.get(key), items) for key in keys}
+        return {key: review_manifest.build_manifest(loaded, key, texts.get(key), items, reclassify=reclassify) for key in keys}
     for key in keys:
-        read.digest(project / project_candidates.FOLDER / f"{key}.yaml")
-    ledger = project_candidates.load(project)
+        read.digest(project_candidates.file(project, key))  # a key that is no OpenAlex id refuses before anything is read
+    files = project_candidates.load_files(project, keys)
     read.unchanged()
-    if unknown := [key for key in keys if key not in ledger.candidates]:
-        msg = f"{unknown} are no candidates of the ledger of {project}"
-        raise ValueError(msg)
-    return {key: review_manifest.build_screening_manifest(ledger.candidates[key], loaded.settings) for key in keys}
+    return {key: review_manifest.build_screening_manifest(files[key], loaded.settings) for key in keys}
 
 
 def _open(project: Path, run: Path, group: str, cache: Path, models: model.Models | None = None, items: model.ItemMode | None = None) -> _Group:  # noqa: PLR0913 - the group's place, and the models and pass the worker's ingest is given
@@ -729,8 +828,15 @@ def _open(project: Path, run: Path, group: str, cache: Path, models: model.Model
     stored = read.parsed(folder / "manifest.yaml", _MANIFESTS.validate_python)
     keys = [manifest.key for manifest in stored]
     texts = _texts(project, loaded, keys, cache)
-    manifests = _manifests(project, loaded, keys, texts, items, read)
-    if model.canonical_json(list(manifests.values())) != model.canonical_json(stored):
+    modes = [False]  # the classification modes the manifests may be built in (module notes, classification)
+    if items == "statements":
+        planned = read.digest(run / model.PLAN) is not None
+        modes = [read.parsed(run / model.PLAN, model.RunPlan.model_validate).reclassify] if planned else [False, True]
+    for reclassify in modes:
+        manifests = _manifests(project, loaded, keys, texts, items, read, reclassify=reclassify)
+        if model.canonical_json(list(manifests.values())) == model.canonical_json(stored):
+            break
+    else:
         msg = f"{folder / 'manifest.yaml'} differs from the manifests of the current project and page texts"
         raise ValueError(msg)
     if models is None:
@@ -831,6 +937,8 @@ def _outcome(facts: Facts, state: str, chosen: model.Gated | None = None, reason
         decided["arbiter"] = models.arbiter.model
     if chosen is not None and item.kind == "identity" and chosen.candidate.action == "reject":  # no proposal: its reason names it
         reasons = [f"rejected: {chosen.candidate.reason}", *reasons]
+    if chosen is not None and item.kind == "classification" and facts.decision is None and facts.verdict is not None:  # the checker decided
+        reasons = [facts.verdict.reason, *reasons]
     if chosen is not None and item.kind == "screening" and isinstance(chosen.value, dict) and chosen.value["outcome"] == "insufficient_evidence":
         state = "unresolved"  # an agreed or chosen insufficient_evidence decides nothing; its value and provenance stay
     return model.ItemOutcome.model_validate(
@@ -871,6 +979,9 @@ def transition(facts: Facts) -> model.ItemOutcome | Pending:
     if chosen is None:
         msg = f"{facts.work} {facts.item}: the arbiter chose {decision.choice}, which is no offered option"
         raise ValueError(msg)
+    new = chosen.candidate.value.get("new") if isinstance(chosen.candidate.value, dict) else None
+    if facts.manifest_item.kind == "classification" and isinstance(new, dict) and new:  # a new list value the two did not agree on
+        return _outcome(facts, "refused", reasons=[decision.reason, f"{_UNAGREED}: {sorted(new)}"])
     return _outcome(facts, "accepted", chosen, [decision.reason])
 
 
@@ -1040,12 +1151,14 @@ def _key(reading: model.ImageReading) -> Mapping[str, object]:
     names = [(typography.clean_name(name.family), name.given and typography.clean_name(name.given)) for name in reading.names]
     title, doi = reading.title and typography.clean_title(reading.title), reading.doi and schema.normalize_doi(reading.doi)
     shown: dict[str, object] = {"status": reading.status, "page": reading.page, "version": reading.version, "title": title, "names": names}
-    return shown | {"year": reading.year, "year_kind": reading.year_kind, "doi": doi, "byline": reading.byline}
+    if reading.version == "published":  # another version keeps the identified year (`_agreed`), whatever date its page prints
+        shown |= {"year": reading.year, "year_kind": reading.year_kind}
+    return shown | {"doi": doi, "byline": reading.byline}
 
 
 def _differ(first: model.ImageReading, second: model.ImageReading) -> list[str]:
     one, other = _key(first), _key(second)
-    return [field for field in one if one[field] != other[field]]
+    return [field for field in one if field in other and one[field] != other[field]]  # the year only between two published readings
 
 
 def _agreement(group: _Group, work: str) -> _Pair | str | None:
@@ -1190,11 +1303,13 @@ def _group_outcome(group: _Group, facts: Sequence[Facts]) -> model.GroupOutcome:
 def _context(group: _Group, stage: model.Stage) -> dict[str, Any]:
     """Return the fields every task shows: the metadata and screening passes show no vocabulary and no relation target.
 
-    A screening task's instructions end with the inclusion criteria, each with its 0-based index.
+    The instructions of a screening task, and of every task of a group with a classification item (its `core` without
+    tiers is judged against the research question), end with the inclusion criteria, each with its 0-based index.
     """
     settings, works, statements = group.loaded.settings, group.loaded.works, group.items == "statements"
-    screening = group.items == "screening"
-    criteria = [f"Inclusion criterion {index}: {text}" for index, text in enumerate(settings.inclusion_criteria)] if screening else []
+    kinds = {item.kind for manifest in group.manifests.values() for item in manifest.items}
+    shown = group.items == "screening" or (statements and "classification" in kinds)
+    criteria = [f"Inclusion criterion {index}: {text}" for index, text in enumerate(settings.inclusion_criteria)] if shown else []
     return {
         "instructions": [*_INSTRUCTIONS[group.items][stage], *criteria],
         "project": settings.title,
@@ -1202,18 +1317,20 @@ def _context(group: _Group, stage: model.Stage) -> dict[str, Any]:
         "vocabulary": _vocabulary(group.loaded) if statements else None,
         "manifests": list(group.manifests.values()),
         "targets": [model.Target(key=key, title=work.metadata.title, year=work.metadata.year) for key, work in works.items() if statements],
-        "pages": _pages(group),
+        "pages": _pages(group.manifests.values(), group.texts),
     }
 
 
 def _page_file(group: _Group, key: str) -> str:
-    """Return a work's page file: every page, or in the metadata pass its first pages each rendered alone (no word joined across them)."""
+    """Return a work's page file: every page, or in the metadata pass its first pages each rendered alone (no word joined across them).
+
+    A work with an identity item shows every page there too, each rendered alone, so a later page's evidence is offered.
+    """
     pages = group.texts[key].pages
     if group.items == "statements":
         return inputs.render_pages(pages)
-    return "".join(
-        inputs.render_pages([text]).replace("=== page 1 ===", f"=== page {n} ===", 1) for n, text in enumerate(pages[: identify.TEXT_PAGES], 1)
-    )
+    shown = pages if any(item.kind == "identity" for item in group.manifests[key].items) else pages[: identify.TEXT_PAGES]
+    return "".join(inputs.render_pages([text]).replace("=== page 1 ===", f"=== page {n} ===", 1) for n, text in enumerate(shown, 1))
 
 
 def _worker_files(group: _Group) -> dict[str, str]:
@@ -1362,7 +1479,11 @@ def _checked(group: _Group, facts: Sequence[Facts], answer: model.CheckerAnswer,
         fact, named = by_unit[verdict.work, verdict.item], f"{verdict.work} {verdict.item}"
         if fact.worker is None or verdict.ref != fact.worker.result.ref:
             problems.append(f"{named}: ref {verdict.ref} is not the worker's")
-        elif group.items != "statements" and verdict.verdict == "ok" and isinstance(fact.worker.result, model.Refused):
+        elif (
+            (group.items != "statements" or fact.manifest_item.kind == "classification")
+            and verdict.verdict == "ok"
+            and isinstance(fact.worker.result, model.Refused)
+        ):
             problems.append(f"{named}: ok needs a gated position, the gate refused this one")
         if verdict.proposal is not None and verdict.verdict == "ok":
             problems.append(f"{named}: ok carries no proposal")
@@ -1470,7 +1591,9 @@ def _answered(group: _Group, stage: model.Stage, facts: Sequence[Facts]) -> tupl
             work=work,
             item=unit,
             candidate=candidate,
-            result=review_gate.gate(group.loaded, group.manifests[work], candidate, texts, layouts=layouts, run=group.run.name, group=group.name),
+            result=review_gate.gate(
+                group.loaded, group.manifests[work], candidate, texts, layouts=layouts, run=group.run.name, group=group.name, models=group.models
+            ),
         )
         for work, unit, candidate in candidates
     ]
@@ -1512,6 +1635,7 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
     models: Mapping[str, model.ModelConfig],
     *,
     items: model.ItemMode = "statements",
+    reclassify: bool = False,
 ) -> Path:
     """Create the group folder with the page files, the manifests, the models and the worker task.
 
@@ -1536,6 +1660,9 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
         The model of each role: `worker`, `checker` and `arbiter`.
     items : model.ItemMode
         What the group reviews: its statement items, or its works' title-page bibliography (the metadata pass).
+    reclassify : bool
+        Offer the classification item of every work in scope, also of one whose classification is checked (only with
+        the statements pass; `review_manifest.build_manifest`).
 
     Returns
     -------
@@ -1567,7 +1694,7 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
         raise ValueError(msg)
     texts = _texts(project, loaded, keys, cache)
     models_given = model.Models.model_validate(dict(models))
-    manifests = _manifests(project, loaded, keys, texts, items, _Reads())
+    manifests = _manifests(project, loaded, keys, texts, items, _Reads(), reclassify=reclassify)
     files = _worker_files(_Group(project, loaded, run, group, cache, manifests, texts, models_given, _Reads(), items))
     run.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=run, prefix=PREPARING))  # hidden: a group name starts with a letter or digit
@@ -1808,3 +1935,79 @@ def verify_chain(project: Path, run: Path, group: str, cache: Path) -> model.Gro
         msg = f"a file of the chain is missing: {error.filename or error}"
         raise ValueError(msg) from error
     return outcome
+
+
+def frozen_unit(run: Path, group: str, work: str, ref: str) -> tuple[model.ItemOutcome, model.StageRecord]:
+    """Return a finished group's accepted identity unit of the ref, rebuilt from its frozen stage chain alone, and the outcome's record.
+
+    The project is not read, since apply and identification change the records the stages bound. Each stage record in
+    stage order names its stage, run and group, binds the record before it (stage and sha256) and with their sha256
+    exactly the files the live verification binds (`_stage_files`, from `manifest.yaml`); the worker's, the checker's
+    and the outcome's exist, and all records hold one owner digest, one PDF binding and one pass for the work. The
+    unit's facts come from the answers and gated files these records bind, the correction's and the arbiter's where the
+    chain holds them, and `transition` must give exactly the unit of `outcome.yaml` with that PDF binding, its decision
+    and provenance (`decided`) included.
+
+    Raises
+    ------
+    ValueError
+        Naming the group or the record: a record, link or bound file that is missing, differs or is not bound, records
+        that disagree on the work's owner, binding or pass, a file that changed while it was read, or a unit the chain
+        does not decide as `outcome.yaml` holds it.
+
+    """
+    folder, read = _folder(run, group), _Reads()
+    path = folder / "manifest.yaml"  # read first: the page files every record binds follow from it; a missing one refuses as unbound
+    manifests = read.parsed(path, _MANIFESTS.validate_python) if read.digest(path) is not None else []
+    records: dict[model.Stage, model.StageRecord] = {}
+    upstream: tuple[model.Stage | None, str | None] = (None, None)
+    for stage in _STAGES:
+        path = folder / f"{stage}.record.json"
+        if read.digest(path) is None:
+            continue
+        record = model.StageRecord.model_validate_json(read.data(path))
+        names = _stage_files(folder, _pages(manifests, record.bindings).values(), stage, tuple(records))
+        head = (record.stage, record.run, record.group, record.upstream, record.upstream_sha256)
+        if head != (stage, run.name, group, *upstream) or record.files != {name: read.digest(folder / name) for name in names}:
+            msg = f"{path} does not bind the record before it and its files as the chain holds them"
+            raise ValueError(msg)
+        records[stage], upstream = record, (stage, read.digest(path))
+    if missing := [stage for stage in ("worker", "checker", "outcome") if stage not in records]:
+        msg = f"{folder}: the chain has no record of the stages {missing}"
+        raise ValueError(msg)
+    item = next((entry for manifest in manifests if manifest.key == work for entry in manifest.items if entry.id == review_manifest.IDENTITY), None)
+    if item is None:
+        msg = f"{folder}: the manifest of {work} holds no identity item"
+        raise ValueError(msg)
+    held = {(record.owners.get(f"works/{work}.yaml"), record.bindings.get(work), record.items) for record in records.values()}
+    owner, binding, _ = held.pop() if len(held) == 1 else (None, None, None)
+    if owner is None or binding is None:
+        msg = f"{folder}: its stage records do not agree on the owner record, the PDF binding and the pass of {work}"
+        raise ValueError(msg)
+    unit = (work, item.id)
+
+    def entry[T: model.Judged | model.Verdict | model.Reply | model.Decision](
+        stage: model.Stage, name: str, entries: Callable[[object], Sequence[T]]
+    ) -> T | None:
+        """Return the unit's entry of a stage file the chain binds, None without one or without the stage."""
+        listed: Sequence[T] = read.parsed(folder / f"{stage}.{name}", entries) if stage in records else ()
+        return next((found for found in listed if (found.work, found.item) == unit), None)
+
+    facts = Facts(
+        *unit,
+        item,
+        read.parsed(folder / "models.yaml", model.Models.model_validate),
+        worker=entry("worker", "gated.yaml", _JUDGED.validate_python),
+        verdict=entry("checker", "answer.yaml", lambda data: model.CheckerAnswer.model_validate(data).verdicts),
+        checker=entry("checker", "gated.yaml", _JUDGED.validate_python),
+        reply=entry("correction", "answer.yaml", lambda data: model.CorrectionAnswer.model_validate(data).replies),
+        answer=entry("correction", "gated.yaml", _JUDGED.validate_python),
+        decision=entry("arbiter", "answer.yaml", lambda data: model.ArbiterAnswer.model_validate(data).decisions),
+    )
+    rebuilt, outcome = transition(facts), read.parsed(folder / "outcome.yaml", model.GroupOutcome.model_validate)
+    stored = next((entry for entry in outcome.identity if entry.work == work and entry.ref == ref and entry.binding == binding), None)
+    read.unchanged()
+    if stored is None or not isinstance(rebuilt, model.ItemOutcome) or model.canonical_json(rebuilt) != model.canonical_json(stored):
+        msg = f"{folder}: its stage chain does not decide the identity unit {ref} of {work} as outcome.yaml holds it"
+        raise ValueError(msg)
+    return rebuilt, records["outcome"]

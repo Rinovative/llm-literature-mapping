@@ -1,7 +1,8 @@
-"""Tests of the recovery script: the refusal outside a Slurm job step and the lock's removal when Slurm stops the job.
+"""Tests of the recovery script: the refusal outside a Slurm job step, its force flag and the lock's removal when Slurm stops the job.
 
 Responsibilities:
   - Check that the script exits with status 2 and writes nothing without `SLURMD_NODENAME`
+  - Check that the recovery is forced only under `--force`
   - Check that SIGTERM while the engine runs ends the script with status 143, removes the per-PDF lock and leaves the
     cache entry unchanged
 
@@ -69,6 +70,21 @@ def test_the_script_refuses_outside_a_slurm_job_step(blank_pdf: Path, tmp_path: 
         runpy.run_path(str(SCRIPT), run_name="__main__")
     assert stopped.value.code == 2
     assert list(cache.iterdir()) == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_the_script_passes_force_only_for_its_flag(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, force: bool
+) -> None:
+    seen: list[bool] = []
+    monkeypatch.setattr(text, "recover_page_texts", lambda _pdf, _cache, *, threads, force: seen.append(force) or f"done {threads > 0}")
+    monkeypatch.setattr(signal, "signal", lambda *_arguments: None)  # the runner keeps its own handlers
+    monkeypatch.setenv("SLURM_JOB_ID", "1")
+    monkeypatch.setenv("SLURMD_NODENAME", "test-node")
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--cache", str(tmp_path), *(["--force"] if force else []), str(blank_pdf)])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert (stopped.value.code, seen, capsys.readouterr().out) == (0, [force], f"{blank_pdf}: done True\n")
 
 
 def test_sigterm_removes_the_lock_and_leaves_the_entry(blank_pdf: Path, tmp_path: Path) -> None:

@@ -37,15 +37,25 @@ Responsibilities:
     and a second run changes nothing; it takes the year only from the source the work was identified from, so a title
     search that the changed year lets reach another work changes no record and reports the year as not applied
   - Check the refusals: an ambiguous, a dissimilar and a distant-year title search and a hit whose DOI names another work;
-    a PDF DOI of a cited paper; a Crossref answer for another DOI; an identity conflict, its source differences reported
-    as not applied; a cache folder inside the project; a network error and a failed report publication (`reports` a
-    regular file, a failing write), which leave every record unchanged
+    a PDF DOI of a cited paper, and one holding an e-mail address, never requested; a Crossref answer for another DOI;
+    an identity conflict, its source differences reported as not applied; a cache folder inside the project; a network
+    error and a failed report publication (`reports` a regular file, a failing write), which leave every record unchanged
   - Check that a declared PDF that is not filed is reported missing
-  - Check the identification proposals: a proposed DOI is the route of a work without record DOI and merges only with
-    PDF check `match`, keeping the proposed DOI when the answer names none; a contradicting PDF DOI is reported with the
-    DOI used and the path; a work with a record DOI keeps it and the proposal is reported unused; a proposal for a key
-    that is no work of the run or without a DOI is refused before any request; and the script's `--proposals` reads the
-    review's file
+  - Check the pinned identity inputs: an unresolved work beside usable text pins the rows its route found, offered by
+    selector, and no others, a PDF DOI's row included whatever rejects it (the title block, the validation of its own
+    DOI or the identity gate), each with the validation of its DOI, which dates and links the row only when it passed;
+    a completed lookup's row replaces an earlier row of its selector
+  - Check the accepted identity proposals: a selection merges its pinned row without request, replaces a legacy DOI with
+    one audit entry and keeps its evidence, so a retry finds it consumed, runs no route and changes nothing; it stores
+    the row's DOI only when the pinned validation passed; a selection whose DOI another record holds or another write of
+    the run finds stays unresolved, its record unchanged, so the same export applies once the other holder is
+    corrected; a PDF-only identity takes title, names and no year where its evidence keeps none, names the PDF in
+    `identified_from` and clears the legacy DOI and OpenAlex id, each with its audit entry; an exact arXiv lookup only
+    pins its row, and the same proposal again is consumed without request, also once the selection of its row
+    identified the work; a title lookup with only related OpenAlex rows pins Crossref's rows too; a failed lookup
+    changes no record, names its query and is retried by the next run; a proposal decided on another record or other
+    page texts, or not replayed, is reported stale and not applied, its work taking its usual route; one for no work of
+    the run is refused before any request; and the script passes the review's replayed proposals
   - Check that a project lock another process holds refuses the run before any request, and that the script reports it in one line
 
 Design principles:
@@ -69,7 +79,9 @@ from typing import Any, Literal
 import pytest
 from test_common_locks import held
 
-from src import common
+from src import common, review
+from src.evidence import evidence_text as text
+from src.project import project_checks as checks
 from src.project import project_schema as schema
 from src.project import project_store as store
 from src.sources import sources_crossref as crossref
@@ -317,6 +329,12 @@ def test_a_pdf_doi_of_a_cited_paper_falls_through_to_the_title_search(project: P
 def _set_metadata(project: Path, key: str, **fields: Any) -> None:  # noqa: ANN401 - metadata field values of any type
     work = store.load_project(project).works[key]
     store.write_record(project / "works" / f"{key}.yaml", work.model_copy(update={"metadata": work.metadata.model_copy(update=fields)}))
+
+
+def _unpinned(project: Path, key: str) -> schema.Work:
+    """Return the work's record without its pinned identity inputs."""
+    work = store.load_project(project).works[key]
+    return work.model_copy(update={"metadata": work.metadata.model_copy(update={"identification": None})})
 
 
 def _file_pdf(project: Path, key: str, pages: list[str]) -> None:
@@ -570,7 +588,7 @@ def test_a_found_work_is_applied_only_with_identity_evidence(
         (project / "pdfs" / f"{BETA}.pdf").write_bytes(data)
         pdf = schema.PdfFile(name=f"{BETA}.pdf", sha256=hashlib.sha256(data).hexdigest())
     _set_metadata(project, BETA, doi=doi, authors=authors, pdf=pdf)
-    before = _records(project)[f"{BETA}.yaml"]
+    before = _unpinned(project, BETA)
     beta = oa_work(2, "Beta Method", 2021, ("Cy Brown",), (1,)) | {"doi": "https://doi.org/10.1000/beta"}  # cites Alpha
     api = FakeApi(answers() | {f"{OPENALEX}/doi:10.1000/beta": (200, beta), BETA_SEARCH: (200, {"results": [beta]})})
     report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA, BETA], env={}, transport=api)
@@ -581,8 +599,11 @@ def test_a_found_work_is_applied_only_with_identity_evidence(
         source = store.load_project(project).works[BETA].metadata.identified_from
         assert (source, result.new_edges, alpha.new_edges) == (schema.SourceRef(artifact="openalex", ref="W2"), (ALPHA,), (BETA,))
         return
-    # nothing applied: the record unchanged, no edge from or to the work, the reason and the PDF check reported
-    assert (result.found, result.new_edges, alpha.new_edges, _records(project)[f"{BETA}.yaml"]) == (None, (), (), before)
+    # nothing applied: the record unchanged but for its pinned identity inputs, no edge from or to the work, the reason and the PDF check reported
+    assert (result.found, result.new_edges, alpha.new_edges, _unpinned(project, BETA)) == (None, (), (), before)
+    work = store.load_project(project).works[BETA]  # inputs pinned only beside usable text, the rows found offered by selector
+    pinned = None if pages is None or route == "no_text" else (reason, ["W2"])
+    assert (work.metadata.identification and (work.metadata.identification.reason, list(identify.offered(work)))) == pinned
     text = report.path.read_text(encoding="utf-8")
     assert f"| {BETA} | {route} | {reason} |" in text.partition("## Unresolved works")[2]
     assert status is None or f"| {BETA} | {status} |" in text.partition("## PDF identity problems")[2]
@@ -591,22 +612,6 @@ def test_a_found_work_is_applied_only_with_identity_evidence(
         assert "OCR" in reason
         assert "scripts/recover_texts.py" in reason
         assert "| no_text: unresolved | 1 |" in text
-
-
-def test_a_proposal_for_a_work_whose_filed_pdf_has_no_usable_text_is_neither_used_nor_reported_unused(project: Path) -> None:
-    _file_pdf(project, BETA, ["BetagMethodgbygC.gBrown.gdoig10.1000/beta"])  # a garbled text layer
-    before = _records(project)[f"{BETA}.yaml"]
-    api = FakeApi(answers())
-    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: "10.1000/beta"}, env={}, transport=api)
-    (result,) = report.works
-    assert (result.route, result.found, result.reason, result.unused_proposal) == ("no_text", None, identify._NO_TEXT, None)
-    assert (api.calls, _records(project)[f"{BETA}.yaml"], report.changed) == ([], before, ())
-    text = report.path.read_text(encoding="utf-8")
-    assert f"| {BETA} | no_text | {identify._NO_TEXT} |" in text.partition("## Unresolved works")[2]
-    assert "OCR" in identify._NO_TEXT
-    assert "scripts/recover_texts.py" in identify._NO_TEXT
-    assert "| no_text: unresolved | 1 |" in text
-    assert text.partition("## Unused identification proposals")[2].startswith("\n\nNone.")
 
 
 def test_an_identified_work_with_a_filed_pdf_without_usable_text_keeps_its_identification_and_checks_no_text(project: Path) -> None:
@@ -669,7 +674,7 @@ def test_a_stored_openalex_id_that_differs_from_the_found_one_is_a_conflict_with
     store.write_record(
         project / "works" / f"{BETA}.yaml", beta.model_copy(update={"metadata": beta.metadata.model_copy(update={"openalex_id": "W99"})})
     )
-    before = _records(project)[f"{BETA}.yaml"]
+    before = _unpinned(project, BETA)
     report = identify.identify_works(project, project.parent / "cache", env={}, transport=FakeApi(answers()))
     results = {result.key: result for result in report.works}
     assert (results[BETA].found, results[BETA].pdf, results[ALPHA].new_edges) == (
@@ -679,7 +684,7 @@ def test_a_stored_openalex_id_that_differs_from_the_found_one_is_a_conflict_with
     )
     assert re.fullmatch(r"identity conflict: .*W99.*W2", results[BETA].reason)
     assert identify.Difference("openalex_id", "W99", "W2") in results[BETA].differences  # reported, not applied
-    assert _records(project)[f"{BETA}.yaml"] == before
+    assert _unpinned(project, BETA) == before
     text = report.path.read_text(encoding="utf-8")
     assert "identity conflict" in text
     assert f"| {BETA} | openalex_id | `'W99'` | `'W2'` | openalex W2 |" in text.partition("## Source differences (not applied)")[2]
@@ -737,70 +742,314 @@ def test_a_cache_folder_inside_the_project_is_refused(project: Path) -> None:
     assert api.calls == []
 
 
-@pytest.mark.parametrize(
-    ("page", "status", "reason"),
-    [("Beta Method by C. Brown.", "match", ""), ("Another Paper by D. White.", "mismatch", "identity not evidenced: mismatch")],
-    ids=["match", "mismatch"],
-)
-def test_a_proposed_doi_is_the_route_of_a_work_without_record_doi_and_merges_only_with_a_pdf_match(
-    project: Path, page: str, status: str, reason: str
-) -> None:
-    _file_pdf(project, BETA, [page])  # no DOI in the PDF text: the proposal is the only route besides the title search
-    before = _records(project)[f"{BETA}.yaml"]
-    proposals = {BETA: "https://doi.org/10.1000/BETA"}
-    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=FakeApi(answers()))
+PREPRINT = ["Beta Method, the preprint, by C. Brown arXiv:2101.00001v2"]  # its title is not the published row's
+PUBLISHED = oa_work(2, "Flows by the Beta Method", 2021, ("Cy Brown",)) | {
+    "doi": "https://doi.org/10.1000/beta",
+    "locations": [{"landing_page_url": "https://arxiv.org/abs/2101.00001", "pdf_url": None}],
+}
+
+
+def _accepted(project: Path, key: str, proposal: dict[str, Any], **changes: Any) -> identify.Accepted:  # noqa: ANN401 - test overrides
+    """Return an accepted proposal decided on the work's current record and page texts, with select or pdf evidence of its byline."""
+    work = store.load_project(project).works[key]
+    assert work.metadata.pdf is not None
+    binding = checks.binding(text.read_page_texts(project / "pdfs" / work.metadata.pdf.name))
+    byline = {"page": 1, "place": "title block", "quote": "C. Brown", "status": "verified", "source": {"artifact": "pdf", "ref": f"{key}.pdf"}}
+    ref = changes.get("ref", "e" * 64)
+    identity = None if proposal["branch"] == "lookup" else {"branch": proposal["branch"], "run": "r1", "ref": ref, "title": None, "byline": byline}
+    identity = identity and identity | {"identifier": None, "year": None, "link": None, "binding": binding.model_dump(mode="json")}
+    owner = hashlib.sha256((project / "works" / f"{key}.yaml").read_bytes()).hexdigest()
+    values = {"run": "r1", "ref": ref, "owner": owner, "binding": binding, "decided": "worker m1, checker m2", "proposal": proposal}
+    return identify.Accepted(**(values | {"identity": identity, "replayed": True} | changes))
+
+
+def _pin(project: Path, key: str, *rows: dict[str, Any]) -> None:
+    """Pin OpenAlex rows (or Crossref messages) as the work's identity inputs, as a run that left it unresolved does.
+
+    OpenAlex answers each OpenAlex row's DOI with the row itself, so its pinned DOI validation passes.
+    """
+    cache = project.parent / "pin-cache"  # a cache of its own, so the test's run requests its answers itself
+    cache.mkdir(exist_ok=True)
+    answers = {f"{OPENALEX}/doi:{schema.normalize_doi(row['doi'])}": (200, row) for row in rows if row.get("doi")}
+    client = identify.cache_client(project, cache, {}, FakeApi(answers))
+    found = [crossref._work(row, schema.normalize_doi(row["DOI"])) if "DOI" in row else openalex._work(row) for row in rows]
+    pinned = [identify._pinned(client, row) for row in found]
+    _set_metadata(project, key, identification=schema.Identification(reason="title search: no candidate passes", candidates=pinned))
+
+
+def test_an_accepted_selection_identifies_by_its_pinned_row_replaces_a_legacy_doi_and_a_retry_adds_nothing(project: Path) -> None:
+    _file_pdf(project, BETA, PREPRINT)
+    _set_metadata(project, BETA, doi="10.1000/legacy", authors=["C. Brown"])
+    _pin(project, BETA, PUBLISHED)
+    accepted = _accepted(project, BETA, {"branch": "select", "candidate": "W2"})
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/beta": (200, PUBLISHED)})
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: accepted}, env={}, transport=api)
     (result,) = report.works
-    assert (result.route, result.pdf and result.pdf.status, result.reason) == ("proposal_doi", status, reason)
+    assert (result.route, result.pdf, result.proposal, api.calls) == ("select", identify.PdfCheck("match", ""), "select W2", [])
     metadata = store.load_project(project).works[BETA].metadata
-    if status == "match":
-        assert (metadata.doi, metadata.identified_from) == ("10.1000/beta", schema.SourceRef(artifact="openalex", ref="W2"))
-        assert report.counts()["proposal_doi: identified"] == 1
-    else:
-        assert _records(project)[f"{BETA}.yaml"] == before
+    assert (metadata.title, metadata.doi, metadata.identified_from, metadata.identification) == (
+        "Flows by the Beta Method",
+        "10.1000/beta",
+        schema.SourceRef(artifact="openalex", ref="W2"),
+        None,
+    )
+    assert metadata.identity is not None
+    assert metadata.identity.model_dump(mode="json") == accepted.identity
+    (audit,) = store.load_project(project).works[BETA].audit
+    assert (audit.field, audit.previous, audit.run, audit.decided_by) == ("metadata.doi", "10.1000/legacy", "r1", "worker m1, checker m2")
+    before = _records(project)  # the retry: the record holds the identity the proposal wrote, so no route runs
+    retried = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: accepted}, env={}, transport=api)
+    (again,) = retried.works
+    assert (again.route, again.found, f"proposal {'e' * 64} consumed" in again.proposal, api.calls, _records(project)) == (
+        "select",
+        None,
+        True,
+        [],
+        before,
+    )
 
 
-def test_a_matched_proposal_keeps_the_proposed_doi_when_the_answer_names_none(project: Path) -> None:
-    _file_pdf(project, BETA, ["Beta Method by C. Brown."])
-    api = FakeApi({f"{OPENALEX}/doi:10.1000/beta": (200, oa_work(2, "Beta Method", 2021, ("Cy Brown",)))})  # an answer without DOI
-    proposals = {BETA: "https://doi.org/10.1000/BETA"}
-    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=api)
-    assert (report.works[0].reason, store.load_project(project).works[BETA].metadata.doi) == ("", "10.1000/beta")
-
-
-def test_a_pdf_doi_that_contradicts_a_used_proposal_is_reported_with_the_doi_used_and_the_path(project: Path) -> None:
-    _file_pdf(project, BETA, ["Beta Method by C. Brown, preprint doi 10.1000/preprint."])
-    api = FakeApi(answers())
-    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: "10.1000/beta"}, env={}, transport=api)
-    assert report.works[0].doi_contradiction == ("10.1000/beta", "10.1000/preprint")
-    table = f"| Work | Path | DOI used | PDF DOI |\n| --- | --- | --- | --- |\n| {BETA} | proposal_doi | 10.1000/beta | 10.1000/preprint |"
-    assert table in report.path.read_text(encoding="utf-8").partition("## DOI contradictions")[2]
-
-
-def test_a_proposal_for_a_work_with_a_record_doi_is_unused_and_reported(project: Path) -> None:
-    api = FakeApi(answers())
-    report = identify.identify_works(project, project.parent / "cache", keys=[ALPHA], proposals={ALPHA: "10.1000/proposed"}, env={}, transport=api)
+def test_a_selection_stores_a_pinned_doi_only_when_its_pinned_validation_passed(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown"])
+    hit = oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": "https://doi.org/10.1000/beta", "type": "article"}
+    answers = {BETA_SEARCH: (200, {"results": [hit]}), f"{OPENALEX}/doi:10.1000/beta": (200, oa_work(8, "Beta Method", 2021))}
+    api = FakeApi(answers | _crossref("10.1000/beta", {"published-print": _printed(2018)}))  # the refused DOI's issue year
+    identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api)
+    refused = "W2 carries DOI 10.1000/beta, which OpenAlex resolves to W8 (DOI none)"
+    (row,) = identify.offered(store.load_project(project).works[BETA]).values()  # pinned with the validation of its DOI
+    assert (row.id, row.doi, row.doi_refused) == ("W2", "10.1000/beta", refused)
+    assert (row.year, row.year_doi, identify.linked("10.1000/beta", row)) == (2021, None, False)  # the refused DOI dates and links nothing
+    calls, accepted = len(api.calls), _accepted(project, BETA, {"branch": "select", "candidate": "W2"})
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals={BETA: accepted}, env={}, transport=api)
     (result,) = report.works
-    assert (result.route, result.found and result.found.id, result.unused_proposal) == ("record_doi", "W1", "10.1000/proposed")
-    assert not any("proposed" in call for call in api.calls)
-    text = report.path.read_text(encoding="utf-8").partition("## Unused identification proposals")[2]
-    assert f"| {ALPHA} | 10.1000/proposed | the record DOI is used |" in text
+    assert (result.found and result.found.id, len(api.calls)) == ("W2", calls)
+    assert result.proposal == f"select W2, its DOI 10.1000/beta not stored: {refused}"
+    metadata = store.load_project(project).works[BETA].metadata
+    assert (metadata.openalex_id, metadata.doi, metadata.identified_from) == ("W2", None, schema.SourceRef(artifact="openalex", ref="W2"))
+    assert metadata.year == 2021
+
+
+@pytest.mark.parametrize(("kind", "links"), [("dataset", False), ("journal-article", True), (None, False)], ids=["dataset", "article", "untyped"])
+def test_an_identifier_links_only_a_row_of_a_publication_type(kind: str | None, *, links: bool) -> None:
+    row = schema.SourceCandidate(source="crossref", doi="10.1000/x", type=kind, doi_refused=None)  # the row of the DOI the PDF prints
+    assert identify.linked("10.1000/x", row) is links
+
+
+def test_a_rejected_pdf_doi_pins_its_row_for_the_review(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown. Abstract: we build on it.", "References: An Earlier Cited Paper, doi 10.1000/cited."])
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/cited": (200, oa_work(7, "An Earlier Cited Paper", 2010)), BETA_SEARCH: (200, {"results": []})})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api).works
+    assert (result.found, result.pdf_doi_rejected) == (None, ("10.1000/cited", "PDF DOI rejected: title not in the title block of page 1"))
+    assert list(identify.offered(store.load_project(project).works[BETA])) == ["W7"]
+
+
+def test_a_pdf_doi_holding_an_e_mail_address_is_never_requested(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown, doi: 10.1000/eve@example.org"])
+    api = FakeApi({BETA_SEARCH: (200, {"results": []})})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api).works
+    assert (result.route, [call for call in api.calls if "example.org" in call]) == ("title_search", [])  # the record title only
+
+
+def test_a_completed_lookup_row_replaces_an_earlier_row_of_its_selector() -> None:
+    row = {"source": "openalex", "id": "W5", "title": "Beta Method", "doi_refused": None}
+    located = row | {"locations": ["https://arxiv.org/abs/2101.00001"]}  # the arXiv location the lookup found
+    lookup = {"kind": "arxiv", "query": "arXiv:2101.00001", "outcome": "exact", "run": "r1", "ref": "e" * 64, "candidates": [located]}
+    data = _work(BETA, "Beta Method", pdf="a" * 64)
+    data["metadata"]["identification"] = {"reason": "title search: no candidate passes", "candidates": [row], "lookups": [lookup]}
+    assert identify.offered(schema.Work.model_validate(data))["W5"].locations == located["locations"]
+
+
+ALIAS_REFUSED = "W2 carries DOI 10.1000/beta.v2, which OpenAlex resolves to no work"
 
 
 @pytest.mark.parametrize(
-    ("chosen", "proposals", "refusal"),
+    ("doi", "reason", "refused"),
     [
-        (ALPHA, {GAMMA: "10.1000/gamma", "2099_Unknown_Work": "10.1000/u"}, r"no work of the run: \['2019_Gamma_Model', '2099_Unknown_Work'\]"),
-        (BETA, {BETA: " doi: "}, r"no DOI for works without record DOI: \['2021_Beta_Method'\]"),  # Beta's PDF names its DOI
+        ("10.1000/beta.v2", ALIAS_REFUSED, ALIAS_REFUSED),  # the row of the PDF's DOI carries an alias that OpenAlex resolves to no work
+        ("10.1000/beta", "identity not evidenced: mismatch", None),  # its own DOI holds, but the page names none of its authors
     ],
-    ids=["no-work-of-the-run", "no-doi"],
+    ids=["own-doi-refused", "pdf-check-mismatch"],
 )
-def test_a_proposal_for_no_work_of_the_run_or_without_a_doi_is_refused_before_any_request(
-    project: Path, chosen: str, proposals: dict[str, str], refusal: str
+def test_a_pdf_doi_row_its_own_doi_or_the_identity_gate_rejects_is_pinned_for_the_review(
+    project: Path, doi: str, reason: str, refused: str | None
 ) -> None:
+    _file_pdf(project, BETA, ["Beta Method, a journal header, https://doi.org/10.1000/beta."])
+    row = oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": f"https://doi.org/{doi}"}
+    api = FakeApi({f"{OPENALEX}/doi:10.1000/beta": (200, row)})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], env={}, transport=api).works
+    assert (result.route, result.found, result.reason) == ("pdf_doi", None, reason)
+    work = store.load_project(project).works[BETA]  # not identified: its row pinned for the review's selection, with its DOI validation
+    (pinned,) = identify.offered(work).values()
+    assert (work.metadata.identified_from, pinned.id, pinned.doi, pinned.doi_refused) == (None, "W2", doi, refused)
+
+
+@pytest.mark.parametrize("holder", ["record", "write"])
+def test_an_identity_write_whose_doi_another_record_or_write_holds_is_unresolved(project: Path, holder: str) -> None:
+    _file_pdf(project, BETA, PREPRINT)
+    _pin(project, BETA, PUBLISHED)
+    proposals = {BETA: _accepted(project, BETA, {"branch": "select", "candidate": "W2"})}
+    if holder == "record":  # another record holds the row's DOI, in another form
+        _set_metadata(project, DELTA, doi="https://doi.org/10.1000/BETA")
+    else:  # another selection of the run finds that DOI on a Crossref row, which has no OpenAlex id
+        _pin(project, ALPHA, {"DOI": "10.1000/BETA", "title": ["The Alpha Network"]})
+        proposals[ALPHA] = _accepted(project, ALPHA, {"branch": "select", "candidate": "doi:10.1000/beta"})
+    api = FakeApi({})
+    report = identify.identify_works(project, project.parent / "cache", keys=sorted(proposals), proposals=proposals, env={}, transport=api)
+    reason = f"DOI 10.1000/beta is held by the works {DELTA}" if holder == "record" else "DOI 10.1000/beta is found for another work of the run too"
+    assert {result.key: (result.found, result.reason) for result in report.works} == dict.fromkeys(proposals, (None, reason))
+    assert [store.load_project(project).works[key].metadata.identified_from for key in proposals] == [None] * len(proposals)
+    assert api.calls == []
+
+
+def test_an_ownership_refusal_leaves_the_record_unchanged_so_its_export_applies_once_the_holder_is_corrected(project: Path) -> None:
+    _file_pdf(project, BETA, PREPRINT)
+    _pin(project, BETA, PUBLISHED)
+    proposals = {BETA: _accepted(project, BETA, {"branch": "select", "candidate": "W2"})}
+    _set_metadata(project, DELTA, doi="https://doi.org/10.1000/BETA")  # another record holds the row's DOI
+    before, api, cache = _records(project), FakeApi({}), project.parent / "cache"
+    (refused,) = identify.identify_works(project, cache, keys=[BETA], proposals=proposals, env={}, transport=api).works
+    assert (refused.found, refused.reason, _records(project)) == (None, f"DOI 10.1000/beta is held by the works {DELTA}", before)  # report only
+    _set_metadata(project, DELTA, doi=None)  # the other holder corrected
+    (applied,) = identify.identify_works(project, cache, keys=[BETA], proposals=proposals, env={}, transport=api).works
+    assert (applied.route, applied.found and applied.found.id, applied.proposal, api.calls) == ("select", "W2", "select W2", [])
+
+
+def test_a_pdf_only_identity_takes_title_names_and_a_null_year_without_request_and_clears_the_legacy_ids(project: Path) -> None:
+    _file_pdf(project, BETA, ["A Thesis on Beta Flows by Cy Brown, University of Leiden, received 2020"])
+    _set_metadata(project, BETA, doi="10.1000/legacy", year=2019, openalex_id="W9")
+    proposal = {"branch": "pdf", "title": "A Thesis on Beta Flows", "names": [{"family": "Brown", "given": "Cy"}], "year": 2020}
+    proposal["year_quote"] = {"page": 1, "place": "title block", "quote": "received 2020"}  # the gate kept no year locator: no year
+    api = FakeApi({})
+    report = identify.identify_works(
+        project, project.parent / "cache", keys=[BETA], proposals={BETA: _accepted(project, BETA, proposal)}, env={}, transport=api
+    )
+    assert (report.works[0].route, report.works[0].reason, api.calls) == ("pdf", "", [])
+    work = store.load_project(project).works[BETA]
+    assert (work.metadata.title, work.metadata.authors, work.metadata.doi, work.metadata.openalex_id) == (
+        "A Thesis on Beta Flows",
+        ["Cy Brown"],
+        None,
+        None,
+    )
+    assert (work.metadata.identified_from, work.metadata.year) == (schema.SourceRef(artifact="pdf", ref=f"{BETA}.pdf"), None)  # none invented
+    assert [(entry.field, entry.previous) for entry in work.audit] == [("metadata.doi", "10.1000/legacy"), ("metadata.openalex_id", "W9")]
+
+
+def test_an_exact_arxiv_lookup_only_pins_its_row_and_consumes_its_proposal(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown arXiv:2101.00001v2"])
+    preprint = oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": "https://doi.org/10.48550/arXiv.2101.00001"}
+    api = FakeApi({f"{OPENALEX}/doi:10.48550/arxiv.2101.00001": (200, preprint)})
+    proposals = {BETA: _accepted(project, BETA, {"branch": "lookup", "lookup": "arxiv", "identifier": "arXiv:2101.00001v2"})}
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=api).works
+    assert (result.route, result.found, result.proposal) == ("lookup", None, "lookup arxiv 'arXiv:2101.00001v2': exact")
+    work = store.load_project(project).works[BETA]  # never identified by the lookup: the next review selects its row
+    (lookup,) = work.metadata.identification.lookups if work.metadata.identification else ()
+    assert (work.metadata.identified_from, lookup.outcome, lookup.ref, list(identify.offered(work))) == (None, "exact", "e" * 64, ["W2"])
+    before, calls = _records(project), len(api.calls)  # the same proposal again: consumed, so no route runs and nothing changes
+    (again,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=api).works
+    assert (again.found, again.proposal.startswith(f"proposal {'e' * 64} consumed"), len(api.calls), _records(project)) == (None, True, calls, before)
+
+
+def test_a_lookup_stays_consumed_once_the_selection_of_its_row_identified_the_work(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Method by C. Brown arXiv:2101.00001v2"])
+    preprint = oa_work(2, "Beta Method", 2021, ("Cy Brown",)) | {"doi": "https://doi.org/10.48550/arXiv.2101.00001"}
+    api = FakeApi({f"{OPENALEX}/doi:10.48550/arxiv.2101.00001": (200, preprint)})
+    lookup = {BETA: _accepted(project, BETA, {"branch": "lookup", "lookup": "arxiv", "identifier": "arXiv:2101.00001v2"})}
+    identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=lookup, env={}, transport=api)
+    selection = {BETA: _accepted(project, BETA, {"branch": "select", "candidate": "W2"}, ref="f" * 64)}  # the next review's
+    (selected,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=selection, env={}, transport=api).works
+    assert (selected.route, selected.found and selected.found.id) == ("select", "W2")
+    before, calls = _records(project), len(api.calls)  # the lookup's export again: consumed, so no route runs and nothing changes
+    (again,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=lookup, env={}, transport=api).works
+    assert (again.found, again.proposal.startswith(f"proposal {'e' * 64} consumed"), len(api.calls), _records(project)) == (None, True, calls, before)
+
+
+def test_a_title_lookup_with_only_related_openalex_rows_pins_the_crossref_rows_too(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Flows Revisited by C. Brown"])
+    query = {"search": "Beta Flows Revisited", "per_page": "5"}
+    crossref_query = {"query.bibliographic": "Beta Flows Revisited", "rows": "5"}
+    row = {"DOI": "10.1000/CR", "title": ["Beta Flows Revisited"], "author": [{"given": "Cy", "family": "Brown"}], "type": "journal-article"}
+    api = FakeApi(
+        {
+            f"{OPENALEX}?{urllib.parse.urlencode(sorted(query.items()))}": (200, {"results": [oa_work(5, "Granular Media in Rotating Drums", 2020)]}),
+            f"{CROSSREF}?{urllib.parse.urlencode(sorted(crossref_query.items()))}": (200, {"message": {"items": [row]}}),
+        }
+    )
+    proposal = {"branch": "lookup", "lookup": "title", "title": "Beta Flows Revisited"}
+    report = identify.identify_works(
+        project, project.parent / "cache", keys=[BETA], proposals={BETA: _accepted(project, BETA, proposal)}, env={}, transport=api
+    )
+    assert (report.works[0].found, report.works[0].proposal) == (None, "lookup title 'Beta Flows Revisited': related")
+    work = store.load_project(project).works[BETA]
+    (lookup,) = work.metadata.identification.lookups if work.metadata.identification else ()
+    assert (lookup.kind, lookup.outcome, lookup.ref, list(identify.offered(work))) == ("title", "related", "e" * 64, ["W5", "doi:10.1000/cr"])
+
+
+def test_a_failed_lookup_records_nothing_names_its_query_and_is_retried_by_the_next_run(project: Path) -> None:
+    _file_pdf(project, BETA, ["Beta Flows Revisited by C. Brown"])
+    before = _records(project)
+    url = f"{OPENALEX}?{urllib.parse.urlencode(sorted({'search': 'Beta Flows Revisited', 'per_page': '5'}.items()))}"
+    proposals = {BETA: _accepted(project, BETA, {"branch": "lookup", "lookup": "title", "title": "Beta Flows Revisited"})}
+    failing = FakeApi({url: (403, "no")})
+    report = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=failing)
+    (result,) = report.works
+    assert (result.found, result.proposal, report.changed, _records(project)) == (None, "lookup title 'Beta Flows Revisited': failed", (), before)
+    assert result.reason.endswith("; retried by the next run with the same proposals")
+    api = FakeApi({url: (200, {"results": [oa_work(5, "Beta Flows Revisited", 2020)]})})  # the next run: not consumed, so it looks up
+    (retried,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=api).works
+    assert (retried.proposal, list(identify.offered(store.load_project(project).works[BETA]))) == (
+        "lookup title 'Beta Flows Revisited': related",
+        ["W5"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "stale"),
+    [
+        ({"owner": "0" * 64}, "the record's sha256 is"),
+        ({"binding": schema.EvidenceBinding(pdf_sha256="1" * 64, pages_sha256="2" * 64, extractor="x")}, "the page texts differ"),
+        ({"replayed": False}, "its replay did not hold"),
+    ],
+    ids=["another-record", "other-page-texts", "not-replayed"],
+)
+def test_a_stale_proposal_is_reported_and_not_applied_while_its_work_takes_its_usual_route(
+    project: Path, changes: dict[str, Any], stale: str
+) -> None:
+    _file_pdf(project, BETA, PREPRINT)
+    _pin(project, BETA, PUBLISHED)
+    proposals = {BETA: _accepted(project, BETA, {"branch": "select", "candidate": "W2"}, **changes)}
+    api = FakeApi({BETA_SEARCH: (200, {"results": []})})
+    (result,) = identify.identify_works(project, project.parent / "cache", keys=[BETA], proposals=proposals, env={}, transport=api).works
+    assert (result.route, result.found, result.proposal.startswith(f"proposal {'e' * 64} stale, not applied: "), stale in result.proposal) == (
+        "title_search",
+        None,
+        True,
+        True,
+    )
+    assert store.load_project(project).works[BETA].metadata.identity is None
+
+
+def test_a_proposal_for_no_work_of_the_run_is_refused_before_any_request(project: Path) -> None:
     api = FakeApi(answers())
-    with pytest.raises(ValueError, match=refusal):
-        identify.identify_works(project, project.parent / "cache", keys=[chosen], proposals=proposals, env={}, transport=api)
+    proposals = {GAMMA: _accepted(project, ALPHA, {"branch": "select", "candidate": "W1"})}
+    with pytest.raises(ValueError, match=r"no work of the run: \['2019_Gamma_Model'\]"):
+        identify.identify_works(project, project.parent / "cache", keys=[ALPHA], proposals=proposals, env={}, transport=api)
     assert (api.calls, (project / "reports").exists()) == ([], False)
+
+
+def test_the_script_passes_the_replayed_proposals_of_a_review_run(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(review.run, "accepted", lambda path, folder, cache: seen.update(replayed=(path.name, folder, cache)) or {BETA: "replayed"})
+
+    def record_options(folder: Path, cache: Path, **options: object) -> identify.IdentifyReport:
+        seen.update(options, cache=cache)
+        return identify.IdentifyReport((), (), folder / "reports" / "identify.md")
+
+    monkeypatch.setattr(identify, "identify_works", record_options)
+    cache, path = project.parent / "cache", project.parent / "identification_proposals.yaml"
+    monkeypatch.setattr(sys, "argv", ["identify_works.py", "--project", str(project), "--cache", str(cache), "--proposals", str(path)])
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "identify_works.py"), run_name="__main__")
+    assert (seen["proposals"], seen["replayed"]) == ({BETA: "replayed"}, (path.name, project, cache / "pages"))
 
 
 def test_a_held_project_lock_refuses_the_run_before_any_request(project: Path) -> None:
@@ -817,23 +1066,6 @@ def test_a_pending_review_apply_refuses_the_run_before_any_request(project: Path
         identify.identify_works(project, project.parent / "cache", env={}, transport=api)
     assert (api.calls, (project / "reports").exists()) == ([], False)
     assert {path.name: path.read_bytes() for path in (project / "works").iterdir()} == works
-
-
-def test_the_script_passes_the_proposed_dois_of_a_review_run(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = project.parent / "identification_proposals.yaml"
-    entry = f"- work: {BETA}\n  doi: 10.1000/beta\n  title: Beta Method\n  group: g1\n  ref: {'a' * 64}\n"
-    path.write_text(f"run: r1\nproposals:\n{entry}", encoding="utf-8")
-    seen: dict[str, object] = {}
-
-    def record_options(folder: Path, cache: Path, **options: object) -> identify.IdentifyReport:
-        seen.update(options, cache=cache)
-        return identify.IdentifyReport((), (), folder / "reports" / "identify.md")
-
-    monkeypatch.setattr(identify, "identify_works", record_options)
-    argv = ["identify_works.py", "--project", str(project), "--cache", str(project.parent / "cache"), "--proposals", str(path)]
-    monkeypatch.setattr(sys, "argv", argv)
-    runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "identify_works.py"), run_name="__main__")
-    assert seen["proposals"] == {BETA: "10.1000/beta"}
 
 
 def test_the_script_reports_a_held_project_lock_in_one_line(

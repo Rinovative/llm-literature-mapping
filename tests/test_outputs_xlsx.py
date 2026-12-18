@@ -367,7 +367,7 @@ def test_unchecked_statements_are_marked_with_their_status(built: tuple[xlsx.Xls
     assert (_marked(sheet, "F4"), sheet["G4"].value, _marked(sheet, "H4"), sheet["I4"].value) == (True, "unverified", True, "unverified")  # I2
     assert (_marked(sheet, "F5"), sheet["G5"].value) == (True, "needs review")  # I3 how
     assert (sheet["H3"].value, sheet["I3"].value, _marked(sheet, "H3")) == (None, None, False)  # no transfer, nothing to mark
-    assert summary.marked_cells == 16  # implementations 3, tree 5, comparison 3, questions 2, physics 1, overview the 2 titles
+    assert summary.marked_cells == 18  # implementations 3, tree 5, comparison 3, questions 2, physics 1, overview 2 titles, 2 classifications
 
 
 def _with_bibliography(work: dict[str, Any]) -> None:

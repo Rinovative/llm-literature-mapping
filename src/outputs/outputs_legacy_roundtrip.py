@@ -8,8 +8,8 @@ Responsibilities:
     order of the tables the renderer walks in array order
   - Explain every difference by one named rule resolved against the record behind the field, count the explained ones
     per rule and payload key and list the rest
-  - List a paper title that both sides hold alike but that lacks exactly the marker its bibliography's state needs
-    (notes), as equal values give no difference a rule could judge
+  - List a paper title that both sides hold alike but without exactly the marker and label its state needs (notes),
+    as equal values give no difference a rule could judge
   - Render the result as Markdown
 
 Design principles:
@@ -45,11 +45,12 @@ Notes:
       language; the shown texts are the statements, relation texts, resource texts (`resources[].workReason`,
       `resources[].connections[].reason`), the description of a work's only application evidence the projection
       marks (a note joined from several evidences is not explained) and a paper title, marked by its bibliography's
-      state (`title_marker`: the D2 marker while unverified, the agent's marker when verified by agent);
-      `canonical_merge` and `migration_rule` compare a title with that marker too. A paper title both sides hold alike
-      is unexplained where its bibliography's state needs a marker and the title is the record's title bare or followed
-      by another marker of `MARKERS` or `outputs_checks.AGENT_MARKERS`; any other equal title, one that merely starts
-      with the record's title included, is not compared
+      state (`title_marker`: the D2 marker while unverified, the agent's marker when verified by agent, then the
+      classification label while the classification is unchecked); `canonical_merge` and `migration_rule` compare a
+      title with that marker too. A paper title both sides hold alike is unexplained where it is the record's title
+      bare or followed by a marker of `MARKERS` or `outputs_checks.AGENT_MARKERS`, with or without a label of
+      `outputs_checks.CLASSIFICATION_LABELS`, other than the marker and label its state needs, also where it needs
+      none; any other equal title, one that merely starts with the record's title included, is not compared
     - pdf_target: `papers[].pdf` is `pdf_base` plus the filed PDF's name; an idea's target is exactly the derived PDF
       target and the template's is a PDF target or absent
     - access_union: the projection's access entry holds its template value, the union of both template tables
@@ -412,8 +413,10 @@ class _Rules:
             if work is None or not isinstance(title, str) or not _same(self.titles[0].get(legacy, _ABSENT), title):
                 continue  # no work, or the walk found the titles differ and the rules judge them
             bare, needed = work.metadata.title, title_marker(self.bindings, work, self.language)
-            wrong = {bare + marker for marker in ("", *MARKERS.values(), *checks.AGENT_MARKERS.values()) if marker != needed}  # missing or another
-            if needed and title in wrong:
+            states = ("", *MARKERS.values(), *checks.AGENT_MARKERS.values())
+            labels = ("", *(f" [{label}]" for label in checks.CLASSIFICATION_LABELS.values()))
+            wrong = {bare + state + label for state in states for label in labels} - {bare + needed}  # missing, another or obsolete
+            if title in wrong:
                 found.append(Difference(("papers", legacy, "title"), title, title))
         return found
 
