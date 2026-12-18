@@ -5,7 +5,8 @@ Responsibilities:
     dominant font (size, also of a font set at 1 pt and scaled by its text matrix, name and a bold weight above the
     regular one) and its words with boxes whose gaps show a gutter; that a word glued from runs in two fonts gives
     each character's font beside its dominant one; that a character beyond the Basic Multilingual
-    Plane, two of PDFium's text indices, maps onto its one position; and that only the pages a consumer shows are laid out
+    Plane, two of PDFium's text indices, maps onto its one position; that only the pages a consumer shows are laid out;
+    and that one requested page of an open document is laid out alone (`read_page_layout`), none for an OCR entry
   - Check the refusals: PDF bytes of another sha256 raise, an OCR entry, unreadable bytes, a page whose page text
     differs from what its characters rebuild and a page whose text a glyph breaks into lines have no layout, the other
     pages keeping theirs
@@ -23,6 +24,7 @@ import hashlib
 import itertools
 from pathlib import Path
 
+import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
 import pytest
 
 from src.evidence import evidence_layout as layout
@@ -119,6 +121,21 @@ def test_only_the_pages_a_consumer_shows_are_laid_out(title_pdf: Path) -> None:
     first, second = layout.read_layouts(title_pdf, texts, pages=1)
     assert first == layout.read_layouts(title_pdf, texts, pages=2)[0]
     assert second is None
+
+
+def test_one_requested_page_is_laid_out_beyond_the_shown_pages(title_pdf: Path) -> None:
+    texts = text.read_page_texts(title_pdf)
+    document = pdfium.PdfDocument(title_pdf.read_bytes())
+    try:
+        second = layout.read_page_layout(document, texts, 2)
+        assert second is not None
+        assert [second.text[line.start : line.end] for line in second.lines] == ["Second page"]
+        assert layout.read_page_layout(document, texts, 1) == layout.read_layouts(title_pdf, texts, pages=1)[0]
+        assert layout.read_page_layout(document, dataclasses.replace(texts, extractor=ocr.EXTRACTOR), 2) is None
+        with pytest.raises(ValueError, match="outside"):
+            layout.read_page_layout(document, texts, 3)
+    finally:
+        document.close()
 
 
 def test_a_character_beyond_the_basic_plane_maps_onto_its_one_position(tmp_path: Path) -> None:

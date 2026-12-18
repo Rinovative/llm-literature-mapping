@@ -11,6 +11,8 @@ Responsibilities:
     and quoted negations, and a rejected fuzzy hit that hides an eligible one
   - Check pdfium's mark between a letter and a non-lowercase letter read as a hyphen, and a digit or a real hyphen not
   - Check that joining the line-break hyphenation of a raw text (`join_wraps`) keeps every other line break
+  - Check that `locate_quote` finds every bounded occurrence on one page alone and maps it onto the raw text (ligature,
+    line-break hyphen, soft hyphen, a final combining mark)
   - Pin the known false join of a suspended hyphen before a line break and a lowercase word
 
 Design principles:
@@ -127,6 +129,25 @@ def test_pdfium_marker_before_a_non_lowercase_letter_reads_as_a_hyphen(raw: str,
 
 def test_join_wraps_joins_a_line_break_hyphen_and_keeps_every_other_line_break() -> None:
     assert quotes.join_wraps("An experi-\nment of\nNavier-\nStokes flow") == "An experiment of\nNavier-\nStokes flow"
+
+
+def test_locate_quote_maps_every_occurrence_on_one_page_onto_the_raw_text() -> None:
+    page = "Fig. 2 shows it.\r\nFigure 2: The ﬁne mesh of the experi-\r\nment with soft­hyphen. Figure 2: The fine mesh of the"
+    exact = quotes.locate_quote("Figure 2: The fine mesh of the", page)
+    assert [(status, page[start:end]) for status, start, end in exact] == [
+        ("verified", "Figure 2: The ﬁne mesh of the"),  # the ligature maps back onto its one raw character
+        ("verified", "Figure 2: The fine mesh of the"),
+    ]
+    ((status, start, end),) = quotes.locate_quote("Figure 2: The fine mesh of the experiment", page)
+    assert (status, page[start:end]) == ("verified_normalized", "Figure 2: The ﬁne mesh of the experi-\r\nment")
+    ((_, start, end),) = quotes.locate_quote("with softhyphen", page, minimum=1)
+    assert page[start:end] == "with soft­hyphen"
+    assert quotes.locate_quote("igure 2: The fine mesh of the", page) == ()  # never from inside a word
+    assert quotes.locate_quote("Figure 2: The fine mesh of the experiment with", page.split("\r\n")[1]) == ()  # this page alone
+    decomposed = "Figure 1: A decomposed café"
+    ((_, start, end),) = quotes.locate_quote("Figure 1: A decomposed café", decomposed)
+    assert decomposed[start:end] == decomposed  # the final combining mark belongs to the occurrence
+    assert quotes.normalize(decomposed[start:end]) == quotes.normalize("Figure 1: A decomposed café")
 
 
 def test_hyphenation_across_a_page_break_counts_for_the_page_where_the_match_starts() -> None:

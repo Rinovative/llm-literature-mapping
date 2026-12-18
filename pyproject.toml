@@ -13,6 +13,7 @@ dependencies = [
   "numpy",
   "onnxruntime",  # the CPU inference runtime of rapidocr
   "openpyxl",
+  "pillow",  # page images of the agent route (pypdfium2 renders to PIL)
   "pydantic",
   "pypdfium2",
   "python-pptx",

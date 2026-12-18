@@ -8,6 +8,8 @@ Responsibilities:
   - Give each such page as lines in page-text order (line k of the page text is layout line k), each with its box, its
     baseline, its dominant font and its words (runs between whitespace) with their boxes and dominant fonts
     (`read_layouts`)
+  - Give the same layout of one requested physical page of an open document (`read_page_layout`), the page a figure
+    caption was chosen on (evidence_figures)
 
 Design principles:
   - Fail closed: PDF bytes of another sha256 than the page texts' refuse; an OCR entry, unusable page texts and bytes
@@ -262,3 +264,38 @@ def read_layouts(pdf: Path, texts: text.PageTexts, *, pages: int) -> tuple[PageL
         finally:
             document.close()
     return _MEMO[key]
+
+
+def read_page_layout(document: pdfium.PdfDocument, texts: text.PageTexts, page: int) -> PageLayout | None:
+    """Return the layout of one physical page of an open PDF document, None for a page without one.
+
+    Parameters
+    ----------
+    document : pypdfium2.PdfDocument
+        The open document of the PDF bytes the page texts were read from; the caller binds the bytes to `texts.sha256`.
+    texts : evidence.text.PageTexts
+        Its page texts.
+    page : int
+        The 1-based physical page.
+
+    Returns
+    -------
+    PageLayout | None
+        The page's layout as `read_layouts` gives it; None for an OCR entry, unusable page texts, a page whose
+        characters do not rebuild its page text exactly, a rotated page or a word without a box (module notes).
+
+    Raises
+    ------
+    ValueError
+        If the document has another page count than the page texts, or `page` is outside 1..that count.
+
+    """
+    if len(document) != len(texts.pages):
+        msg = f"the document has {len(document)} pages, its page texts {len(texts.pages)}"
+        raise ValueError(msg)
+    if not 1 <= page <= len(texts.pages):
+        msg = f"page {page} is outside 1..{len(texts.pages)}"
+        raise ValueError(msg)
+    if texts.extractor != text.TEXT_LAYER or not text.usable_pages(texts):
+        return None
+    return _layout(document, page - 1, texts.pages[page - 1])

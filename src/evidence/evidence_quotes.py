@@ -7,6 +7,8 @@ Responsibilities:
   - Undo the line-break hyphenation of a raw text with every other whitespace kept (`join_wraps`), the step stage 2
     normalizes after
   - Find the page where a quote starts and detect a quote that stands on another page than the stated one
+  - Locate every exact occurrence of a quote inside one page text alone, as offsets of that raw text (`locate_quote`),
+    for a consumer that maps a quote onto the page's line boxes (evidence_figures)
 
 Design principles:
   - A false verification is the worst defect: the exact stages count a match only where it neither starts nor ends
@@ -36,6 +38,12 @@ Notes:
     formula glyph pdfium could not map between two letters (a Greek capital in `x` U+FFFE `Y`) reads as a hyphen too, a
     known false reading that stays visible as a normalized match. Any other neighbour (a digit, an underscore,
     punctuation) leaves the match unchanged.
+  Page-local location (`locate_quote`):
+    The raw page text is normalized character by character (a base character with its combining marks composed as one
+    cluster) with the raw start and end of the cluster of every normalized character kept, so an occurrence maps back
+    onto the raw text, its last cluster's combining marks included; it counts only when that raw passage normalizes
+    back to the quote. The line-break hyphens are found in the raw text, not its NFC form, so a decomposed letter before
+    one does not join (a missed match, never a false one).
 
 """
 
@@ -203,6 +211,81 @@ def _fuzzy(quote: str, ranges: Sequence[tuple[str, int]], searched: Sequence[int
         else:
             eligible.append(QuoteCheck("needs_review", found, score, f"similar passage ({score:.0f} %)"))
     return max(eligible or rejected, key=lambda check: check.score)
+
+
+def _mapped(text: str, *, dehyphenate: bool) -> tuple[str, list[int], list[int]]:
+    """Return the raw text normalized as `normalize` (after `join_wraps` with `dehyphenate`) and each character's raw cluster's start and end."""
+    joins: dict[int, tuple[int, str]] = {}  # raw start of a line-break hyphen: its raw end and what it becomes
+    if dehyphenate:
+        for match in _LINE_BREAK_HYPHEN.finditer(text):
+            before, after = text[match.start() - 1], text[match.end()]
+            if before.isalpha() and after.islower():
+                joins[match.start()] = (match.end(), "")
+            elif match[0][0] == "￾" and before.isalpha() and after.isalpha():
+                joins[match.start()] = (match.end(), "-")
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    index, space = 0, False
+    while index < len(text):
+        if index in joins:
+            end, piece = joins[index]
+        elif text[index].isspace():
+            space, index = bool(chars), index + 1
+            continue
+        else:
+            end = index + 1
+            while end < len(text) and unicodedata.combining(text[end]):
+                end += 1
+            piece = unicodedata.normalize("NFC", text[index:end]).translate(_TRANSLATION)
+        if piece:
+            if space:
+                chars.append(" ")
+                starts.append(index)
+                ends.append(index)
+            space = False
+            chars.extend(piece)
+            starts.extend([index] * len(piece))
+            ends.extend([end] * len(piece))
+        index = end
+    return "".join(chars), starts, ends
+
+
+def locate_quote(quote: str, text: str, *, minimum: int = MIN_QUOTE_CHARS) -> tuple[tuple[QuoteStatus, int, int], ...]:
+    """Return every bounded exact occurrence of a quote inside one page text alone, with its raw offsets.
+
+    Parameters
+    ----------
+    quote : str
+        Quote as stated by the agent.
+    text : str
+        One raw page text; no next page is joined, so an occurrence that runs over a page break is not found.
+    minimum : int
+        The letters and digits a quote needs at least, as for `verify_quote`.
+
+    Returns
+    -------
+    tuple[tuple[QuoteStatus, int, int], ...]
+        One (status, start, end) per occurrence in order of its start, `text[start:end]` being the raw passage:
+        `verified` for an exact match of the normalized texts, `verified_normalized` for one only once line-break
+        hyphenation is undone (module notes); empty for a quote shorter than `minimum` or without an occurrence.
+
+    """
+    normalized = normalize(quote)
+    if sum(char.isalnum() for char in normalized) < max(minimum, 1):
+        return ()
+    found: dict[int, tuple[QuoteStatus, int, int]] = {}
+    stages: tuple[tuple[QuoteStatus, str, bool], ...] = (("verified", normalized, False), ("verified_normalized", _dehyphenate(quote), True))
+    for status, needle, dehyphenate in stages:
+        mapped, starts, ends = _mapped(text, dehyphenate=dehyphenate)
+        start = mapped.find(needle)
+        while start >= 0:
+            raw = (starts[start], ends[start + len(needle) - 1])
+            passage = (_dehyphenate if dehyphenate else normalize)(text[raw[0] : raw[1]])  # the raw passage must read as the quote
+            if _bounded(mapped, start, start + len(needle), needle) and passage == needle:
+                found.setdefault(raw[0], (status, *raw))
+            start = mapped.find(needle, start + 1)
+    return tuple(found[start] for start in sorted(found))
 
 
 def verify_quote(quote: str, pages: Sequence[str], page: int | None, *, minimum: int = MIN_QUOTE_CHARS) -> QuoteCheck:
