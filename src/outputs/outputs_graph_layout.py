@@ -1,0 +1,418 @@
+"""Overview geometry of the literature-network page, computed at build time (docs/PLAN.md section 4.7).
+
+Responsibilities:
+  - Turn the projection of a project into the layout input (`get_layout_graph`): disc radii by node kind, label boxes
+    from fixed text metrics, the layout edges with their type weights and the clusters that hold nodes, the Unassigned
+    region under its layout key
+  - Run the existing two-stage layout and bundling and publish rounded node positions with their label lines and
+    boxes, the cluster regions with their keys, straight within-cluster paths and bundled cross-cluster routes
+    (`compute_overview`)
+  - Add one band per unordered cluster pair (its two cluster keys, its directed member pairs, its record counts by
+    edge type and a trunk between the two region ports) and one caption per region, whose box keeps clear of every
+    node, label, other caption and other region
+  - Bound the whole geometry and hash it; serialise it as canonical JSON (`to_json`)
+
+Design principles:
+  - Fail closed: a drawn pair without a route raises instead of publishing; caption placement always ends in a clear
+    slot (module notes) and would otherwise raise naming the cluster key
+  - The layout keeps string cluster keys: the Unassigned region (cluster key None) enters it under one layout key, the
+    largest string cluster key of the projection with `~` appended, which sorts after every authored key and so equals
+    none of them; every published region and band carries None for it, never that key
+  - Canonical: the layout input is sorted by id; regions, bands and caption placement follow the canonical cluster
+    order (authored keys sorted as strings, the Unassigned region after them), which is the layout's own sorted key
+    order; the hash is taken from the exact canonical JSON that `to_json` publishes, so shuffled unordered inputs give
+    the same bytes; the only random source is the layout's own seed
+  - Paint contract: the text metrics that size the boxes are published with the geometry and no font is pinned;
+    every published line has a width budget derived from its box, and the painter never paints a line wider than its
+    budget (`TextMetrics`); every text box includes the halo and is rounded outwards
+  - An empty projection gives the empty geometry without invoking the solver
+
+This module does NOT:
+  - Load a project, render the page or decide which labels a zoom level hides
+  - Summarise a large project (no summary mode)
+
+Notes:
+  Text blocks: line i of a block with box (x0, y0, x1, y1) occupies the band from y0 + halo + i * line_height to one
+  line height lower; a node label starts at x0 + halo, a caption is centred on (x0 + x1) / 2. A label's first line is
+  centred on its node. Lines hold at most `max_chars` characters (a longer word is broken), a block at most `max_lines`
+  lines, the last one ending in an ellipsis when text was cut; the ellipsis is one character of that line. Every line
+  of a block has the width budget x1 - x0 - 2 * halo, at least its character count times `char_width`.
+  Captions: the font size grows with the larger side of the map so that a caption stays readable at fit; slots lie
+  outside the region ellipse at fixed angles and distances, sorted by a preference for the side facing away from the
+  map centre and upwards, and the first clear slot wins. When none is clear, a fallback tries the same angles at every
+  whole step out to the first ring beyond all blocked boxes and regions, which is therefore always clear; it ranks a
+  slot whose centre is nearer to another region after the others instead of excluding it, and the caption stays in the
+  record of its own region.
+
+"""
+
+import dataclasses
+import hashlib
+import json
+import math
+from collections import Counter, defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from src import layout
+
+from . import outputs_graph_data as graph_data
+
+Box = tuple[float, float, float, float]  # x0, y0, x1, y1
+SEPARATOR = layout.graph.PATH_SEPARATOR  # joins the source and target id of a path key (node ids never hold it)
+ELLIPSIS = "…"
+LABEL_GAP = 2.0  # between a node's hit radius and its label box
+# Disc radius and hit radius per node kind; the method hierarchy is drawn larger towards its root.
+NODE_RADII: Mapping[graph_data.NodeKind, tuple[float, float]] = {
+    "work": (6.0, 10.0),
+    "resource": (6.0, 10.0),
+    "block": (8.5, 11.0),
+    "group": (11.0, 13.0),
+    "question": (13.0, 15.0),
+}
+CAPTION_MIN_FONT = 15.0
+CAPTION_FONT_FRACTION = 0.01  # caption font size over the larger side of the node and region bounds
+CAPTION_LINE, CAPTION_CHAR, CAPTION_HALO, CAPTION_GAP = 1.12, 0.6, 0.125, 0.25  # per caption font size
+CAPTION_MAX_CHARS, CAPTION_MAX_LINES = 22, 3
+CAPTION_ANGLES = 24  # slot directions around a region
+CAPTION_STEPS = (0, 1, 2, 3, 5, 8, 13)  # slot distances beyond the ellipse, in caption heights
+CAPTION_STEP_COST = 0.45  # preference cost of one step outwards (an angle costs at most pi)
+CAPTION_UP, CAPTION_OUT = 0.3, 0.7  # preference weights of the angle to the top and to the outward direction
+_SCALE = 10**layout.bundling.COORDINATE_DECIMALS
+_ROUTE_POINTS = 2  # fewest points of a drawn route
+_UNASSIGNED_SUFFIX = "~"  # appended to the largest string cluster key to name the Unassigned region in the layout input
+
+
+@dataclass(frozen=True, slots=True)
+class TextMetrics:
+    """Fixed metrics of a text block, published with the geometry for the painter.
+
+    `char_width` is the width budgeted per character when a box is sized, not a bound on painted glyphs. Paint contract:
+    every line of a block has the width budget x1 - x0 - 2 * halo of the block's published box (x0, y0, x1, y1); the
+    painter measures each painted line and compresses one that is wider to its budget (SVG `textLength` with
+    `lengthAdjust`, only on overflow), so it never paints a line wider than its budget. The ellipsis that ends a cut
+    block is part of its line and counts within that line's budget.
+    """
+
+    font_size: float
+    line_height: float
+    char_width: float
+    halo: float
+    max_chars: int
+    max_lines: int
+
+
+LABEL_METRICS = TextMetrics(font_size=11.0, line_height=13.0, char_width=6.6, halo=4.5, max_chars=24, max_lines=4)
+
+
+@dataclass(frozen=True, slots=True)
+class NodeGeometry:
+    """Centre, disc and hit radius of a node with its label lines and box (None without label text)."""
+
+    x: float
+    y: float
+    radius: float
+    hit_radius: float
+    lines: tuple[str, ...]
+    box: Box | None
+
+
+@dataclass(frozen=True, slots=True)
+class Region:
+    """Ellipse of a cluster (key None: the Unassigned region) with its caption lines and box (None for an empty caption)."""
+
+    cluster: str | None
+    x: float
+    y: float
+    rx: float
+    ry: float
+    lines: tuple[str, ...]
+    box: Box | None
+
+
+@dataclass(frozen=True, slots=True)
+class Band:
+    """Aggregate of the drawn pairs between two clusters: their keys in canonical order, trunk, directed member pairs and record counts by type."""
+
+    clusters: tuple[str | None, str | None]
+    path: layout.bundling.Path
+    pairs: tuple[str, ...]
+    types: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewGeometry:
+    """The published overview geometry.
+
+    `bounds` encloses the hit discs, label boxes, region ellipses and caption boxes (None for an empty projection);
+    `regions` holds one region per cluster that holds nodes and `bands` one band per unordered cluster pair, both in
+    canonical cluster order (module design principles).
+    """
+
+    label_metrics: TextMetrics
+    caption_metrics: TextMetrics
+    bounds: Box | None
+    nodes: Mapping[str, NodeGeometry]
+    regions: tuple[Region, ...]
+    paths: Mapping[str, layout.bundling.Path]
+    bands: tuple[Band, ...]
+
+    @property
+    def sha256(self) -> str:
+        """Hex digest of the canonical JSON of all fields as they are now, the hash that `to_json` publishes."""
+        return _digest(dataclasses.asdict(self))
+
+
+def _wrap(text: str, metrics: TextMetrics) -> tuple[str, ...]:
+    """Break the text into lines of whole words (a longer word in pieces) and cut it after `max_lines` lines.
+
+    A cut ends the last line in the ellipsis, which replaces the last character of a full line: the ellipsis counts as
+    one of the line's at most `max_chars` characters and so within the line's width budget.
+    """
+    lines: list[str] = []
+    for word in text.split():
+        for start in range(0, len(word), metrics.max_chars):
+            piece = word[start : start + metrics.max_chars]
+            if lines and len(lines[-1]) + 1 + len(piece) <= metrics.max_chars:
+                lines[-1] += f" {piece}"
+            else:
+                lines.append(piece)
+    if len(lines) > metrics.max_lines:
+        lines = lines[: metrics.max_lines]
+        lines[-1] = lines[-1][: metrics.max_chars - 1] + ELLIPSIS
+    return tuple(lines)
+
+
+def _size(lines: tuple[str, ...], metrics: TextMetrics) -> tuple[float, float]:
+    """Width and height of the text block including the halo; (0, 0) without lines."""
+    if not lines:
+        return 0.0, 0.0
+    halo = 2 * metrics.halo
+    return max(map(len, lines)) * metrics.char_width + halo, len(lines) * metrics.line_height + halo
+
+
+def _outward(box: np.ndarray) -> Box:
+    """Round a box outwards to the published coordinate decimals."""
+    x0, y0, x1, y1 = (float(value) * _SCALE for value in box)
+    return (math.floor(x0) / _SCALE + 0.0, math.floor(y0) / _SCALE + 0.0, math.ceil(x1) / _SCALE + 0.0, math.ceil(y1) / _SCALE + 0.0)
+
+
+def _caption_metrics(extent: float) -> TextMetrics:
+    font = round(max(CAPTION_MIN_FONT, CAPTION_FONT_FRACTION * extent), 1)
+    line, char, halo = (round(factor * font, 2) for factor in (CAPTION_LINE, CAPTION_CHAR, CAPTION_HALO))
+    return TextMetrics(font, line, char, halo, CAPTION_MAX_CHARS, CAPTION_MAX_LINES)
+
+
+def _overlaps(boxes: np.ndarray, others: np.ndarray) -> np.ndarray:
+    """Per row of boxes (C x 4): whether it overlaps any of the others (M x 4) with positive area."""
+    a, b = boxes[:, None, :], others[None, :, :]
+    return ((a[..., 0] < b[..., 2]) & (b[..., 0] < a[..., 2]) & (a[..., 1] < b[..., 3]) & (b[..., 1] < a[..., 3])).any(1)
+
+
+def _ellipse_distance(boxes: np.ndarray, ellipses: np.ndarray) -> np.ndarray:
+    """Normalised distance (C x K) from every ellipse centre to the nearest point of every box; < 1 means they meet.
+
+    Scaling both axes by the semi-axes keeps a box axis-aligned, so clamping the centre into the box is exact.
+    """
+    cx, cy, rx, ry = (ellipses[None, :, k] for k in range(4))
+    nearest_x = np.clip(cx, boxes[:, None, 0], boxes[:, None, 2])
+    nearest_y = np.clip(cy, boxes[:, None, 1], boxes[:, None, 3])
+    return np.hypot((nearest_x - cx) / rx, (nearest_y - cy) / ry)
+
+
+def _caption(index: int, ellipses: np.ndarray, size: tuple[float, float], gap: float, blocked: np.ndarray) -> np.ndarray | None:
+    """Box of the first clear caption slot of region `index` (module notes); None only if even the last ring is not.
+
+    A slot is clear when its box, grown by the gap, meets no blocked box and no other region. A preferred slot must
+    also have its centre nearer (in normalised ellipse distance) to its own region than to any other; a fallback slot
+    whose centre is not is only ranked after those whose centre is.
+    """
+    width, height = size
+    cx, cy, rx, ry = ellipses[index]
+    away = ellipses[index, :2] - ellipses[:, :2].mean(0)
+    out = math.atan2(away[1], away[0]) if len(ellipses) > 1 and math.hypot(*away) > 1 else -math.pi / 2
+    angle = (np.arange(CAPTION_ANGLES) * (2 * math.pi / CAPTION_ANGLES))[:, None]
+    nx, ny = np.cos(angle) / rx, np.sin(angle) / ry
+    norm = np.hypot(nx, ny)
+    nx, ny = nx / norm, ny / norm
+
+    def turn(target: float) -> np.ndarray:
+        return np.abs(np.arctan2(np.sin(angle - target), np.cos(angle - target)))
+
+    grow, others = np.array([-gap, -gap, gap, gap]), np.delete(ellipses, index, 0)
+    extent = np.vstack([blocked, np.hstack([ellipses[:, :2] - ellipses[:, 2:], ellipses[:, :2] + ellipses[:, 2:]])])
+    # Along its outward normal, every slot box of ring `last` (grown by the gap) starts farther from its boundary point
+    # than the diagonal of the extent of all blocked boxes and regions, so it meets none of them: the fallback ends there.
+    last = int((math.hypot(*(extent[:, 2:].max(0) - extent[:, :2].min(0))) + gap) // (height + gap)) + 1
+    for steps, fallback in ((np.array(CAPTION_STEPS), False), (np.arange(last + 1), True)):
+        reach = np.abs(nx) * width / 2 + np.abs(ny) * height / 2 + gap + steps[None, :] * (height + gap)
+        mx, my = (cx + rx * np.cos(angle) + nx * reach).ravel(), (cy + ry * np.sin(angle) + ny * reach).ravel()
+        preference = (CAPTION_UP * turn(-math.pi / 2) + CAPTION_OUT * turn(out) + CAPTION_STEP_COST * steps[None, :]).ravel()
+        boxes = np.stack([mx - width / 2, my - height / 2, mx + width / 2, my + height / 2], 1)
+        clash = _overlaps(boxes + grow, blocked) | (_ellipse_distance(boxes + grow, others) < 1).any(1)
+        centres = np.stack([mx, my, mx, my], 1)
+        own = _ellipse_distance(centres, ellipses[index : index + 1])[:, 0]
+        foreign = (_ellipse_distance(centres, others) < own[:, None]).any(1)
+        if not fallback:
+            clash |= foreign
+        order = np.lexsort((np.arange(len(preference)), preference, foreign))
+        clear = order[~clash[order]]
+        if len(clear):
+            return boxes[clear[0]]
+    return None
+
+
+def _bands(graph: layout.graph.LayoutGraph, regions: Mapping[str, layout.result.MapRegion], published: Mapping[str, str | None]) -> tuple[Band, ...]:
+    """One band per unordered cluster pair joined by at least one edge record, with the published keys of its layout keys.
+
+    Sorted by the pair of layout keys, which is the canonical order: the Unassigned region's layout key sorts last.
+    """
+    cluster_of = {node.id: node.cluster for node in graph.nodes}
+    pairs: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+    types: defaultdict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    for edge in graph.edges:
+        a, b = cluster_of[edge.source], cluster_of[edge.target]
+        if a != b:
+            key = (min(a, b), max(a, b))
+            pairs[key].add(f"{edge.source}{SEPARATOR}{edge.target}")
+            types[key][edge.type] += 1
+    ellipse = {key: np.array([region.x, region.y, region.rx, region.ry]) for key, region in regions.items()}
+    round_ = layout.bundling.round_coordinate
+    bands: list[Band] = []
+    for a, b in sorted(pairs):
+        trunk = [layout.bundling.get_port(ellipse[a], ellipse[b]), layout.bundling.get_port(ellipse[b], ellipse[a])]
+        path = tuple((round_(x), round_(y)) for x, y in trunk)
+        bands.append(Band((published[a], published[b]), path, tuple(sorted(pairs[a, b])), dict(sorted(types[a, b].items()))))
+    return tuple(bands)
+
+
+def _canonical(document: Mapping[str, Any]) -> str:
+    return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _digest(document: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_canonical(document).encode()).hexdigest()
+
+
+def _unassigned_key(graph: graph_data.GraphData) -> str:
+    """Return the layout key of the Unassigned region: the largest string cluster key of the projection with the suffix.
+
+    As a proper extension it is greater than that key and so than every string key, listed or on a node: it sorts after
+    all of them and equals none.
+    """
+    keys = [cluster.key for cluster in graph.clusters] + [node.cluster for node in graph.nodes]
+    return max((key for key in keys if key is not None), default="") + _UNASSIGNED_SUFFIX
+
+
+def get_layout_graph(graph: graph_data.GraphData) -> layout.graph.LayoutGraph:
+    """Return the validated layout input of a non-empty projection.
+
+    The Unassigned region (cluster key None) takes its layout key, which sorts after every authored key (module design
+    principles).
+
+    Raises
+    ------
+    ValueError
+        If the layout input violates its contract (no node, a node id holding the separator, a node in a cluster the
+        projection does not list, an edge type without weight).
+
+    """
+    unassigned = _unassigned_key(graph)
+
+    def layout_key(key: str | None) -> str:
+        return unassigned if key is None else key
+
+    labels = {layout_key(cluster.key): cluster.label for cluster in graph.clusters}
+    nodes = []
+    for node in graph.nodes:
+        radius, hit_radius = NODE_RADII[node.kind]
+        width, height = _size(_wrap(node.label, LABEL_METRICS), LABEL_METRICS)
+        sizes = {"radius": radius, "hit_radius": hit_radius, "label_width": width, "label_height": height}
+        nodes.append({"id": node.id, "cluster": layout_key(node.cluster), "hierarchy": node.hierarchy} | sizes)
+    used = sorted({layout_key(node.cluster) for node in graph.nodes} & set(labels))
+    return layout.graph.parse_graph(
+        {
+            "clusters": {key: {"label": labels[key]} for key in used},
+            "edge_type_weights": dict(graph.edge_type_weights),
+            "label_offset": {"dx": LABEL_GAP, "dy": -(LABEL_METRICS.halo + LABEL_METRICS.line_height / 2)},
+            "nodes": nodes,
+            "edges": [{"source": edge.source, "target": edge.target, "type": edge.type} for edge in graph.edges],
+        }
+    )
+
+
+def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
+    """Compute the overview geometry of a projection.
+
+    Parameters
+    ----------
+    graph : GraphData
+        The projection of a project (`outputs_graph_data.project_graph`); only nodes, edges, clusters and the edge-type
+        weights are read.
+
+    Returns
+    -------
+    OverviewGeometry
+        Nodes, regions with their cluster keys and captions, paths of all drawn pairs, bands, bounds and the hash over
+        all of them; the empty geometry for a projection without nodes.
+
+    Raises
+    ------
+    ValueError
+        The layout input violates its contract (`get_layout_graph`).
+    RuntimeError
+        The layout failed, a drawn pair has no route, or a region has no clear caption slot (ruled out for a finite
+        layout by the outermost caption ring).
+
+    """
+    if not graph.nodes:
+        return OverviewGeometry(LABEL_METRICS, _caption_metrics(0.0), None, {}, (), {}, ())
+    lgraph, unassigned = get_layout_graph(graph), _unassigned_key(graph)
+    mapped = layout.result.compute_map_layout(lgraph)
+    keys = [f"{source}{SEPARATOR}{target}" for source, target in layout.graph.get_drawn_pairs(lgraph)]
+    missing = [key for key in keys if len(mapped.paths.get(key, ())) < _ROUTE_POINTS]
+    if missing:
+        msg = f"{len(missing)} drawn pairs have no route, first: {missing[0]}"
+        raise RuntimeError(msg)
+    positions = np.array([mapped.positions[node.id] for node in lgraph.nodes], dtype=np.float64)
+    hit = np.array([node.hit_radius for node in lgraph.nodes], dtype=np.float64)[:, None]
+    labels = layout.graph.get_label_boxes(lgraph, positions)
+    ellipses = np.array([[region.x, region.y, region.rx, region.ry] for region in mapped.regions.values()], dtype=np.float64)
+    blocked = np.vstack([np.hstack([positions - hit, positions + hit]), labels])
+    extent = np.vstack([blocked, np.hstack([ellipses[:, :2] - ellipses[:, 2:], ellipses[:, :2] + ellipses[:, 2:]])])
+    lo, hi = extent[:, :2].min(0), extent[:, 2:].max(0)
+    metrics = _caption_metrics(float((hi - lo).max()))
+    published = {key: None if key == unassigned else key for key in mapped.regions}  # the Unassigned region back to None
+    regions: list[Region] = []
+    for index, key in enumerate(mapped.regions):  # sorted layout keys: the canonical order and the row order of the ellipses
+        region, lines = mapped.regions[key], _wrap(lgraph.clusters[key], metrics)
+        box = None
+        if lines:
+            found = _caption(index, ellipses, _size(lines, metrics), CAPTION_GAP * metrics.font_size, blocked)
+            if found is None:
+                msg = f"no caption slot of region {published[key]!r} is clear of nodes, labels, captions and other regions"
+                raise RuntimeError(msg)
+            blocked = np.vstack([blocked, found])
+            extent = np.vstack([extent, found])
+            box = _outward(found)
+        regions.append(Region(published[key], region.x, region.y, region.rx, region.ry, lines, box))
+    texts = {node.id: _wrap(node.label, LABEL_METRICS) for node in graph.nodes}
+    nodes = {
+        node.id: NodeGeometry(*mapped.positions[node.id], node.radius, node.hit_radius, texts[node.id], _outward(label) if texts[node.id] else None)
+        for node, label in zip(lgraph.nodes, labels, strict=True)
+    }
+    bounds = _outward(np.concatenate([extent[:, :2].min(0), extent[:, 2:].max(0)]))
+    return OverviewGeometry(LABEL_METRICS, metrics, bounds, nodes, tuple(regions), dict(mapped.paths), _bands(lgraph, mapped.regions, published))
+
+
+def to_json(geometry: OverviewGeometry) -> str:
+    """Return the geometry as canonical JSON (sorted keys, no spaces, UTF-8 text), its hash under `sha256`.
+
+    The hash is taken from the exact document written next to it, so it stays true to the bytes even if a caller
+    changed a published mapping after the build.
+    """
+    document = dataclasses.asdict(geometry)
+    return _canonical(document | {"sha256": _digest(document)})

@@ -3,8 +3,11 @@
 Responsibilities:
   - Check that a filed PDF gives the binding of its page texts and that a work without PDF record, without sha256, with a
     missing file or with a sha256 mismatch has no binding but its reason, and that a missing cache folder is refused
-  - Check that a work's own item takes its own binding, a resource's `described_by` the binding of the work it names and
-    a resource's `work_links[<id>]` the binding of that link's work
+  - Check that a read without extraction serves the cache alone and never writes it, also when an entry vanishes after
+    any lookup of the caller
+  - Check that a work's own item takes its own binding, a resource's `described_by` the binding of the work it names,
+    a resource's `work_links[<id>]` the binding of that link's work and its `product.setup` the binding of the work
+    whose PDF its locator cites
 
 Design principles:
   - One small PDF built in the test and written once per module; records are built in memory
@@ -99,6 +102,33 @@ def test_only_a_filed_pdf_that_matches_its_record_gives_a_binding(folder: Path) 
     assert f"has sha256 {sha256}, the record names {'0' * 64}" in unbound[DELTA]
 
 
+def test_a_read_without_extraction_leaves_the_cache_unchanged(folder: Path, tmp_path: Path) -> None:
+    pdf = folder / "project" / "pdfs" / f"{ALPHA}.pdf"
+    project = _project([_work(ALPHA, {"name": f"{ALPHA}.pdf", "sha256": hashlib.sha256(pdf.read_bytes()).hexdigest()})])
+    bindings, unbound = rule.current_bindings(folder / "project", project, tmp_path, extract=False)
+    assert (dict(bindings), dict(unbound)) == ({}, {ALPHA: f"no cached page texts of PDF {ALPHA}.pdf"})
+    assert not any(tmp_path.iterdir())
+    extracted, _ = rule.current_bindings(folder / "project", project, tmp_path)
+    assert rule.current_bindings(folder / "project", project, tmp_path, extract=False)[0] == extracted
+
+
+def test_a_read_without_extraction_never_extracts_an_entry_that_vanished(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = folder / "project" / "pdfs" / f"{ALPHA}.pdf"
+    project = _project([_work(ALPHA, {"name": f"{ALPHA}.pdf", "sha256": hashlib.sha256(pdf.read_bytes()).hexdigest()})])
+    rule.current_bindings(folder / "project", project, tmp_path)  # the entry exists before the read
+    read = rule.inputs.pdf_pages
+
+    def vanishing(*args: object, **kwargs: object) -> tuple[str, text.PageTexts]:
+        for entry in tmp_path.iterdir():  # removed after any lookup of the caller, before the load
+            entry.unlink()
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(rule.inputs, "pdf_pages", vanishing)
+    bindings, unbound = rule.current_bindings(folder / "project", project, tmp_path, extract=False)
+    assert (dict(bindings), dict(unbound)) == ({}, {ALPHA: f"no cached page texts of PDF {ALPHA}.pdf"})
+    assert not any(tmp_path.iterdir())
+
+
 def test_a_missing_cache_folder_is_refused(folder: Path) -> None:
     with pytest.raises(FileNotFoundError, match="cache folder"):
         rule.current_bindings(folder / "project", _project([]), folder / "absent")
@@ -118,13 +148,16 @@ def test_a_work_item_takes_its_own_binding() -> None:
 
 
 @pytest.mark.parametrize(("described", "linked", "expected"), [(ALPHA, BETA, True), (BETA, ALPHA, False)])
-def test_a_resource_item_takes_the_binding_of_the_work_it_names(described: str, linked: str, *, expected: bool) -> None:
-    """`described_by` names Alpha and the work link Beta; their checks use the bindings of `described` and `linked`."""
+def test_a_resource_item_takes_the_binding_of_the_work_it_names_or_cites(described: str, linked: str, *, expected: bool) -> None:
+    """`described_by` names Alpha, the work link Beta and the setup cites Beta's PDF; their checks use the bindings of `described` and `linked`."""
     data = {"key": "demo", "kind": "dataset", "name": "Demo", "description": "d"}
     data |= {"described_by": {"work": ALPHA, "reason": "describes", "locator": _VERIFIED}}
     data |= {"work_links": [{"id": "l1", "work": BETA, "role": "uses", "reason": "uses", "locator": _VERIFIED}]}
+    setup = {"text": "rig", "locator": _VERIFIED | {"source": {"artifact": "pdf", "ref": f"{BETA}.pdf"}}}
+    data |= {"product": {"category": "c", "configuration": "c", "model": "m", "price": {"text": "1"}, "setup": setup}}
     resource = schema.Resource.model_validate(data)
-    found = [_check(resource, "described_by", BINDINGS[described]), _check(resource, "work_links[l1]", BINDINGS[linked])]
-    resource = resource.model_copy(update={"checks": found})
-    assert rule.checked(BINDINGS, resource, "described_by") is expected
-    assert rule.checked(BINDINGS, resource, "work_links[l1]") is expected
+    paths = {"described_by": described, "work_links[l1]": linked, "product.setup": linked}
+    resource = resource.model_copy(update={"checks": [_check(resource, path, BINDINGS[key]) for path, key in paths.items()]})
+    works = {key: _work(key, {"name": f"{key}.pdf"}) for key in (ALPHA, BETA)}
+    assert rule.cited_work(resource, "product.setup", works) == BETA
+    assert [rule.checked(BINDINGS, resource, path, works=works) for path in paths] == [expected] * len(paths)

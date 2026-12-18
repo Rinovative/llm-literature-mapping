@@ -2,9 +2,9 @@
 
 Responsibilities:
   - Compute the current evidence binding of every work from the page texts of its filed PDF, and why a work has none
-    (`current_bindings`)
+    (`current_bindings`), also from the cache alone without extracting a PDF (`extract=False`)
   - Decide whether an item of a work or resource is checked against the current binding of the work it cites
-    (`checked`), the one rule by which an output shows a text unmarked (D2)
+    (`cited_work`, `checked`), the one rule by which an output shows a text unmarked (D2)
   - Decide whether a work's bibliography is checked and name why not (`bibliography_problem`, `bibliography_problems`),
     the one rule by which an output shows a work's title unmarked and lists it in its build summary, and how it is
     verified (`bibliography_state`: by agent on the page images, by code on the page texts, or not), the three states an
@@ -17,7 +17,10 @@ Design principles:
     refuses or a PDF that PDFium cannot read has no binding, so its items count as not checked; that one read names
     the concrete reason, which the build summaries show; a missing cache folder is refused
   - The cited work of an item: a work's own items its own key, a resource's `described_by` the work it names, a
-    resource's `work_links[<id>]` that link's work; any other resource item has no binding
+    resource's `work_links[<id>]` that link's work, a resource's `product.setup` the work whose declared PDF its
+    locator cites (`project_checks.cites_pdf`, the rule of the review's manifest); any other resource item has no binding
+  - A read without extraction (`extract=False`) is read-only down to the page-text loader, which serves the cache entry
+    alone and refuses a PDF without one, so no lookup ahead of it can be overtaken by a removed entry
   - The bibliography is one status: a bibliographic field of a work (`project_schema.BIBLIOGRAPHIC_PATHS`) counts as
     checked only while all four are checked against the work's current binding on one evidence
     (`project_checks.bibliography_basis`)
@@ -41,9 +44,13 @@ from src.project import project_store as store
 
 AGENT_MARKERS: Mapping[str, str] = MappingProxyType({"de": " [vom Agenten geprüft]", "en": " [verified by agent]"})  # after a title verified by agent
 _WORK_LINK = "work_links["
+_SETUP = "product.setup"
+_NO_WORKS: Mapping[str, schema.Work] = MappingProxyType({})
 
 
-def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> tuple[Mapping[str, schema.EvidenceBinding], Mapping[str, str]]:
+def current_bindings(
+    project_dir: Path, project: store.Project, cache: Path, *, extract: bool = True
+) -> tuple[Mapping[str, schema.EvidenceBinding], Mapping[str, str]]:
     """Return the current binding of each work whose filed PDF reads, and why each other work has none, by work key.
 
     Parameters
@@ -54,13 +61,17 @@ def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> 
         The project loaded from that folder.
     cache : Path
         Existing page-text cache folder.
+    extract : bool
+        Whether a PDF without cached page texts is extracted and its texts published in the cache; False reads the cache
+        only and gives such a work no binding, so its items count as not checked.
 
     Returns
     -------
     tuple[Mapping[str, schema.EvidenceBinding], Mapping[str, str]]
         Work key to the binding of its PDF's page texts, and work key to the reason of each work without one: no PDF
-        declared, a PDF record without sha256, the refusal of `extraction_inputs.pdf_pages` (a missing file, a sha256
-        mismatch, a refused cache file) or a PDF that PDFium cannot read.
+        declared, a PDF record without sha256, no cached page texts (with `extract` False), the refusal of
+        `extraction_inputs.pdf_pages` (a missing file, a sha256 mismatch, a refused cache file) or a PDF that PDFium
+        cannot read.
 
     Raises
     ------
@@ -78,8 +89,8 @@ def current_bindings(project_dir: Path, project: store.Project, cache: Path) -> 
             unbound[key] = "no PDF declared" if pdf is None else f"the record of PDF {pdf.name} has no sha256"
             continue
         try:
-            _, texts = inputs.pdf_pages(project_dir, work, cache)
-        except (FileNotFoundError, ValueError) as error:  # a missing file, a sha256 mismatch or a refused cache file: not checked
+            _, texts = inputs.pdf_pages(project_dir, work, cache, extract=extract)
+        except (FileNotFoundError, ValueError) as error:  # a missing file or cache entry, a sha256 mismatch or a refused cache file: not checked
             unbound[key] = str(error)
             continue
         except pdfium.PdfiumError as error:  # PDFium cannot read the PDF: no page texts, not checked
@@ -119,10 +130,41 @@ def bibliography_problems(bindings: Mapping[str, schema.EvidenceBinding], unboun
     return MappingProxyType({key: problem for key, problem in problems if problem is not None})
 
 
-def checked(bindings: Mapping[str, schema.EvidenceBinding], owner: schema.Work | schema.Resource, path: str) -> bool:
-    """Return whether the item at the path is checked against the current binding of the work it cites.
+def cited_work(owner: schema.Work | schema.Resource, path: str, works: Mapping[str, schema.Work]) -> str | None:
+    """Return the key of the work whose PDF the item at the path cites, None for a resource item that cites none.
 
-    A bibliographic field of a work counts as checked only while all four are (`bibliography_problem`).
+    A resource's `product.setup` cites the first of the works, in their order, whose declared PDF its locator cites
+    (`project_checks.cites_pdf`, the rule of the review's manifest); a catalogue setup cites none.
+
+    Raises
+    ------
+    LookupError
+        If a `work_links[<id>]` path names no link of the resource.
+
+    """
+    if isinstance(owner, schema.Work):
+        return owner.key
+    if path == "described_by" and owner.described_by is not None:
+        return owner.described_by.work
+    if path.startswith(_WORK_LINK) and isinstance(link := schema.resolve_field(owner, path), schema.ResourceWorkLink):
+        return link.work
+    if path == _SETUP and owner.product is not None and (setup := owner.product.setup) is not None:
+        return next((key for key, work in works.items() if checks.cites_pdf(setup.locator, work)), None)
+    return None
+
+
+def checked(
+    bindings: Mapping[str, schema.EvidenceBinding],
+    owner: schema.Work | schema.Resource,
+    path: str,
+    *,
+    works: Mapping[str, schema.Work] = _NO_WORKS,
+) -> bool:
+    """Return whether the item at the path is checked against the current binding of the work it cites (`cited_work`).
+
+    A bibliographic field of a work counts as checked only while all four are (`bibliography_problem`). `works` are the
+    project's works, among which a resource's `product.setup` finds the work it cites; without them a setup counts as
+    not checked (the outputs that show no setup pass none).
 
     Raises
     ------
@@ -132,11 +174,5 @@ def checked(bindings: Mapping[str, schema.EvidenceBinding], owner: schema.Work |
     """
     if isinstance(owner, schema.Work) and path in schema.BIBLIOGRAPHIC_PATHS:
         return bibliography_problem(bindings, owner) is None
-    work: str | None = None
-    if isinstance(owner, schema.Work):
-        work = owner.key
-    elif path == "described_by" and owner.described_by is not None:
-        work = owner.described_by.work
-    elif path.startswith(_WORK_LINK) and isinstance(link := schema.resolve_field(owner, path), schema.ResourceWorkLink):
-        work = link.work
+    work = cited_work(owner, path, works)
     return checks.is_checked(owner, path, bindings.get(work) if work is not None else None)

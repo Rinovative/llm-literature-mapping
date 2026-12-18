@@ -33,8 +33,8 @@ def round_coordinate(value: float) -> float:
     return round(float(value), COORDINATE_DECIMALS) + 0.0
 
 
-def _port(own: inputs.FloatArray, other: inputs.FloatArray) -> inputs.FloatArray:
-    """Point on the boundary of region `own` in the direction of the centre of region `other`."""
+def get_port(own: inputs.FloatArray, other: inputs.FloatArray) -> inputs.FloatArray:
+    """Return the point on the boundary of region `own` (cx, cy, rx, ry) in the direction of the centre of region `other`."""
     centre = own[:2]
     direction = other[:2] - centre
     norm = float(np.hypot(direction[0], direction[1]))
@@ -98,7 +98,7 @@ def compute_bundled_paths(graph: inputs.LayoutGraph, positions: inputs.FloatArra
             points = np.vstack([positions[i], positions[j]])
         else:
             region_i, region_j = regions[cluster_of[i]], regions[cluster_of[j]]
-            control = np.vstack([positions[i], _port(region_i, region_j), _port(region_j, region_i), positions[j]])
+            control = np.vstack([positions[i], get_port(region_i, region_j), get_port(region_j, region_i), positions[j]])
             line = control[0] + (control[-1] - control[0]) * (np.arange(4)[:, None] / 3)
             points = _basis(BETA * control + (1 - BETA) * line)
         points = _trim_start(_trim_start(points, positions[i], radius[i])[::-1], positions[j], radius[j])[::-1]

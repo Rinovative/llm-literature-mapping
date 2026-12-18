@@ -3,7 +3,8 @@
 Responsibilities:
   - Extract the text of every page of a PDF with pypdfium2 and bind it to the sha256 of the bytes it came from, the
     extractor and the sha256 of the page list (the evidence binding of a review check)
-  - Publish the page texts as `<sha256>.json` in a cache folder and validate every cache file before it is served
+  - Publish the page texts as `<sha256>.json` in a cache folder and validate every cache file before it is served; a
+    read-only load (`extract=False`) serves an entry alone and refuses a PDF without one, never extracting or writing
   - Decide whether the page texts of an entry are usable (`usable_pages`), the one rule its consumers (the recovery, the
     identification's PDF check, the review's scope) apply: no page with text, or a text layer that is garbled, is not
   - Replace a cache entry whose text layer is unusable (blank or garbled) with the page texts evidence_ocr recognises
@@ -235,7 +236,7 @@ def usable_pages(texts: PageTexts) -> tuple[str, ...]:
     return texts.pages if _has_text(texts.pages) and not garbled else ()
 
 
-def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
+def load_page_texts(pdf: Path, cache_dir: Path, *, extract: bool = True) -> PageTexts:
     """Return the page texts of a PDF, served from `<cache_dir>/<sha256>.json` when it exists.
 
     Parameters
@@ -244,6 +245,9 @@ def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
         PDF file.
     cache_dir : Path
         Existing cache folder.
+    extract : bool
+        Whether a PDF without cache entry is extracted and its page texts published in the cache; False serves the
+        entry alone and refuses a PDF without one, so the read never extracts or writes.
 
     Returns
     -------
@@ -253,7 +257,7 @@ def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
     Raises
     ------
     FileNotFoundError
-        If the cache folder does not exist.
+        If the cache folder does not exist, or, with `extract` False, it holds no entry of this PDF.
     ValueError
         If the cache file has another shape or does not record the sha256 of this PDF, a current extractor and the
         sha256 of its own page list, or is an OCR entry without text on any page; it is never rebuilt.
@@ -267,6 +271,9 @@ def load_page_texts(pdf: Path, cache_dir: Path) -> PageTexts:
     cache_file = cache_dir / f"{sha256}.json"
     if cache_file.exists():
         return _validated(cache_file, sha256)
+    if not extract:
+        msg = f"no cached page texts of PDF {pdf.name}"
+        raise FileNotFoundError(msg)
     texts = _extract(data, sha256)
     try:
         files.write_new_text(cache_file, _record(texts))

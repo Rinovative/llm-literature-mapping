@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Refuse task, answer and cache folders that resolve into the project folder (`refuse_inside`)
-  - Return the PDF name and page texts of a work, refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`),
-    and the page layouts of that file for its page texts (`pdf_layouts`)
+  - Return the PDF name and page texts of a work, refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`,
+    also from the cache alone), and the page layouts of that file for its page texts (`pdf_layouts`)
   - Render the page file an agent reads (`render_pages`: `=== page <n> ===` before each page, the text made quotable as the
     notes say)
   - Check a quote against the page texts and build the PDF locator of an accepted check status (`quote_locator`)
@@ -85,13 +85,14 @@ def _pdf_file(project: Path, work: schema.Work) -> tuple[schema.PdfFile, Path]:
     return pdf, path
 
 
-def pdf_pages(project: Path, work: schema.Work, cache: Path) -> tuple[str, evidence.text.PageTexts]:
+def pdf_pages(project: Path, work: schema.Work, cache: Path, *, extract: bool = True) -> tuple[str, evidence.text.PageTexts]:
     """Return the PDF name of the work and its page texts, refusing a missing record or file and a sha256 mismatch.
 
-    The sha256 compared is the one `load_page_texts` computed from the bytes it extracted, so the texts belong to the record.
+    The sha256 compared is the one `load_page_texts` computed from the bytes it extracted, so the texts belong to the record;
+    with `extract` False the texts come from the cache alone and a PDF without entry is refused (`load_page_texts`).
     """
     pdf, path = _pdf_file(project, work)
-    texts = evidence.text.load_page_texts(path, cache)
+    texts = evidence.text.load_page_texts(path, cache, extract=extract)
     if texts.sha256 != pdf.sha256:
         msg = f"work {work.key}: PDF {path} has sha256 {texts.sha256}, the record names {pdf.sha256}"
         raise ValueError(msg)

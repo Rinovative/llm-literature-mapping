@@ -5,6 +5,8 @@ Responsibilities:
   - Compute the digest of an item at a field path together with its evidence binding (`item_digest`)
   - Decide whether an item is quote-required and name its primary locators (`quote_required`, `primary_locators`), the
     one rule of the review's quote destinations
+  - Decide whether a locator cites a work's declared PDF (`cites_pdf`), the one rule by which a resource's
+    `product.setup` belongs to a work, for the review's manifest and the outputs' checked rule
   - Decide whether the review checked an item against a given binding (`is_checked`), the one rule by which the outputs
     show a text unmarked (D2)
   - Name the one evidence all four bibliographic checks of a work are current on (`bibliography_basis`): the page
@@ -184,6 +186,12 @@ def primary_locators(owner: schema.Work | schema.Resource, path: str) -> list[sc
 
     """
     return _destinations(owner, path)[1]
+
+
+def cites_pdf(locator: schema.Locator, work: schema.Work) -> bool:
+    """Return whether the locator cites the work's declared PDF: source artifact `pdf` with the PDF's name as its ref."""
+    pdf = work.metadata.pdf
+    return pdf is not None and locator.source == schema.SourceRef(artifact="pdf", ref=pdf.name)
 
 
 def is_checked(owner: schema.Work | schema.Resource, path: str, binding: schema.EvidenceBinding | None) -> bool:

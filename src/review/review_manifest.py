@@ -159,8 +159,8 @@ def _paths(resource: schema.Resource, work: schema.Work) -> list[tuple[str, mode
     if resource.described_by is not None and resource.described_by.work == work.key:
         paths.append(("described_by", "described_by"))
     paths.extend((f"work_links[{link.id}]", "resource_link") for link in resource.work_links if link.work == work.key)
-    setup, pdf = resource.product.setup if resource.product is not None else None, work.metadata.pdf
-    if setup is not None and pdf is not None and setup.locator.source == schema.SourceRef(artifact="pdf", ref=pdf.name):
+    setup = resource.product.setup if resource.product is not None else None
+    if setup is not None and checks.cites_pdf(setup.locator, work):
         paths.append(("product.setup", "setup"))
     return paths
 
