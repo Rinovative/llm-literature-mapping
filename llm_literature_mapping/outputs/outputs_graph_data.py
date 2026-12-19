@@ -1,6 +1,7 @@
 """Projection of a loaded project onto the graph and details model of the literature-network page (docs/PLAN.md sections 4.6, 4.7).
 
 Responsibilities:
+  - Project the shown works only (`outputs_checks.shown_project`): an excluded work has no node, relation or edge
   - Give every work a node keyed by its permanent key with its `legacy_id`, and every resource, guiding question, method
     group and building block a namespaced, reversibly encoded node id (`node_id`, `split_node_id`)
   - Project the typed work relations, implementation assignments, taxonomy hierarchy and resource links as relation
@@ -11,22 +12,19 @@ Responsibilities:
     relation record, get no edge and are named in the diagnostics
   - Place every work in its recorded primary cluster (the reserved Unassigned region without one), and every other node
     once by the weighted incidence of works through its declared links, with the taxonomy's cluster order as tie order
-  - Give every shown item its evidence status (current, stale, unchecked or missing) with its primary locators, every
-    work its bibliography status with the verifier and its classification status, and order the works chronologically
+  - Give every shown item its evidence status (`outputs_checks.item_status`: verified, unverified or missing) with its
+    primary locators, every work whether its bibliography was found (`outputs_checks.bibliography_found`), and order
+    the works chronologically
+  - Carry the record values the page shows beside them: a work's contribution, keywords and links, a resource's
+    provenance and links, an implementation's question and target, a guiding question's task, a relation's cited
+    locator and origin, and the project's vocabulary (method families, keyword groups, tiers, matrix columns and codes)
+    with the colouring the page starts with (`presentation.graph_colours`)
   - Serialise the projection as canonical JSON (`to_json`)
 
 Design principles:
-  - Pure: the project and the bindings stay unchanged; loading, the bindings (read-only,
-    `outputs_checks.current_bindings` with `extract=False`) and publication belong to the caller
-  - Only `current` is checked (`outputs_checks.checked`, D2); a stale digest or an unavailable binding never counts as
-    checked, whatever the stored locator status says: `stale` is a check of the item that is not current against the
-    available binding of the PDF it cites, `unchecked` an item without such a check or without that binding, `missing`
-    a quote-required item whose primary locators hold no quote
-  - The classification is one bundle, checked at the path `classification` through the same rule; its values are shown
-    whatever its status, and the bibliography status is independent of it
-  - The bibliography is one status as well (`outputs_checks.bibliography_state`): current when verified by code or by
-    agent (`WorkFacts.verified_by`), else missing without a bibliography record, else stale or unchecked by the checks
-    of its four paths; its four evidence items carry that status, whatever their locators say
+  - Pure: the project stays unchanged; loading and publication belong to the caller
+  - The statuses follow the one rule of `outputs_checks` (D2); the bibliography is no evidence item and the
+    classification has no status, its values are shown as recorded
   - The Unassigned region has the cluster key None, which no authored cluster key (a string) can take
   - A node's support in a cluster is the exact sum (`math.fsum`) of its incident weights from that cluster, so how the
     incidences group never decides a tie
@@ -35,11 +33,10 @@ Design principles:
 
 This module does NOT:
   - Load a project, read PDFs or the page-text cache, compute geometry or render a page
-  - Read a work's `contribution` (not yet in the schema) or summarise a large project
+  - Read the legacy position of a relation (`relation.legacy`) or summarise a large project
 
 Notes:
-  Item paths of the evidence items: `metadata.title`, `metadata.authors`, `metadata.year`, `metadata.citation_label`
-  (the bibliography), `claims.<name>`, `matrix.scope`, `matrix.cells.<column>` (a cell with a code),
+  Item paths of the evidence items: `claims.<name>`, `matrix.scope`, `matrix.cells.<column>` (a cell with a code),
   `implementations[<id>]`, `relations[<id>]`, `application_evidence[<id>]` of a work; `described_by`,
   `work_links[<id>]`, `product.setup` of a resource. An evidence item's id is `<owner node id>/<path>`.
   Relation items: `relations[<id>]` and `implementations[<id>].assignments[<block>]` of a work; `described_by` and
@@ -48,6 +45,8 @@ Notes:
   (`hierarchy[K2]#1`) in the order of their content (an assignment's task, a hierarchy row's detail and evidence), so
   each row keeps its own id whatever the input order. The support of a taxonomy node is that of every node it reaches
   downwards (question to group, group to block and subgroup, block to child block), each counted once.
+  An evidence item's `label` is the record's own name of the item: an implementation's name, an application
+  evidence's role; other items have none.
 
 """
 
@@ -66,26 +65,21 @@ from llm_literature_mapping.project import project_store as store
 
 from . import outputs_checks as checks
 
-Status = Literal["current", "stale", "unchecked", "missing"]
+Status = checks.Status  # verified, unverified or missing (`outputs_checks.item_status`)
 NodeKind = Literal["work", "resource", "question", "group", "block"]
 RelationKind = Literal["relation", "assignment", "hierarchy", "resource_link"]
-CLASSIFICATION = "classification"  # the check path of the whole classification bundle
 _SEPARATOR = ":"  # between the kind and the encoded key of a node id; a work key never holds it
 _STRUCTURAL = frozenset({"assignment", "hierarchy"})  # relation kinds whose identical memberships share one edge
 
 
 @dataclass(frozen=True, slots=True)
 class Labels:
-    """The words of the project language for the reserved region and an unchecked classification."""
+    """The words of the project language for the reserved region."""
 
     unassigned: str
-    classification_unchecked: str
 
 
-_LABELS: Mapping[schema.Language, Labels] = {
-    "de": Labels(unassigned="Nicht zugeordnet", classification_unchecked="Einordnung ungeprüft"),
-    "en": Labels(unassigned="Unassigned", classification_unchecked="Classification unchecked"),
-}
+_LABELS: Mapping[schema.Language, Labels] = {"de": Labels(unassigned="Nicht zugeordnet"), "en": Labels(unassigned="Unassigned")}
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +94,7 @@ class LocatorView:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceItem:
-    """A shown item with its evidence status and primary locators; `id` is `<owner>/<path>`."""
+    """A shown item with its evidence status and primary locators; `id` is `<owner>/<path>`, `label` its own name (module notes)."""
 
     id: str
     owner: str
@@ -108,11 +102,21 @@ class EvidenceItem:
     status: Status
     text: str
     locators: tuple[LocatorView, ...]
+    label: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LinkView:
+    """A labelled URL of a record, with its kind where it has one."""
+
+    label: str
+    url: str
+    kind: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class WorkFacts:
-    """Bibliography, classification facets and the two statuses of a work node."""
+    """Bibliography, whether it was found in OpenAlex or Crossref, classification facets, display terms and links of a work node."""
 
     title: str
     citation_label: str
@@ -122,21 +126,44 @@ class WorkFacts:
     doi: str | None
     url: str | None
     pdf: str | None
-    bibliography: Status
-    verified_by: Literal["agent", "code"] | None
-    classification: Status
+    bibliography_found: bool
     tier: str | None
     core: bool
     area: str | None
+    contribution: schema.Contribution | None
     method: str | None
     method_short: str | None
     method_tags: tuple[str, ...]
     also_clusters: tuple[str, ...]
+    keywords: tuple[str, ...]
+    specific_terms: tuple[str, ...]
+    display_keywords: tuple[str, ...]
+    code: tuple[LinkView, ...]
+    weights: tuple[LinkView, ...]
+    access: tuple[LinkView, ...]
+    links_note: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceFacts:
+    """Provenance, tags and links of a resource node; `origin_url` is the origin of its description outside its links."""
+
+    provider: str | None
+    publisher: str | None
+    year: int | None
+    citation: str | None
+    access_note: str | None
+    tags: tuple[str, ...]
+    links: tuple[LinkView, ...]
+    origin_url: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class GraphNode:
-    """A node: id, kind, record key, label, description, cluster (None: the Unassigned region) and whether it belongs to the method hierarchy."""
+    """A node: id, kind, record key, label, description, cluster (None: the Unassigned region) and whether it belongs to the method hierarchy.
+
+    `task` is the task of a guiding question; `work` and `resource` hold the facts of a work and of a resource.
+    """
 
     id: str
     kind: NodeKind
@@ -148,11 +175,26 @@ class GraphNode:
     hierarchy: bool
     resource_kind: str | None = None
     work: WorkFacts | None = None
+    resource: ResourceFacts | None = None
+    task: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ImplementationFacts:
+    """An implementation of a work: its id (`legacy_id`, the selector of its item path), question and own target link."""
+
+    id: str
+    work: str
+    question: str
+    target: LinkView | None
 
 
 @dataclass(frozen=True, slots=True)
 class GraphRelation:
-    """A relation record in its stored direction; `id` is `<owner>/<item>`, `evidence` the ids of its evidence items."""
+    """A relation record in its stored direction; `id` is `<owner>/<item>`, `evidence` the ids of its evidence items.
+
+    `cited` is the locator in the cited work of a typed relation, `origin` the origin URL of a resource's work link.
+    """
 
     id: str
     owner: str
@@ -164,6 +206,8 @@ class GraphRelation:
     type: schema.WeightKey
     text: str
     evidence: tuple[str, ...]
+    cited: LocatorView | None = None
+    origin: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +240,23 @@ class Diagnostics:
 
 
 @dataclass(frozen=True, slots=True)
+class Vocabulary:
+    """The project's code lists the page shows: method families and keyword groups (taxonomy), tiers and the matrix (settings).
+
+    `matrix_columns` and `matrix_codes` are (key, label) and (code, meaning) pairs in authored order; `tiers` (key, label, core).
+    `graph_colours` is the colouring of the works the page starts with (`presentation.graph_colours` of the settings).
+    """
+
+    method_families: tuple[tuple[str, str], ...] = ()
+    keyword_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    tiers: tuple[tuple[str, str, bool], ...] = ()
+    matrix_label: str | None = None
+    matrix_columns: tuple[tuple[str, str], ...] = ()
+    matrix_codes: tuple[tuple[str, str], ...] = ()
+    graph_colours: Literal["year", "tier"] = "year"
+
+
+@dataclass(frozen=True, slots=True)
 class GraphData:
     """The projection of one project: vocabulary, clusters, nodes, edges, relation and evidence details, chronology."""
 
@@ -210,6 +271,8 @@ class GraphData:
     evidence: tuple[EvidenceItem, ...]
     chronology: tuple[str, ...]
     diagnostics: Diagnostics
+    implementations: tuple[ImplementationFacts, ...] = ()
+    vocabulary: Vocabulary = Vocabulary()
 
 
 def node_id(kind: NodeKind, key: str) -> str:
@@ -236,84 +299,43 @@ def split_node_id(value: str) -> tuple[NodeKind, str]:
     return kind, unquote(encoded)
 
 
-def _filled(text: str | None) -> bool:
-    return bool(text and text.strip())
-
-
-def _not_current(owner: schema.Work | schema.Resource, paths: frozenset[str], *, bound: bool) -> Status:
-    """Return `stale` when the cited PDF is bound and the owner holds a check of the paths, else `unchecked`."""
-    return "stale" if bound and any(check.field in paths for check in owner.checks) else "unchecked"
-
-
-def _bibliography(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work) -> tuple[Status, Literal["agent", "code"] | None]:
-    """Return the status of the work's whole bibliography and how it is verified (module design principles)."""
-    verified_by = checks.bibliography_state(bindings, work)
-    if verified_by is not None:
-        return "current", verified_by
-    if work.metadata.bibliography is None:
-        return "missing", None
-    return _not_current(work, schema.BIBLIOGRAPHIC_PATHS, bound=work.key in bindings), None
-
-
-def _status(
-    bindings: Mapping[str, schema.EvidenceBinding], works: Mapping[str, schema.Work], owner: schema.Work | schema.Resource, path: str
-) -> Status:
-    """Return the evidence status of the item at the path (module design principles)."""
-    if isinstance(owner, schema.Work) and path in schema.BIBLIOGRAPHIC_PATHS:
-        return _bibliography(bindings, owner)[0]
-    if checks.checked(bindings, owner, path, works=works):
-        return "current"
-    locators = project_checks.primary_locators(owner, path)
-    if project_checks.quote_required(owner, path) and not (locators and all(_filled(locator.quote) for locator in locators)):
-        return "missing"
-    return _not_current(owner, frozenset({path}), bound=checks.cited_work(owner, path, works) in bindings)
-
-
-def _evidence(
-    bindings: Mapping[str, schema.EvidenceBinding],
-    works: Mapping[str, schema.Work],
-    owner: schema.Work | schema.Resource,
-    entries: Iterator[tuple[str, str]],
-) -> Iterator[EvidenceItem]:
-    """Yield the evidence item of every path and text of the owner."""
+def _evidence(owner: schema.Work | schema.Resource, entries: Iterator[tuple[str, str, str | None]]) -> Iterator[EvidenceItem]:
+    """Yield the evidence item of every path, text and label of the owner."""
     owner_id = owner.key if isinstance(owner, schema.Work) else node_id("resource", owner.key)
-    for path, text in entries:
+    for path, text, label in entries:
         views = tuple(LocatorView(item.page, item.place, item.quote, item.status) for item in project_checks.primary_locators(owner, path))
-        yield EvidenceItem(f"{owner_id}/{path}", owner_id, path, _status(bindings, works, owner, path), text, views)
+        yield EvidenceItem(f"{owner_id}/{path}", owner_id, path, checks.item_status(owner, path), text, views, label)
 
 
-def _work_items(work: schema.Work) -> Iterator[tuple[str, str]]:
-    """Yield path and text of every shown item of the work (module notes)."""
-    metadata = work.metadata
-    yield "metadata.title", metadata.title
-    yield "metadata.authors", "; ".join(metadata.authors)
-    yield "metadata.year", "" if metadata.year is None else str(metadata.year)
-    yield "metadata.citation_label", metadata.citation_label
+def _work_items(work: schema.Work) -> Iterator[tuple[str, str, str | None]]:
+    """Yield path, text and label of every shown item of the work (module notes)."""
     for name in type(work.claims).model_fields:
         if (statement := getattr(work.claims, name)) is not None:
-            yield f"claims.{name}", statement.text
+            yield f"claims.{name}", statement.text, None
     if work.matrix.scope is not None:
-        yield "matrix.scope", work.matrix.scope.text
-    yield from ((f"matrix.cells.{column}", code) for column, code in work.matrix.cells.items() if code is not None)
-    yield from ((f"implementations[{item.legacy_id}]", item.how.text) for item in work.implementations)
-    yield from ((f"relations[{item.id}]", item.detail) for item in work.relations)
-    yield from ((f"application_evidence[{item.id}]", item.description) for item in work.application_evidence)
+        yield "matrix.scope", work.matrix.scope.text, None
+    yield from ((f"matrix.cells.{column}", code, None) for column, code in work.matrix.cells.items() if code is not None)
+    yield from ((f"implementations[{item.legacy_id}]", item.how.text, item.name) for item in work.implementations)
+    yield from ((f"relations[{item.id}]", item.detail, None) for item in work.relations)
+    yield from ((f"application_evidence[{item.id}]", item.description, item.role) for item in work.application_evidence)
 
 
-def _resource_items(resource: schema.Resource) -> Iterator[tuple[str, str]]:
-    """Yield path and text of every shown item of the resource (module notes)."""
+def _resource_items(resource: schema.Resource) -> Iterator[tuple[str, str, str | None]]:
+    """Yield path, text and label of every shown item of the resource (module notes)."""
     if resource.described_by is not None:
-        yield "described_by", resource.described_by.reason
-    yield from ((f"work_links[{link.id}]", link.reason) for link in resource.work_links)
+        yield "described_by", resource.described_by.reason, None
+    yield from ((f"work_links[{link.id}]", link.reason, None) for link in resource.work_links)
     if resource.product is not None and resource.product.setup is not None:
-        yield "product.setup", resource.product.setup.text
+        yield "product.setup", resource.product.setup.text, None
 
 
-def _work_node(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work) -> GraphNode:
-    """Return the node of a work in its recorded primary cluster, with its facts and statuses."""
-    metadata, classification, bound = work.metadata, work.classification, work.key in bindings
-    bibliography, verified_by = _bibliography(bindings, work)
-    classified = "current" if checks.checked(bindings, work, CLASSIFICATION) else _not_current(work, frozenset({CLASSIFICATION}), bound=bound)
+def _links(links: Sequence[schema.Link]) -> tuple[LinkView, ...]:
+    return tuple(LinkView(link.label, link.url, link.kind) for link in links)
+
+
+def _work_node(work: schema.Work) -> GraphNode:
+    """Return the node of a work in its recorded primary cluster, with its facts."""
+    metadata, classification, display, links = work.metadata, work.classification, work.display, work.links
     facts = WorkFacts(
         title=metadata.title,
         citation_label=metadata.citation_label,
@@ -323,40 +345,43 @@ def _work_node(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work
         doi=metadata.doi,
         url=metadata.url,
         pdf=metadata.pdf.name if metadata.pdf is not None else None,
-        bibliography=bibliography,
-        verified_by=verified_by,
-        classification=classified,
+        bibliography_found=checks.bibliography_found(work),
         tier=classification.tier,
         core=classification.core,
         area=classification.area,
+        contribution=classification.contribution,
         method=classification.method,
         method_short=classification.method_short,
         method_tags=tuple(classification.method_tags),
         also_clusters=tuple(classification.also_clusters),
+        keywords=tuple(display.keywords),
+        specific_terms=tuple(display.specific_terms),
+        display_keywords=tuple(display.display_keywords),
+        code=_links(links.code),
+        weights=_links(links.weights),
+        access=_links(links.access),
+        links_note=links.note,
     )
-    display = work.display
     return GraphNode(
         work.key, "work", work.key, work.legacy_id, display.title, display.description or "", classification.cluster, hierarchy=False, work=facts
     )
 
 
-def _nodes(project: store.Project, bindings: Mapping[str, schema.EvidenceBinding]) -> dict[str, GraphNode]:
+def _resource_node(item: schema.Resource) -> GraphNode:
+    """Return the node of a resource with its facts; it stays Unassigned until `_place`."""
+    facts = ResourceFacts(
+        item.provider, item.publisher, item.year, item.citation, item.access_note, tuple(item.tags), _links(item.links), item.origin_url
+    )
+    identifier = node_id("resource", item.key)
+    return GraphNode(
+        identifier, "resource", item.key, item.legacy_id, item.name, item.description, None, hierarchy=False, resource_kind=item.kind, resource=facts
+    )
+
+
+def _nodes(project: store.Project) -> dict[str, GraphNode]:
     """Return every node by id; nodes other than works stay Unassigned until `_place`."""
-    nodes = [_work_node(bindings, work) for work in project.works.values()]
-    nodes += [
-        GraphNode(
-            node_id("resource", item.key),
-            "resource",
-            item.key,
-            item.legacy_id,
-            item.name,
-            item.description,
-            None,
-            hierarchy=False,
-            resource_kind=item.kind,
-        )
-        for item in project.resources.values()
-    ]
+    nodes = [_work_node(work) for work in project.works.values()]
+    nodes += [_resource_node(item) for item in project.resources.values()]
     taxonomy = project.taxonomy
     entries: tuple[tuple[NodeKind, tuple[schema.GuidingQuestion | schema.MethodGroup | schema.BuildingBlock, ...]], ...] = (
         ("question", taxonomy.guiding_questions),
@@ -364,7 +389,17 @@ def _nodes(project: store.Project, bindings: Mapping[str, schema.EvidenceBinding
         ("block", taxonomy.building_blocks),
     )
     nodes += [
-        GraphNode(node_id(kind, item.id), kind, item.id, None, item.name, item.description, None, hierarchy=True)
+        GraphNode(
+            node_id(kind, item.id),
+            kind,
+            item.id,
+            None,
+            item.name,
+            item.description,
+            None,
+            hierarchy=True,
+            task=item.task if isinstance(item, schema.GuidingQuestion) else None,
+        )
         for kind, items in entries
         for item in items
     ]
@@ -400,14 +435,20 @@ def _relations(project: store.Project) -> tuple[list[GraphRelation], list[str]]:
         weight: schema.WeightKey,
         text: str,
         evidence: tuple[str, ...] | None = None,
+        *,
+        cited: schema.Locator | None = None,
+        origin: str | None = None,
     ) -> None:
         identifier = f"{owner}/{item}"
-        found.append(GraphRelation(identifier, owner, item, kind, role, owner, target, weight, text, (identifier,) if evidence is None else evidence))
+        view = None if cited is None else LocatorView(cited.page, cited.place, cited.quote, cited.status)
+        supporting = (identifier,) if evidence is None else evidence
+        found.append(GraphRelation(identifier, owner, item, kind, role, owner, target, weight, text, supporting, view, origin))
 
     for work in project.works.values():
         for relation in work.relations:
             target = node_id("block", relation.target) if relation.role == "uses_block" else relation.target
-            add("relation", work.key, f"relations[{relation.id}]", relation.role, target, schema.RELATION_WEIGHT_KEY[relation.role], relation.detail)
+            weight = schema.RELATION_WEIGHT_KEY[relation.role]
+            add("relation", work.key, f"relations[{relation.id}]", relation.role, target, weight, relation.detail, cited=relation.cited)
         for implementation in work.implementations:
             path = f"implementations[{implementation.legacy_id}]"
             steps = sorted(implementation.assignments, key=lambda assignment: (assignment.block, assignment.task))
@@ -418,7 +459,8 @@ def _relations(project: store.Project) -> tuple[list[GraphRelation], list[str]]:
         if (described := resource.described_by) is not None:
             add("resource_link", owner, "described_by", "describes", described.work, "describes", described.reason)
         for link in resource.work_links:
-            add("resource_link", owner, f"work_links[{link.id}]", link.role, link.work, schema.RESOURCE_LINK_WEIGHT_KEY[link.role], link.reason)
+            weight = schema.RESOURCE_LINK_WEIGHT_KEY[link.role]
+            add("resource_link", owner, f"work_links[{link.id}]", link.role, link.work, weight, link.reason, origin=link.origin_url)
     for group in project.taxonomy.method_groups:
         owner = node_id("group", group.id)
         named: tuple[tuple[str, NodeKind, list[str]], ...] = (
@@ -494,6 +536,25 @@ def _place(nodes: dict[str, GraphNode], edges: list[GraphEdge], relations: list[
             nodes[identifier] = dataclasses.replace(node, cluster=best)
 
 
+def _vocabulary(project: store.Project) -> Vocabulary:
+    """Return the code lists of the taxonomy and the settings in authored order."""
+    taxonomy, settings, matrix = project.taxonomy, project.settings, project.settings.matrix
+    return Vocabulary(
+        method_families=tuple((item.code, item.label) for item in taxonomy.method_families),
+        keyword_groups=tuple((item.group, tuple(item.terms)) for item in taxonomy.keywords),
+        tiers=tuple((tier.key, tier.label, tier.core) for tier in settings.tiers),
+        matrix_label=matrix.label if matrix is not None else None,
+        matrix_columns=tuple((column.key, column.label) for column in matrix.columns) if matrix is not None else (),
+        matrix_codes=tuple((code.code, code.meaning) for code in matrix.codes) if matrix is not None else (),
+        graph_colours=settings.presentation.graph_colours,
+    )
+
+
+def _implementation(work: schema.Work, item: schema.Implementation) -> ImplementationFacts:
+    target = None if item.target is None else LinkView(item.target.label, item.target.url, item.target.kind)
+    return ImplementationFacts(item.legacy_id, work.key, item.question, target)
+
+
 def _chronology(work: schema.Work) -> tuple[bool, str, str]:
     """Return the chronological sort key: publication date, else year, then key; undated last."""
     metadata = work.metadata
@@ -501,16 +562,13 @@ def _chronology(work: schema.Work) -> tuple[bool, str, str]:
     return date is None, date or "", work.key
 
 
-def project_graph(project: store.Project, bindings: Mapping[str, schema.EvidenceBinding]) -> GraphData:
+def project_graph(project: store.Project) -> GraphData:
     """Project a loaded project onto its graph and details model.
 
     Parameters
     ----------
     project : store.Project
         The validated project (`project_store.load_project`).
-    bindings : Mapping[str, schema.EvidenceBinding]
-        The current binding of each work's PDF by work key; a work without one has no current item
-        (`outputs_checks.current_bindings`, read-only with `extract=False`).
 
     Returns
     -------
@@ -518,16 +576,17 @@ def project_graph(project: store.Project, bindings: Mapping[str, schema.Evidence
         Nodes, layout edges, relation records, evidence items and clusters in canonical order (module notes).
 
     """
+    project = checks.shown_project(project)
     order = {cluster.key: index for index, cluster in enumerate(project.taxonomy.topic_clusters)}
     settings, works = project.settings, project.works
     weights: dict[str, float] = settings.edge_type_weights.model_dump()
-    nodes = _nodes(project, bindings)
+    nodes = _nodes(project)
     relations, invalid = _relations(project)
     relations.sort(key=lambda relation: relation.id)
     edges, diagnostics = _edges(relations, nodes, weights)
     _place(nodes, edges, relations, order)
-    evidence = [item for work in works.values() for item in _evidence(bindings, works, work, _work_items(work))]
-    evidence += [item for resource in project.resources.values() for item in _evidence(bindings, works, resource, _resource_items(resource))]
+    evidence = [item for work in works.values() for item in _evidence(work, _work_items(work))]
+    evidence += [item for resource in project.resources.values() for item in _evidence(resource, _resource_items(resource))]
     sizes: defaultdict[str | None, int] = defaultdict(int)
     for node in nodes.values():
         sizes[node.cluster] += 1
@@ -546,6 +605,10 @@ def project_graph(project: store.Project, bindings: Mapping[str, schema.Evidence
         evidence=tuple(sorted(evidence, key=lambda item: item.id)),
         chronology=tuple(work.key for work in sorted(works.values(), key=_chronology)),
         diagnostics=Diagnostics(diagnostics.self_references, tuple(sorted([*invalid, *diagnostics.invalid_references]))),
+        implementations=tuple(
+            sorted((_implementation(work, item) for work in works.values() for item in work.implementations), key=lambda item: item.id)
+        ),
+        vocabulary=_vocabulary(project),
     )
 
 

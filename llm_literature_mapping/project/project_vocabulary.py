@@ -11,8 +11,7 @@ Design principles:
     loads; the merged taxonomy passes the store's cross-file checks before a file is written, and the project must load
     after; a repeated approved name refuses, and a `taxonomy/` that is a symbolic link (which may lead into another
     project) refuses the load (`project_store.linked_folders`) before anything is written
-  - One maintained path: a vocabulary reaches a project only through this installer or a review apply that adds an
-    entry its worker and checker agreed on (`review_apply`), never by editing project files
+  - One maintained path: a vocabulary reaches a project only through this installer, never by editing project files
   - Idempotent: installing the same file again writes the same bytes, so an install a crash cut between its two files
     completes when run again
 
@@ -36,7 +35,7 @@ from llm_literature_mapping import common
 from . import project_schema as schema
 from . import project_store as store
 
-_HELD = "another review apply or recover, identification, import or vocabulary installation runs on the project"
+_HELD = "another writer runs on the project"
 
 
 class _Approved(BaseModel):
@@ -91,7 +90,7 @@ def install(folder: Path, vocabulary: Path) -> Installed:
         If the file is no `VocabularyFile`, the project does not load (its `taxonomy/` a symbolic link included,
         `project_store.linked_folders`), or the merged taxonomy is refused (a repeated name); nothing is written then.
     common.locks.LockError
-        If another writer holds the project lock or a review apply awaits its recovery.
+        If another writer holds the project lock.
 
     """
     approved = VocabularyFile.model_validate(store.read_yaml(vocabulary))

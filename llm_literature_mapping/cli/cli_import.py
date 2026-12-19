@@ -1,32 +1,28 @@
-"""Import PDFs that no work of a project names: attach each to its work, or take it through the intake and file it as a new work.
+"""Import PDFs into a project: attach each to the work its own DOI identifies, file it as a new work, or list it with its reason.
 
 Responsibilities:
   - Add the arguments of `import` and its handler to the parser `cli_main` gives
   - Read the OpenAlex API key from the environment, or from `--env-file` lines `NAME=value`, and warn in one line without it
-  - Run the import of the given PDF files and folders (inbox or fetched, possibly none) and of every candidate the intake
-    retains, and print the counts per outcome and the report path; the report lists each pending PDF with its reason
-    and the commands of a pending text recovery
+  - Run the import of the given PDF files and folders (by default the project's `inbox/` and `fetched/`) and print the
+    counts per outcome and the report path; the report lists each PDF left where it is with its reason and the
+    commands of a pending text recovery
 
 Design principles:
-  - Thin orchestration: the identification, the intake with its title-page check, the decisions, the records, the
-    filed PDFs and the report live in `llm_literature_mapping.sources.importer`
+  - Thin orchestration: the identification, the decisions, the records, the filed PDFs and the report live in
+    `llm_literature_mapping.sources.importer`
   - A refusal for the project or the call (a held lock, a given path that does not exist, a cache folder inside any
-    project or missing, a project that does not load, a failed write) exits with status 1 and the error on stderr; an
-    existing PDF that cannot be read or fails a request or check is pending with its reason in the report and exits
-    with status 0; the key is never printed
+    project or missing, a project that does not load, a failed write) exits with status 1 and the error on stderr; a
+    PDF that cannot be read, identified or filed is listed with its reason in the report and exits with status 0; the
+    key is never printed
 
 This module does NOT:
   - Write a file itself, choose a cache folder, print values of the environment file or submit a Slurm job
 
 Notes:
-  Usage (on ICE on the login node: the title-page check calls the agent CLIs):
+  Usage (on ICE on the login node: the identification calls the scholarly APIs):
     llm-literature-mapping import --project P --cache C [--env-file F] [PATH ...]
-  An import without PATH advances every pending PDF of the intake; an import with PATH advances only the retained PDFs
-  it gives (as a file or inside a given folder) and makes no identification request and no agent call for the others,
-  so no stopped title-page check restarts its agent calls for an unrelated PDF. Its publication still decides the
-  others: a retained identified PDF can attach to its work without PDF or meet a holder conflict, and a ready one is
-  published. One pending `OCR pending` first needs the text recovery the report names
-  (`llm-literature-mapping review recover-texts`, on ICE `ice/recover_texts.py` in a Slurm job step).
+  A `no_text` PDF first needs the text recovery the report names (`llm-literature-mapping recover-texts`, on ICE
+  `ice/recover_texts.py` in a Slurm job step); a new import then takes it.
 
 """
 
@@ -44,11 +40,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside every project folder")
     parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")
     parser.add_argument(
-        "paths",
-        type=Path,
-        nargs="*",
-        metavar="PATH",
-        help="PDF file or folder (read recursively), whose pending PDFs are retried; none retries the whole intake",
+        "paths", type=Path, nargs="*", metavar="PATH", help="PDF file or folder (read recursively); none takes the project's inbox/ and fetched/"
     )
     parser.set_defaults(handler=run)
 

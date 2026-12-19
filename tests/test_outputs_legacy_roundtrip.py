@@ -3,18 +3,15 @@
 Responsibilities:
   - Check that each named rule recognises one constructed difference and counts it under its payload key, the D2 rule
     for every shown statement kind
-  - Check a paper title: the marker of an unchecked bibliography is explained alone and together with a graph
-    alternative's title, a checked bibliography's title is explained without it, and a marker on a checked bibliography
-    or a missing marker on an unchecked one stays unexplained, also where both sides hold the record's title alike
-    bare or with another language's marker; an equal title that is not the record's stays clean, also one that merely
-    starts with it; a title verified by agent on page images is explained with the agent's marker, and stays
-    unexplained where both sides hold it bare; the label of an unchecked classification follows the marker, and a
-    title both sides hold alike without it, or with it while bibliography and classification are checked, stays
-    unexplained
+  - Check a paper title: the label of a bibliography not found is explained alone and together with a graph
+    alternative's title, a found bibliography's title is explained without it, and a label on a found bibliography or a
+    missing label on one not found stays unexplained, also where both sides hold the record's title alike bare, with
+    another language's label or with the obsolete D2 marker; an equal title that is not the record's stays clean, also
+    one that merely starts with it
   - Check that a difference no rule explains fails the round trip: a projected value that is not the record's at the
-    exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on the text of an item
-    checked against the current binding (an implementation, a work link), a table type change, a changed row order of
-    each ordered table, a boolean in place of an integer and an evidence note joined from several evidences
+    exact field, an empty shape outside the two normalised pairs, an inexact PDF target, a marker on the text of a
+    verified item (an implementation, a work link), a table type change, a changed row order of each ordered table, a
+    boolean in place of an integer and an evidence note joined from several evidences
   - Check the migration rule on the audit entries `migration_rules.resolve` writes: a graph reading explains its field,
     and so does the value before a rule that changed it (a statement extension, appended link targets, a publication
     URL and a tier filled in); a reading of another source or field, a review's entry, a review's `previous`, an entry
@@ -43,30 +40,28 @@ from llm_literature_mapping.migration import migration_records as records
 from llm_literature_mapping.migration import migration_rules
 from llm_literature_mapping.outputs import outputs_legacy_dataset as dataset
 from llm_literature_mapping.outputs import outputs_legacy_roundtrip as roundtrip
-from llm_literature_mapping.project import project_checks as checks
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 _KEY = "2020_Alpha_First"
 _LINK_A, _LINK_B = {"label": "A", "url": "https://a.example"}, {"label": "B", "url": "https://b.example"}
 _BINDING = schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="x")
-_INPUTS: dict[str, Any] = {"graph_columns": {"Zahl": "count", "Masse": "mass"}, "pdf_base": "../pdfs/", "bindings": {_KEY: _BINDING}}
+_INPUTS: dict[str, Any] = {"graph_columns": {"Zahl": "count", "Masse": "mass"}, "pdf_base": "../pdfs/"}
 _SOURCE = schema.SourceRef(artifact="graph", ref="test")
 _WORKBOOK = schema.SourceRef(artifact="workbook", ref="Sheet/row 7")
 _OPEN = schema.Locator(page=3, status="unverified", source=_SOURCE)
 _CHECKED = schema.Locator(page=2, place="Sec. 1", quote="a quote", status="verified", source=_SOURCE)
 _ORDERED = ("papers", "ideas", "resources", "guides", "methodGroups", "componentHierarchy")
-_TITLE = "Canonical [ungeprüft]"  # the record's title as projected: the work's bibliography is not checked
+_TITLE = "Canonical [nicht in OpenAlex oder Crossref gefunden]"  # the record's title as projected: its bibliography was not found
 
 
 def _relation(kind: schema.LegacyEdgeKind, role: schema.RelationRole, detail: str, number: int) -> schema.Relation:
     return schema.Relation(id=f"r{number}", role=role, target=_KEY, detail=detail, citing=_OPEN, legacy=schema.RelationLegacy(kind=kind, index=0))
 
 
-def _checked[R: (schema.Work, schema.Resource)](owner: R, path: str, evidence: schema.EvidenceBinding | schema.ImageBinding = _BINDING) -> R:
-    """Return the owner with a check of the path against the binding of the one work, or against page images of its PDF."""
-    digest = checks.item_digest(owner, path, evidence)
-    check = schema.Check(field=path, outcome="confirmed", digest=digest, evidence=evidence, worker="w", checker="c", run="run1")
+def _checked[R: (schema.Work, schema.Resource)](owner: R, path: str) -> R:
+    """Return the owner with a check of the path as the review stored them (any digest: no output reads it)."""
+    check = schema.Check(field=path, outcome="confirmed", digest="0" * 64, evidence=_BINDING, worker="w", checker="c", run="run1")
     return owner.model_copy(update={"checks": [check]})
 
 
@@ -235,7 +230,7 @@ def test_compare_explains_each_rule(table: str, edit: Callable[[Any], None], rul
             lambda rows: rows[0]["target"].update(url=f"../pdfs/{_KEY}.pdf", label="Other"),
             [("ideas", "B1", "target", "url"), ("ideas", "B1", "target", "label")],
         ),
-        ("ideas", lambda rows: rows[1].update(transfer="Transfer 2 [ungeprüft]"), [("ideas", "B2", "transfer")]),  # checked implementation
+        ("ideas", lambda rows: rows[1].update(transfer="Transfer 2 [ungeprüft]"), [("ideas", "B2", "transfer")]),  # verified implementation
         ("guides", lambda rows: rows.reverse(), [("guides", "(row order)")]),
         ("evidenceNames", lambda legend: legend.update(B="Other"), [("evidenceNames", "B")]),
     ],
@@ -288,88 +283,47 @@ def test_compare_does_not_explain_a_note_joined_from_several_evidences(descripti
     assert [difference.path for difference in report.unexplained] == [("drumEvidence", "P1", "description")]
 
 
-def _bibliography_checked(work: schema.Work, evidence: schema.EvidenceBinding | schema.ImageBinding = _BINDING) -> schema.Work:
-    """Return the work with a title-page bibliography its label and authors agree with and its four checks on the evidence."""
-    byline = _CHECKED.model_copy(update={"source": schema.SourceRef(artifact="pdf", ref=f"{_KEY}.pdf")})
-    bibliography = {"version": "other", "names": [{"family": "Alpha"}], "byline": byline.model_dump(mode="json")}
-    data = work.metadata.model_dump(mode="json") | {"year": 2020, "authors": ["Alpha"], "bibliography": bibliography}
-    work = work.model_copy(update={"metadata": schema.Metadata.model_validate(data)})
-    stamps = [_checked(work, path, evidence).checks[0] for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
-    return work.model_copy(update={"checks": [*work.checks, *stamps]})
+def _found(work: schema.Work) -> schema.Work:
+    """Return the work identified from OpenAlex, so its bibliography counts as found."""
+    metadata = work.metadata.model_copy(update={"identified_from": schema.SourceRef(artifact="openalex", ref="W1")})
+    return work.model_copy(update={"metadata": metadata})
 
 
 @pytest.mark.parametrize(
-    ("checked", "template", "projected", "counts", "unexplained"),
+    ("found", "template", "projected", "counts", "unexplained"),
     [
         (False, "Canonical", _TITLE, {("d2_marker", "papers"): 1}, []),  # the template holds the record's title
         (False, "First", _TITLE, {("canonical_merge", "papers"): 1}, []),  # a graph alternative holds the template's title
         (True, "First", "Canonical", {("canonical_merge", "papers"): 1}, []),
-        (True, "Canonical", _TITLE, {}, [("papers", "P1", "title")]),  # a marker on a checked bibliography
-        (False, "First", "Canonical", {}, [("papers", "P1", "title")]),  # the marker of an unchecked bibliography is missing
+        (True, "Canonical", _TITLE, {}, [("papers", "P1", "title")]),  # a label on a found bibliography
+        (False, "First", "Canonical", {}, [("papers", "P1", "title")]),  # the label of a bibliography not found is missing
         (False, "Canonical", "Canonical", {}, [("papers", "P1", "title")]),  # missing on both sides alike
-        (False, "Canonical [unverified]", "Canonical [unverified]", {}, [("papers", "P1", "title")]),  # not the project language's
-        (False, _TITLE, _TITLE, {}, []),  # both sides hold exactly the marker
+        (False, "Canonical [not found in OpenAlex or Crossref]", "Canonical [not found in OpenAlex or Crossref]", {}, [("papers", "P1", "title")]),
+        (False, _TITLE, _TITLE, {}, []),  # both sides hold exactly the label
         (False, "First", "First", {}, []),  # an equal title that is not the record's
         (False, "Canonical analysis", "Canonical analysis", {}, []),  # an equal title that only starts with the record's
         (True, "Canonical", "Canonical", {}, []),
-        (True, "Canonical [Einordnung ungeprüft]", "Canonical [Einordnung ungeprüft]", {}, [("papers", "P1", "title")]),  # an obsolete label
+        (True, "Canonical [ungeprüft]", "Canonical [ungeprüft]", {}, [("papers", "P1", "title")]),  # the obsolete D2 marker on a title
     ],
     ids=[
-        "marker",
-        "merged-and-marked",
-        "merged-checked",
-        "marker-on-checked",
-        "marker-missing",
-        "marker-missing-alike",
-        "other-marker-alike",
-        "marker-alike",
+        "label",
+        "merged-and-labelled",
+        "merged-found",
+        "label-on-found",
+        "label-missing",
+        "label-missing-alike",
+        "other-language-alike",
+        "label-alike",
         "unrelated-title-alike",
         "prefix-title-alike",
-        "checked-alike",
-        "obsolete-label-alike",
+        "found-alike",
+        "obsolete-marker-alike",
     ],
 )
-def test_compare_explains_a_paper_title_only_with_the_marker_of_its_bibliography_status(
-    template: str, projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]], *, checked: bool
+def test_compare_explains_a_paper_title_only_with_the_label_of_its_bibliography(
+    template: str, projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]], *, found: bool
 ) -> None:
-    project = _with(_bibliography_checked(_project().works[_KEY])) if checked else _project()
-    reference = _change("papers", lambda rows: rows[0].update(title=template))
-    report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
-    assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
-
-
-@pytest.mark.parametrize(
-    ("projected", "counts", "unexplained"),
-    [
-        ("Canonical [vom Agenten geprüft]", {("d2_marker", "papers"): 1}, []),  # the template holds the record's title
-        ("Canonical", {}, [("papers", "P1", "title")]),  # the agent's marker missing on both sides alike
-    ],
-    ids=["agent-marker", "agent-marker-missing-alike"],
-)
-def test_compare_explains_a_title_verified_by_agent_with_the_agent_s_marker(
-    projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]]
-) -> None:
-    images = schema.ImageBinding(pdf_sha256=_BINDING.pdf_sha256, pages=[1], images_sha256="c" * 64, render="png/1")
-    project = _with(_bibliography_checked(_project().works[_KEY], images))
-    reference = _change("papers", lambda rows: rows[0].update(title="Canonical"))
-    report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
-    assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)
-
-
-@pytest.mark.parametrize(
-    ("template", "projected", "counts", "unexplained"),
-    [
-        ("Canonical", f"{_TITLE} [Einordnung ungeprüft]", {("d2_marker", "papers"): 1}, []),  # the template holds the record's title
-        (_TITLE, _TITLE, {}, [("papers", "P1", "title")]),  # the label missing on both sides alike
-        (f"{_TITLE} [Einordnung ungeprüft]", f"{_TITLE} [Einordnung ungeprüft]", {}, []),  # both sides hold the marker and the label
-    ],
-    ids=["label", "label-missing-alike", "label-alike"],
-)
-def test_compare_explains_a_paper_title_with_the_label_of_its_unchecked_classification(
-    template: str, projected: str, counts: dict[tuple[str, str], int], unexplained: list[tuple[str, ...]]
-) -> None:
-    work = _project().works[_KEY]
-    project = _with(work.model_copy(update={"checks": [check for check in work.checks if check.field != "classification"]}))
+    project = _with(_found(_project().works[_KEY])) if found else _project()
     reference = _change("papers", lambda rows: rows[0].update(title=template))
     report = roundtrip.compare(reference, _change("papers", lambda rows: rows[0].update(title=projected)), project, **_INPUTS)
     assert (dict(report.counts), [difference.path for difference in report.unexplained]) == (counts, unexplained)

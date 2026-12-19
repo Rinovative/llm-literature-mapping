@@ -4,12 +4,10 @@ Responsibilities:
   - Hold the exclusive `fcntl.flock` lock of a permanent lock file through a descriptor of its own for a block and yield
     the file's status (`hold`); a lock another holder has, in this process or another, refuses
   - Refuse a folder whose mount has no file system type of `LOCAL_TYPES` (`require_local`), where `flock` is known to work
-  - Name the project lock file `PROJECT_LOCK`, the mutex of every writer of a project folder, and the review apply's
-    crash marker `PENDING`; `hold_project` is the lock of the writers other than that apply and its recovery and refuses
-    while a marker exists, so a killed apply is always recoverable
+  - Name the project lock file `PROJECT_LOCK`, the mutex of every writer of a project folder, which `hold_project` holds
   - Name the project's one reserved temporary file `SLOT`, through which every live write into the project is staged
-    under its lock, and clear what a killed holder left there (`clear_slot`), which every holder of the project lock
-    does before it loads or writes: `hold_project`, and the review apply and recovery under their own hold
+    under its lock, and clear what a killed holder left there (`clear_slot`), which `hold_project` does before its
+    holder loads or writes
   - Find the project folder a path resolves into (`enclosing_project`: the nearest folder holding `PROJECT_FILE`); from it
     resolve a new file's or folder's destination in its parent's real path with the project that parent lies in,
     refusing any entry already there (`resolve_new`), and refuse a run folder, cache or new project's parent that lies
@@ -52,7 +50,6 @@ import errno
 import fcntl
 import os
 import re
-import shlex
 import stat
 import tempfile
 from collections.abc import Iterator
@@ -60,8 +57,7 @@ from pathlib import Path
 
 MOUNTS = Path("/proc/mounts")  # the mount table the local file system check reads
 LOCAL_TYPES = frozenset({"zfs", "ext4", "xfs", "btrfs", "tmpfs"})  # local file systems, where flock is reliable; any other type refuses
-PROJECT_LOCK = ".review.lock"  # `<project>/.review.lock`: the review's apply and recover hold it, every other writer through `hold_project`
-PENDING = ".review.pending."  # `<project>/.review.pending.<run>`: the crash marker of a review apply; `hold_project` refuses while one exists
+PROJECT_LOCK = ".review.lock"  # `<project>/.review.lock`: every writer holds it through `hold_project`
 SLOT = ".project-write.file.tmp"  # `<project>/.project-write.file.tmp`: the temporary file of every live write into the project
 PROJECT_FILE = "project.yaml"  # the file that makes a folder a project folder
 _OCTAL = re.compile(r"\\([0-7]{3})")  # the escapes of /proc/mounts (a space is \040)
@@ -221,7 +217,7 @@ def hold(path: Path, held: str) -> Iterator[os.stat_result]:
 
 @contextlib.contextmanager
 def hold_project(project: Path, held: str) -> Iterator[os.stat_result]:
-    """Hold the project lock for a writer of the project folder, refuse under it while a review apply is pending recovery, and clear the slot.
+    """Hold the project lock for a writer of the project folder and clear the slot.
 
     Parameters
     ----------
@@ -233,16 +229,9 @@ def hold_project(project: Path, held: str) -> Iterator[os.stat_result]:
     Raises
     ------
     LockError
-        If the lock is held (as `hold`), an entry of any kind named `PENDING` and a run, a symbolic link included,
-        exists directly in the project (the message names each and the `recover` command), or the entry at `SLOT` is no
-        regular file (`clear_slot`).
+        If the lock is held (as `hold`) or the entry at `SLOT` is no regular file (`clear_slot`).
 
     """
     with hold(project / PROJECT_LOCK, held) as status:
-        if pending := sorted(entry.name for entry in project.iterdir() if entry.name.startswith(PENDING)):  # a link or a folder of the name counts
-            names = ", ".join(pending)
-            command = f"llm-literature-mapping review recover --project {shlex.quote(str(project))} --run <run>"
-            msg = f"{project} holds {names}: complete the pending review apply first with `{command}`"
-            raise LockError(msg)
         clear_slot(project)
         yield status

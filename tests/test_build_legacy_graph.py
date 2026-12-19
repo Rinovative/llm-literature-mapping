@@ -3,9 +3,8 @@
 Responsibilities:
   - Check a migration snapshot whose round trip passes: the page is written, the count of the explaining rule and
     `unexplained 0` are printed, the script exits 0 and `--report` writes the report
-  - Check a snapshot whose template titles lack the marker of the unchecked bibliographies: the rule `d2_marker`
-    explains it, and each work without checked bibliography, and without checked classification, is printed with its
-    concrete reason (a declared PDF without sha256, no PDF declared) and counted
+  - Check a snapshot whose template title lacks the label of a bibliography not found: the rule `d2_marker` explains
+    it, and each work whose bibliography was not found in OpenAlex or Crossref is printed and counted
   - Check a snapshot with an unexplained difference: the page is written and the script exits 1
   - Check a project that carries a check: the page is written, one line says that the round trip does not apply, the
     bibliography diagnostics are still printed, the script exits 0 and `--report` writes no file
@@ -17,7 +16,6 @@ Design principles:
   - The project folder is written by the migration's writer (`migration_run.write_project`); the config and the template
     are built from the helpers of test_outputs_legacy_dataset, where the template is the page of the projection itself
     (the snapshot), of one with an old PDF URL (explained by a rule) or of one with a changed title (unexplained)
-  - No PDF is filed, so the page-text cache is an empty folder and no binding is computed
 
 This module does NOT:
   - Test the projection, the page writer or the round-trip rules (test_outputs_legacy_dataset, test_outputs_legacy_roundtrip)
@@ -34,12 +32,12 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-from test_outputs_legacy_dataset import _COLUMNS, _KEYS, _SIDECAR, _project, _project_payloads, _template, _with_checks
+from test_outputs_legacy_dataset import _COLUMNS, _KEYS, _SIDECAR, _project, _project_payloads, _template
 
 from llm_literature_mapping.migration import migration_records as records
 from llm_literature_mapping.migration import migration_run as run
-from llm_literature_mapping.outputs import outputs_legacy_dataset as dataset
 from llm_literature_mapping.outputs import outputs_legacy_page as page
+from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migration" / "build_legacy_graph.py"
@@ -63,7 +61,15 @@ def _changed_title(paper: dict[str, Any]) -> None:
 
 
 def _legacy_title(paper: dict[str, Any]) -> None:
-    paper["title"] = paper["title"].split(dataset.MARKERS["de"])[0]  # the legacy page has no marker nor label; `d2_marker` explains both
+    paper["title"] = paper["title"].split(" [")[0]  # the legacy page has no label; `d2_marker` explains it
+
+
+def _with_check(project: store.Project) -> store.Project:
+    """Return the project with a check on its first work, as the review stored them (any digest: no output reads it)."""
+    binding = schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="x")
+    check = schema.Check(field="classification", outcome="confirmed", digest="0" * 64, evidence=binding, worker="w", checker="c", run="run1")
+    first = project.works[_KEYS[0]].model_copy(update={"checks": [check]})
+    return store.Project(project.settings, project.taxonomy, {**project.works, _KEYS[0]: first}, project.resources)
 
 
 def _arguments(
@@ -77,7 +83,6 @@ def _arguments(
     _write_project(tmp_path / "project", project)
     if sidecar is not None:
         (tmp_path / "project" / "reports" / "legacy_unmapped.json").write_text(json.dumps(sidecar), encoding="utf-8")
-    (tmp_path / "cache").mkdir()
     (tmp_path / "pdfs").mkdir()
     payloads = copy.deepcopy(_project_payloads(project))
     if edit is not None:
@@ -90,7 +95,6 @@ def _arguments(
         "template": template,
         "project": tmp_path / "project",
         "config": tmp_path / "config.yaml",
-        "cache": tmp_path / "cache",
         "out": tmp_path / "out.html",
     }
     arguments = [f"--{name}={path}" for name, path in given.items()]
@@ -120,19 +124,15 @@ def test_a_round_trip_that_passes_writes_the_page_and_the_report_and_exits_0(
     assert "unexplained\t0" in printed
 
 
-def test_the_marker_of_an_unchecked_bibliography_is_explained_and_its_work_listed(
+def test_the_label_of_a_bibliography_not_found_is_explained_and_its_work_listed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     status = _run(_arguments(tmp_path, _project(), edit=_legacy_title), monkeypatch)
     printed = capsys.readouterr().out
     assert status == 0
     assert "d2_marker\tpapers\t1\n" in printed
-    assert f"bibliography unchecked\t{_KEYS[0]}\tthe record of PDF {_KEYS[0]}.pdf has no sha256\n" in printed  # declared, not filed
-    assert f"bibliography unchecked\t{_KEYS[1]}\tno PDF declared\n" in printed
-    assert "unchecked bibliographies\t2\n" in printed
-    assert f"classification unchecked\t{_KEYS[0]}\tthe record of PDF {_KEYS[0]}.pdf has no sha256\n" in printed  # the same reasons
-    assert f"classification unchecked\t{_KEYS[1]}\tno PDF declared\n" in printed
-    assert "unchecked classifications\t2\n" in printed
+    assert all(f"bibliography not found in OpenAlex or Crossref\t{key}\n" in printed for key in _KEYS)
+    assert "works not found\t2\n" in printed
 
 
 def test_an_unexplained_difference_writes_the_page_and_exits_1(
@@ -147,14 +147,14 @@ def test_an_unexplained_difference_writes_the_page_and_exits_1(
 def test_a_project_with_checks_skips_the_round_trip_and_writes_no_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    status = _run(_arguments(tmp_path, _with_checks(_project()), report=True), monkeypatch)
+    status = _run(_arguments(tmp_path, _with_check(_project()), report=True), monkeypatch)
     printed = capsys.readouterr().out
     assert status == 0
     assert (tmp_path / "out.html").is_file()
     assert not (tmp_path / "report.md").exists()
     assert "the round trip (the migration's acceptance) does not apply" in printed
     assert "unexplained" not in printed
-    assert "unchecked bibliographies\t2\n" in printed  # the diagnostics stay without the round trip
+    assert "works not found\t2\n" in printed  # the diagnostics stay without the round trip
 
 
 def test_a_legacy_sidecar_that_is_no_json_object_ends_the_script_with_a_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

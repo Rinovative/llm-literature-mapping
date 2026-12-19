@@ -40,17 +40,16 @@ Notes:
     - null_work: `resources[].work` null in the template, absent in the projection, of a resource without describing work
     - null_page: `resources[].connections[].pg` null in the template, absent in the projection, of a work link whose
       locator has no page
-    - d2_marker: the item behind a shown text is not checked against the current PDF (`outputs_checks.checked`, the
-      projection's rule), the template holds the record text and the projection it with the marker of the project
-      language; the shown texts are the statements, relation texts, resource texts (`resources[].workReason`,
+    - d2_marker: the item behind a shown text is not `verified` (`outputs_checks.item_status`, the projection's rule),
+      the template holds the record text and the projection it with the marker of the project language; the shown
+      texts are the statements, relation texts, resource texts (`resources[].workReason`,
       `resources[].connections[].reason`), the description of a work's only application evidence the projection
-      marks (a note joined from several evidences is not explained) and a paper title, marked by its bibliography's
-      state (`title_marker`: the D2 marker while unverified, the agent's marker when verified by agent, then the
-      classification label while the classification is unchecked); `canonical_merge` and `migration_rule` compare a
-      title with that marker too. A paper title both sides hold alike is unexplained where it is the record's title
-      bare or followed by a marker of `MARKERS` or `outputs_checks.AGENT_MARKERS`, with or without a label of
-      `outputs_checks.CLASSIFICATION_LABELS`, other than the marker and label its state needs, also where it needs
-      none; any other equal title, one that merely starts with the record's title included, is not compared
+      marks (a note joined from several evidences is not explained) and a paper title, marked by its bibliography
+      (`title_marker`: the label of `outputs_checks.BIBLIOGRAPHY_LABELS` while not found); `canonical_merge` and
+      `migration_rule` compare a title with that marker too. A paper title both sides hold alike is unexplained where
+      it is the record's title bare or followed by a marker of `MARKERS` or a label of
+      `outputs_checks.BIBLIOGRAPHY_LABELS`, other than the marker its state needs, also where it needs none; any
+      other equal title, one that merely starts with the record's title included, is not compared
     - pdf_target: `papers[].pdf` is `pdf_base` plus the filed PDF's name; an idea's target is exactly the derived PDF
       target and the template's is a PDF target or absent
     - access_union: the projection's access entry holds its template value, the union of both template tables
@@ -216,16 +215,10 @@ def _walk(path: tuple[str, ...], reference: Any, projected: Any, found: list[Dif
 class _Rules:
     """The named rules of the bridge, bound to the reference, the projection, the project and the projection's inputs."""
 
-    def __init__(  # noqa: PLR0913 - the two payloads, the project and the projection's three inputs
-        self,
-        reference: PagePayloads,
-        projected: PagePayloads,
-        project: store.Project,
-        graph_columns: Mapping[str, str],
-        pdf_base: str,
-        bindings: Mapping[str, schema.EvidenceBinding],
+    def __init__(
+        self, reference: PagePayloads, projected: PagePayloads, project: store.Project, graph_columns: Mapping[str, str], pdf_base: str
     ) -> None:
-        self.reference, self.pdf_base, self.bindings, self.language = reference, pdf_base, bindings, project.settings.language
+        self.reference, self.pdf_base, self.language = reference, pdf_base, project.settings.language
         self.marker = MARKERS[self.language]
         self.columns = dict(graph_columns)  # page conservation key -> matrix column
         self.works = {work.legacy_id: work for work in project.works.values()}
@@ -274,10 +267,10 @@ class _Rules:
         return (resource, links[int(path[3])]) if resource is not None and int(path[3]) < len(links) else None
 
     def marked(self, owner: _Owner, item: str, text: str) -> str:
-        """Return a shown text as the projection marks it: a paper title by its bibliography's state (`title_marker`), another unless checked."""
+        """Return a shown text as the projection marks it: a paper title by its bibliography (`title_marker`), another unless `verified`."""
         if item == "metadata.title" and isinstance(owner, schema.Work):
-            return text + title_marker(self.bindings, owner, self.language)
-        return text if checks.checked(self.bindings, owner, item) else text + self.marker
+            return text + title_marker(owner, self.language)
+        return text if checks.item_status(owner, item) == "verified" else text + self.marker
 
     def canonical(self, owner: _Owner, field: str, default: object, item: str | None) -> object:
         """Return what the projection writes for the record value at a field path.
@@ -412,10 +405,9 @@ class _Rules:
             work = self.works.get(legacy)
             if work is None or not isinstance(title, str) or not _same(self.titles[0].get(legacy, _ABSENT), title):
                 continue  # no work, or the walk found the titles differ and the rules judge them
-            bare, needed = work.metadata.title, title_marker(self.bindings, work, self.language)
-            states = ("", *MARKERS.values(), *checks.AGENT_MARKERS.values())
-            labels = ("", *(f" [{label}]" for label in checks.CLASSIFICATION_LABELS.values()))
-            wrong = {bare + state + label for state in states for label in labels} - {bare + needed}  # missing, another or obsolete
+            bare, needed = work.metadata.title, title_marker(work, self.language)
+            states = ("", *MARKERS.values(), *(f" [{label}]" for label in checks.BIBLIOGRAPHY_LABELS.values()))
+            wrong = {bare + state for state in states} - {bare + needed}  # missing, another or obsolete
             if title in wrong:
                 found.append(Difference(("papers", legacy, "title"), title, title))
         return found
@@ -439,14 +431,8 @@ def applies(project: store.Project) -> bool:
     return not any(owner.checks for owner in owners) and all(entry.run == migration_rules.RUN for owner in owners for entry in owner.audit)
 
 
-def compare(  # noqa: PLR0913 - the two payloads, the project and the projection's three inputs
-    reference: PagePayloads,
-    projected: PagePayloads,
-    project: store.Project,
-    *,
-    graph_columns: Mapping[str, str],
-    pdf_base: str,
-    bindings: Mapping[str, schema.EvidenceBinding],
+def compare(
+    reference: PagePayloads, projected: PagePayloads, project: store.Project, *, graph_columns: Mapping[str, str], pdf_base: str
 ) -> RoundTripReport:
     """Compare a template's payloads with the projected ones and explain each difference by a named rule.
 
@@ -465,8 +451,6 @@ def compare(  # noqa: PLR0913 - the two payloads, the project and the projection
         The projection's map of page conservation key to matrix column.
     pdf_base : str
         The projection's prefix of a filed PDF's name.
-    bindings : Mapping[str, schema.EvidenceBinding]
-        The projection's current binding of each work's PDF by work key, so the D2 rule judges as the projection marked.
 
     Returns
     -------
@@ -500,7 +484,7 @@ def compare(  # noqa: PLR0913 - the two payloads, the project and the projection
         ("evidenceNames", reference.legend, projected.legend),
     ):
         _walk((name,), dict(old), dict(new), found)
-    rules = _Rules(reference, projected, project, graph_columns, pdf_base, bindings)
+    rules = _Rules(reference, projected, project, graph_columns, pdf_base)
     counts, unexplained = Counter[tuple[str, str]](), [*fixed, *rules.unmarked_titles()]
     for difference in found:
         if (rule := rules.explain(difference)) is None:

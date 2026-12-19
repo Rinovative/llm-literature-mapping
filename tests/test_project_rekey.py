@@ -1,4 +1,4 @@
-"""Tests of the one-time re-key of a project folder: final names for the works with a checked bibliography, references and PDFs.
+"""Tests of the one-time re-key of a project folder: final names from the stored records, references and PDFs.
 
 Responsibilities:
   - Build one small project folder once per session that holds every reference kind once: an exclusion, a hierarchy
@@ -6,27 +6,24 @@ Responsibilities:
     implementation ids on both ends, PDF source references, a resource's `described_by` and work link, and alternatives
     with selectors and values at every reference position beside values that merely equal an old name, an audit entry
     (readings with an old implementation id, an old work key of a gone item and an old PDF source), a resource origin
-    URL equal to an old PDF name, the legacy sidecar and the PDF source list; its work Alpha holds four current
-    bibliographic checks against its filed PDF, its work Beta has no PDF
-  - Check the renaming of the checked work whose year changed with its file, PDF and every reference, alternative values
-    that change only at reference positions, the retained work without PDF, the four checks copied verbatim and current
-    against the renamed PDF, the reports and carried files, and the load of the result
-  - Check the admission: a work with stale stamps, a missing declared PDF or no stamps keeps its names with the reason
-    next to a renamed checked work, and so does a work whose PDF PDFium cannot read, whose page-text cache entry is
-    refused, whose four stamps hold one stale or whose PDF record has no sha256 (its filed PDF is copied without a
-    comparison); a retained key or PDF name stays reserved without regard to case, a key that fits its data is kept
-    against a changed work with deterministic collision suffixes, and a checked surname without transliteration keeps
-    its names with the status "checked, naming unresolved"; a bibliography verified by agent on page images is admitted
-    also without usable text, while four current checks on mixed evidence keep the names
+    URL equal to an old PDF name, the legacy sidecar and the PDF source list; its work Alpha holds four bibliographic
+    checks and a filed PDF, its work Beta has no PDF and no bibliography
+  - Check the renaming of the work whose year changed with its file, PDF and every reference, alternative values that
+    change only at reference positions, the work without PDF, the four checks copied verbatim, the reports and carried
+    files, and the load of the result
+  - Check the naming rule: a work without PDF and checks, or with a PDF PDFium cannot read, gets its key from the record,
+    a PDF record without sha256 is copied without a comparison, display-name families are the last word of each name; a
+    work without year or with a surname without transliteration keeps its names with the status "checked, naming
+    unresolved"; a retained key or PDF name stays reserved without regard to case, and a key that fits its data is kept
+    against a changed work with deterministic collision suffixes
   - Check that an audit entry is copied as history, only the implementation selector of its path renamed, that
     `origin_url` stays, and that a PDF source path holding U+2028 is carried intact
   - Check the refusals, one per class (a statement or resource check, a re-keyed source, an invalid source, a sha256
     mismatch, also of bytes PDFium cannot read, an undeclared PDF, a folder under a declared PDF name, a PDF source row
     of no work or with another work's PDF, keys or PDF names that repeat without regard to case, a retained PDF name that
-    is another retained work's bare name, a cache inside the source or missing, a copy whose PDF gives another binding,
-    a copy that lost a stamp or does not load, a failed PDF copy or report write, an existing target, a target that
-    resolves into the source or into another project, a target that appears during the build) and that a refusal or a
-    failed publication
+    is another retained work's bare name, a copy that does not load, a failed PDF copy or report write, an existing
+    target, a target that resolves into the source or into another project, a target that appears during the build) and
+    that a refusal or a failed publication
     leaves no target, no partial folder and an unchanged source (but for its permanent lock file), also for a target
     written with `..`
   - Check that the source's project lock is held through the publication, so a writer of the source refuses then, and
@@ -37,15 +34,13 @@ Responsibilities:
 Design principles:
   - The mount table names the root as ext4, so the source's lock is taken wherever the tests run
   - Folders are written by `write_record` from validated dictionaries; tests that need another source copy the template
-  - Every filed PDF has the same bytes, so one binding, computed once per session into the session's page-text cache, is
-    the current binding of every checked work
+  - Every filed PDF has the same bytes, so one binding, computed once per session into the session's page-text cache,
+    stamps the checks of Alpha
 
 This module does NOT:
-  - Test the key rule itself (test_project_keys owns it), the check digest (test_project_checks) or the store's
-    validation (test_project_store)
+  - Test the key rule itself (test_project_keys owns it) or the store's validation (test_project_store)
 """
 
-import dataclasses
 import hashlib
 import os
 import shutil
@@ -59,7 +54,6 @@ from test_outputs_xlsx import _pdf
 
 from llm_literature_mapping import common
 from llm_literature_mapping.evidence import evidence_text as text
-from llm_literature_mapping.project import project_checks as checks
 from llm_literature_mapping.project import project_rekey as rekey
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
@@ -127,7 +121,6 @@ REPORTS = {
         map(store.pdf_sources_row, [store.PDF_SOURCES_HEADER, (OLD, OLD_PDF, "legacy/alpha.pdf", SHA), (BETA, "", "legacy/beta.pdf", "")])
     ),
 }
-ALL_PATHS = ", ".join(sorted(schema.BIBLIOGRAPHIC_PATHS))
 LEE = "2019_Lee_Gamma_model"  # its checked data (`_lee`) give 2020_Lee_Gamma_model
 REPEATED = "declared by more than one work, compared without regard to case"
 BARE = "the bare PDF name of another retained work without PDF"
@@ -160,9 +153,8 @@ def _lee(key: str, family: str = "Lee") -> dict[str, Any]:
 
 def _stamped(data: dict[str, Any], binding: schema.EvidenceBinding) -> dict[str, Any]:
     """Return the work data with the four bibliographic checks against the binding."""
-    work, evidence = schema.Work.model_validate(data), binding.model_dump(mode="json")
-    stamp = {"outcome": "confirmed", "evidence": evidence, "worker": "w", "checker": "c", "run": "title"}
-    made = [stamp | {"field": path, "digest": checks.item_digest(work, path, binding)} for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
+    stamp = {"outcome": "confirmed", "evidence": binding.model_dump(mode="json"), "worker": "w", "checker": "c", "run": "title"}
+    made = [stamp | {"field": path, "digest": "d" * 64} for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]  # kept as stored, never recomputed
     return data | {"checks": made}
 
 
@@ -210,6 +202,7 @@ BETA_WORK = _work(
     "Jones (2021)",
     2021,
     "Beta method",
+    {"authors": ["Anna Jones"]},
     implementations=[_implementation("I2")],
     relations=[
         {
@@ -297,7 +290,8 @@ def binding(cache: Path, tmp_path_factory: pytest.TempPathFactory) -> schema.Evi
     """Return the current binding of PDF_BYTES, the binding of every filed PDF."""
     probe = tmp_path_factory.mktemp("probe") / "probe.pdf"
     probe.write_bytes(PDF_BYTES)
-    return checks.binding(text.load_page_texts(probe, cache))
+    texts = text.load_page_texts(probe, cache)
+    return schema.EvidenceBinding(pdf_sha256=texts.sha256, pages_sha256=texts.pages_sha256, extractor=texts.extractor)
 
 
 @pytest.fixture(scope="session")
@@ -311,19 +305,19 @@ def template(tmp_path_factory: pytest.TempPathFactory, binding: schema.EvidenceB
 
 
 @pytest.fixture(scope="session")
-def rekeyed(template: Path, cache: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[rekey.RekeyResult, Path]:
+def rekeyed(template: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[rekey.RekeyResult, Path]:
     """Return the result and the folder of the re-keyed template."""
     target = tmp_path_factory.mktemp("rekeyed") / "out"
     with pytest.MonkeyPatch.context() as patch:  # a session fixture sets up before the autouse one
         patch.setattr(common.locks, "MOUNTS", _mount_table(tmp_path_factory))
-        return rekey.rekey_project(template, target, cache), target
+        return rekey.rekey_project(template, target), target
 
 
-def test_a_changed_year_renames_the_checked_work_with_every_reference(rekeyed: tuple[rekey.RekeyResult, Path]) -> None:
+def test_a_changed_year_renames_the_work_with_every_reference(rekeyed: tuple[rekey.RekeyResult, Path]) -> None:
     result, target = rekeyed
     project = store.load_project(target)
     assert (dict(result.keys), result.changed_keys, result.changed_pdf_names) == ({OLD: NEW, BETA: BETA}, 1, 1)
-    assert dict(result.retained) == {BETA: (rekey.UNCHECKED, "no PDF declared")}
+    assert dict(result.retained) == {}
     assert sorted(path.name for path in (target / "works").iterdir()) == [f"{NEW}.yaml", f"{BETA}.yaml"]
     alpha, beta = project.works[NEW], project.works[BETA]
     assert (alpha.key, alpha.legacy_id) == (NEW, f"L-{OLD}")
@@ -346,8 +340,8 @@ def test_a_changed_year_renames_the_checked_work_with_every_reference(rekeyed: t
     assert [link.work for link in resource.work_links] == [NEW]
 
 
-def test_the_four_checks_are_copied_verbatim_and_hold_against_the_renamed_pdf(
-    rekeyed: tuple[rekey.RekeyResult, Path], template: Path, cache: Path, binding: schema.EvidenceBinding
+def test_the_four_checks_are_copied_verbatim_with_the_renamed_pdf_in_the_bibliography(
+    rekeyed: tuple[rekey.RekeyResult, Path], template: Path
 ) -> None:
     _, target = rekeyed
     alpha = store.load_project(target).works[NEW]
@@ -355,8 +349,6 @@ def test_the_four_checks_are_copied_verbatim_and_hold_against_the_renamed_pdf(
     bibliography = alpha.metadata.bibliography
     assert bibliography is not None
     assert {locator.source.ref for locator in (bibliography.title, bibliography.byline, bibliography.year) if locator is not None} == {NEW_PDF}
-    assert checks.binding(text.load_page_texts(target / "pdfs" / NEW_PDF, cache)) == binding
-    assert all(checks.is_checked(alpha, path, binding) for path in schema.BIBLIOGRAPHIC_PATHS)
 
 
 def test_alternative_values_change_only_at_reference_positions(rekeyed: tuple[rekey.RekeyResult, Path]) -> None:
@@ -398,7 +390,7 @@ def test_the_pdf_is_copied_under_its_new_name_and_the_reports_are_written_and_ca
         f"{OLD}\t{NEW}\t{OLD_PDF}\t{NEW_PDF}",
         f"{BETA}\t{BETA}\t\t",
     ]
-    assert f"| {BETA} | {rekey.UNCHECKED} | no PDF declared |" in (target / "reports" / "rekey.md").read_text(encoding="utf-8").splitlines()
+    assert "- retained: 0" in (target / "reports" / "rekey.md").read_text(encoding="utf-8").splitlines()
     sidecar = Path("reports") / "legacy_unmapped.json"
     assert (target / sidecar).read_bytes() == (template / sidecar).read_bytes()  # its date keys use the preserved legacy ids
     assert (target / store.PDF_SOURCES).read_text(encoding="utf-8").splitlines()[1:] == [
@@ -409,100 +401,55 @@ def test_the_pdf_is_copied_under_its_new_name_and_the_reports_are_written_and_ca
     assert sorted(path.name for path in target.iterdir()) == ["pdfs", "project.yaml", "reports", "resources", "taxonomy", "works"]
 
 
-def test_a_pdf_source_path_with_a_line_separator_is_carried_intact(template: Path, tmp_path: Path, cache: Path) -> None:
+def test_a_pdf_source_path_with_a_line_separator_is_carried_intact(template: Path, tmp_path: Path) -> None:
     source = shutil.copytree(template, tmp_path / "project")
     path = "legacy/al\N{LINE SEPARATOR}pha.pdf"  # a valid value of the list (`pdf_sources_row`), no line break of its rows
     rows = [store.PDF_SOURCES_HEADER, (OLD, OLD_PDF, path, SHA)]
     (source / store.PDF_SOURCES).write_text("".join(map(store.pdf_sources_row, rows)), encoding="utf-8")
-    rekey.rekey_project(source, tmp_path / "out", cache)
+    rekey.rekey_project(source, tmp_path / "out")
     carried = (tmp_path / "out" / store.PDF_SOURCES).read_text(encoding="utf-8")
     assert carried == "".join(map(store.pdf_sources_row, [store.PDF_SOURCES_HEADER, (NEW, NEW_PDF, path, SHA)]))
 
 
-def test_only_a_work_with_four_current_checks_gets_a_new_name(tmp_path: Path, cache: Path, binding: schema.EvidenceBinding) -> None:
-    checked, stale, missing, unstamped = (f"{year}_Lee_Gamma_model" for year in (2019, 2018, 2017, 2016))
-    stale_binding = binding.model_copy(update={"extractor": "older"})
-    works = [_stamped(_lee(checked), binding), _stamped(_lee(stale), stale_binding), _stamped(_lee(missing), binding), _lee(unstamped)]
-    pdfs = {f"{key}.pdf": PDF_BYTES for key in (checked, stale, unstamped)}  # the declared PDF of `missing` is not filed
-    source = _write_folder(tmp_path / "project", works, [], pdfs, referencing=False)
-    result = rekey.rekey_project(source, tmp_path / "out", cache)
-    assert dict(result.keys) == {unstamped: unstamped, missing: missing, stale: stale, checked: "2020_Lee_Gamma_model"}
-    assert dict(result.retained) == {
-        unstamped: (rekey.UNCHECKED, f"missing or stale checks of {ALL_PATHS}"),
-        missing: (rekey.UNCHECKED, f"PDF {missing}.pdf is missing"),
-        stale: (rekey.UNCHECKED, f"missing or stale checks of {ALL_PATHS}"),
-    }
-    copied, original = store.load_project(tmp_path / "out"), store.load_project(source)
-    assert all(copied.works[key] == original.works[key] for key in (stale, missing, unstamped))  # stale stamps stay as history
-    assert _files(tmp_path / "out" / "pdfs") == {"2020_Lee_Gamma_model.pdf": PDF_BYTES, f"{stale}.pdf": PDF_BYTES, f"{unstamped}.pdf": PDF_BYTES}
-    report = (tmp_path / "out" / "reports" / "rekey.md").read_text(encoding="utf-8")
-    assert all(f"| {key} | {rekey.UNCHECKED} |" in report for key in (stale, missing, unstamped))
+def test_a_work_without_pdf_and_checks_or_with_an_unreadable_pdf_gets_its_key_from_the_record(tmp_path: Path) -> None:
+    bare, unreadable = "2018_Lee_Delta_model", "2017_Lee_Gamma_model"
+    broken = _lee(unreadable)
+    broken["metadata"]["pdf"]["sha256"] = hashlib.sha256(b"no PDF").hexdigest()  # the record names these bytes, PDFium cannot read them
+    works = [_work(bare, "Lee (2020)", 2020, "Delta model", {"authors": ["Anna Lee"]}), broken]
+    source = _write_folder(tmp_path / "project", works, [], {f"{unreadable}.pdf": b"no PDF"}, referencing=False)
+    result = rekey.rekey_project(source, tmp_path / "out")
+    assert dict(result.keys) == {unreadable: "2020_Lee_Gamma_model", bare: "2020_Lee_Delta_model"}
+    assert dict(result.retained) == {}
+    assert _files(tmp_path / "out" / "pdfs") == {"2020_Lee_Gamma_model.pdf": b"no PDF"}
+    assert store.load_project(tmp_path / "out").works["2020_Lee_Delta_model"].metadata.pdf is None
 
 
-def _on_images(data: dict[str, Any], pdf: bytes) -> dict[str, Any]:
-    """Return the work data with the four bibliographic checks on page images of the PDF, as the image readers write them."""
-    work = schema.Work.model_validate(data)
-    evidence = schema.ImageBinding(pdf_sha256=hashlib.sha256(pdf).hexdigest(), pages=[1], images_sha256="b" * 64, render="png/1")
-    stamp = {"outcome": "corrected", "evidence": evidence.model_dump(mode="json"), "worker": "w", "checker": "c", "run": "images"}
-    made = [stamp | {"field": path, "digest": checks.item_digest(work, path, evidence)} for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
-    return data | {"checks": made}
-
-
-def test_a_bibliography_verified_on_page_images_gets_a_new_name_also_without_usable_text(tmp_path: Path, cache: Path) -> None:
-    blank = _pdf(("",))  # a page without text layer
-    work = _lee(LEE)
-    work["metadata"]["pdf"]["sha256"] = hashlib.sha256(blank).hexdigest()
-    source = _write_folder(tmp_path / "project", [_on_images(work, blank)], [], {f"{LEE}.pdf": blank}, referencing=False)
-    result = rekey.rekey_project(source, tmp_path / "out", cache)
-    assert (dict(result.keys), dict(result.retained)) == ({LEE: "2020_Lee_Gamma_model"}, {})
-
-
-def test_four_current_checks_on_mixed_evidence_keep_the_names(binding: schema.EvidenceBinding) -> None:
-    data = _stamped(_lee(LEE), binding)
-    data["checks"][0] = _on_images(_lee(LEE), PDF_BYTES)["checks"][0]  # one on the page images, three on the page texts
-    assert rekey.classify(schema.Work.model_validate(data), binding) == (rekey.UNCHECKED, checks.MIXED_EVIDENCE)
-
-
-def _retained(folder: Path, work: dict[str, Any], pdf: bytes, cache: Path) -> tuple[str, str]:
-    """Re-key a project of the one work with its PDF filed, check its identity row, and return its status and reason."""
-    key = work["key"]
-    source = _write_folder(folder / "project", [work], [], {f"{key}.pdf": pdf}, referencing=False)
-    result = rekey.rekey_project(source, folder / "out", cache)
-    assert f"{key}\t{key}\t{key}.pdf\t{key}.pdf" in (folder / "out" / "reports" / "rekey.tsv").read_text(encoding="utf-8").splitlines()
-    return result.retained[key]
-
-
-def test_a_pdf_that_pdfium_cannot_read_keeps_its_names_with_the_reason(tmp_path: Path, cache: Path, binding: schema.EvidenceBinding) -> None:
-    work = _stamped(_lee(LEE), binding)
-    work["metadata"]["pdf"]["sha256"] = hashlib.sha256(b"no PDF").hexdigest()  # the record names these bytes
-    status, reason = _retained(tmp_path, work, b"no PDF", cache)
-    assert status == rekey.UNCHECKED
-    assert reason.startswith(f"PDF {LEE}.pdf cannot be read: ")
-    assert _files(tmp_path / "out" / "pdfs") == {f"{LEE}.pdf": b"no PDF"}  # copied, its bytes hashed against the record
-
-
-def test_a_pdf_record_without_sha256_keeps_the_names_and_its_pdf_is_copied_without_comparison(tmp_path: Path, cache: Path) -> None:
+def test_a_pdf_record_without_sha256_is_copied_without_comparison(tmp_path: Path) -> None:
     work = _lee(LEE)
     work["metadata"]["pdf"] = {"name": f"{LEE}.pdf"}  # no sha256: nothing to compare the filed bytes with
-    assert _retained(tmp_path, work, b"%PDF unrecorded", cache) == (rekey.UNCHECKED, f"the record of PDF {LEE}.pdf has no sha256")
-    assert _files(tmp_path / "out" / "pdfs") == {f"{LEE}.pdf": b"%PDF unrecorded"}
+    source = _write_folder(tmp_path / "project", [work], [], {f"{LEE}.pdf": b"%PDF unrecorded"}, referencing=False)
+    assert dict(rekey.rekey_project(source, tmp_path / "out").keys) == {LEE: "2020_Lee_Gamma_model"}
+    assert _files(tmp_path / "out" / "pdfs") == {"2020_Lee_Gamma_model.pdf": b"%PDF unrecorded"}
 
 
-def test_a_refused_page_text_cache_entry_keeps_the_names_with_the_reason(tmp_path: Path, binding: schema.EvidenceBinding) -> None:
-    refusing = tmp_path / "cache"
-    refusing.mkdir()
-    (refusing / f"{SHA}.json").write_text("{}", encoding="utf-8")  # the entry of the PDF, without the keys of a cache file
-    status, reason = _retained(tmp_path, _stamped(_lee(LEE), binding), PDF_BYTES, refusing)
-    assert status == rekey.UNCHECKED
-    assert reason.startswith(f"page texts of {LEE}.pdf refused: ")
+def test_display_name_families_are_the_last_word_when_no_bibliography_is_stored(tmp_path: Path) -> None:
+    key = "2016_Old_Epsilon_model"
+    work = _work(key, "Lee (2020)", 2020, "Epsilon model", {"authors": ["Anna Maria Lee", "Bob van Dyke", "Cy Wu"]})
+    source = _write_folder(tmp_path / "project", [work], [], {}, referencing=False)
+    result = rekey.rekey_project(source, tmp_path / "out")
+    assert dict(result.keys) == {key: "2020_Lee_Dyke_etal_Epsilon_model"}  # the first two last words, et al. from three names on
 
 
-def test_three_current_stamps_beside_a_stale_one_keep_the_names_with_the_stale_path(
-    tmp_path: Path, cache: Path, binding: schema.EvidenceBinding
-) -> None:
-    work, stale = _stamped(_lee(LEE), binding), _stamped(_lee(LEE), binding.model_copy(update={"extractor": "older"}))
-    work["checks"] = [*work["checks"][:3], stale["checks"][3]]  # the checks in path order: metadata.year is stale
-    assert _retained(tmp_path, work, PDF_BYTES, cache) == (rekey.UNCHECKED, "missing or stale checks of metadata.year")
+def test_a_work_without_year_keeps_its_names_with_the_reason(tmp_path: Path) -> None:
+    key = "nd_Lee_Zeta_model"
+    work = _work(key, "Lee (2020)", 2020, "Zeta model", {"authors": ["Anna Lee"], "year": None, "pdf": {"name": f"{key}.pdf"}})
+    source = _write_folder(tmp_path / "project", [work], [], {f"{key}.pdf": b"%PDF"}, referencing=False)
+    result = rekey.rekey_project(source, tmp_path / "out")
+    assert dict(result.keys) == {key: key}
+    assert result.retained[key] == (rekey.UNRESOLVED, "the record has no year")
+    assert _files(tmp_path / "out" / "pdfs") == {f"{key}.pdf": b"%PDF"}
+    report = (tmp_path / "out" / "reports" / "rekey.md").read_text(encoding="utf-8").splitlines()
+    assert f"| {key} | {rekey.UNRESOLVED} | the record has no year |" in report
 
 
 @pytest.mark.parametrize(
@@ -510,34 +457,30 @@ def test_three_current_stamps_beside_a_stale_one_keep_the_names_with_the_stale_p
     [("2020_lee_Gamma_model", None), ("2020_Lee_Gamma", "2020_Lee_Gamma_model.pdf")],
     ids=["key-without-regard-to-case", "pdf-name"],
 )
-def test_a_retained_key_or_pdf_name_stays_reserved(tmp_path: Path, cache: Path, binding: schema.EvidenceBinding, held: str, pdf: str | None) -> None:
-    retained = _work(held, "Kim (2021)", 2021, "Other", {"pdf": {"name": pdf}} if pdf else None)
-    admitted = _stamped(_lee("2019_Lee_Gamma_model"), binding)  # its unsuffixed candidate 2020_Lee_Gamma_model is held
-    source = _write_folder(tmp_path / "project", [retained, admitted], [], {"2019_Lee_Gamma_model.pdf": PDF_BYTES}, referencing=False)
-    result = rekey.rekey_project(source, tmp_path / "out", cache)
+def test_a_retained_key_or_pdf_name_stays_reserved(tmp_path: Path, held: str, pdf: str | None) -> None:
+    retained = _work(held, "Kim (2021)", 2021, "Other", {"year": None} | ({"pdf": {"name": pdf}} if pdf else {}))
+    named = _lee("2019_Lee_Gamma_model")  # its unsuffixed candidate 2020_Lee_Gamma_model is held
+    source = _write_folder(tmp_path / "project", [retained, named], [], {"2019_Lee_Gamma_model.pdf": PDF_BYTES}, referencing=False)
+    result = rekey.rekey_project(source, tmp_path / "out")
     assert dict(result.keys) == {held: held, "2019_Lee_Gamma_model": "2020a_Lee_Gamma_model"}
-    assert result.retained[held][0] == rekey.UNCHECKED
+    assert result.retained[held][0] == rekey.UNRESOLVED
     assert sorted(store.load_project(tmp_path / "out").works) == sorted([held, "2020a_Lee_Gamma_model"])
 
 
-def test_a_key_that_fits_its_data_is_kept_and_collisions_get_suffixes_in_key_order(
-    tmp_path: Path, cache: Path, binding: schema.EvidenceBinding
-) -> None:
-    old_keys = ["2018_Lee_Gamma_model", "2019_Lee_Gamma_model", "2020_Lee_Gamma_model"]  # the checked data of each says 2020
+def test_a_key_that_fits_its_data_is_kept_and_collisions_get_suffixes_in_key_order(tmp_path: Path) -> None:
+    old_keys = ["2018_Lee_Gamma_model", "2019_Lee_Gamma_model", "2020_Lee_Gamma_model"]  # the data of each says 2020
     pdfs = {f"{key}.pdf": PDF_BYTES for key in old_keys}
-    source = _write_folder(tmp_path / "project", [_stamped(_lee(key), binding) for key in old_keys], [], pdfs, referencing=False)
+    source = _write_folder(tmp_path / "project", [_lee(key) for key in old_keys], [], pdfs, referencing=False)
     expected = [(old_keys[0], "2020a_Lee_Gamma_model"), (old_keys[1], "2020b_Lee_Gamma_model"), (old_keys[2], old_keys[2])]
-    assert list(rekey.rekey_project(source, tmp_path / "first", cache).keys.items()) == expected
-    assert list(rekey.rekey_project(source, tmp_path / "second", cache).keys.items()) == expected
+    assert list(rekey.rekey_project(source, tmp_path / "first").keys.items()) == expected
+    assert list(rekey.rekey_project(source, tmp_path / "second").keys.items()) == expected
     assert sorted(store.load_project(tmp_path / "first").works) == sorted(new for _, new in expected)
 
 
-def test_a_checked_surname_without_transliteration_keeps_its_names_with_the_reason(
-    tmp_path: Path, cache: Path, binding: schema.EvidenceBinding
-) -> None:
+def test_a_surname_without_transliteration_keeps_its_names_with_the_reason(tmp_path: Path) -> None:
     key = "2019_Li_Gamma_model"
-    source = _write_folder(tmp_path / "project", [_stamped(_lee(key, family="李"), binding)], [], {f"{key}.pdf": PDF_BYTES}, referencing=False)
-    result = rekey.rekey_project(source, tmp_path / "out", cache)
+    source = _write_folder(tmp_path / "project", [_lee(key, family="李")], [], {f"{key}.pdf": PDF_BYTES}, referencing=False)
+    result = rekey.rekey_project(source, tmp_path / "out")
     assert dict(result.keys) == {key: key}
     status, reason = result.retained[key]
     assert status == rekey.UNRESOLVED
@@ -587,15 +530,13 @@ def _append(path: Path, line: str) -> None:
         "pdf-source-with-another-works-pdf",
     ],
 )
-def test_a_refusal_leaves_no_target_and_an_unchanged_source(
-    template: Path, tmp_path: Path, cache: Path, edit: Callable[[Path], object], message: str
-) -> None:
+def test_a_refusal_leaves_no_target_and_an_unchanged_source(template: Path, tmp_path: Path, edit: Callable[[Path], object], message: str) -> None:
     source = shutil.copytree(template, tmp_path / "project")
     edit(source)
     before = _files(source)
     (tmp_path / "out").mkdir()
     with pytest.raises(ValueError, match=message):
-        rekey.rekey_project(source, tmp_path / "out" / "project", cache)
+        rekey.rekey_project(source, tmp_path / "out" / "project")
     assert _files(source) == before
     assert list((tmp_path / "out").iterdir()) == []  # no target and no partial folder
 
@@ -612,40 +553,13 @@ def test_a_refusal_leaves_no_target_and_an_unchanged_source(
     ids=["same-pdf-name", "pdf-names-by-case", "keys-by-case", "pdf-name-is-a-bare-reservation", "bare-reservation-by-case"],
 )
 def test_names_two_works_hold_without_regard_to_case_are_refused_before_anything_is_written(
-    tmp_path: Path, cache: Path, named: list[tuple[str, str | None]], message: str
+    tmp_path: Path, named: list[tuple[str, str | None]], message: str
 ) -> None:
     works = [_work(key, "Lee (2020)", 2020, "Gamma", {"pdf": {"name": pdf}} if pdf else None) for key, pdf in named]
     source = _write_folder(tmp_path / "project", works, [], {}, referencing=False)
     with pytest.raises(ValueError, match=message):
-        rekey.rekey_project(source, tmp_path / "out", cache)
+        rekey.rekey_project(source, tmp_path / "out")
     assert [path.name for path in tmp_path.iterdir()] == ["project"]
-
-
-@pytest.mark.parametrize("inside", [True, False], ids=["inside-the-source", "missing"])
-def test_a_cache_inside_the_source_or_missing_is_refused(template: Path, tmp_path: Path, *, inside: bool) -> None:
-    source = shutil.copytree(template, tmp_path / "project")
-    cache = source / "cache" if inside else tmp_path / "absent"
-    if inside:
-        cache.mkdir()
-    before = _files(source)
-    refusal, message = (common.locks.LockError, "inside the project folder") if inside else (ValueError, "must be an existing folder")
-    with pytest.raises(refusal, match=message):
-        rekey.rekey_project(source, tmp_path / "out", cache)
-    assert _files(source) == before
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["project"]
-
-
-def test_a_copy_whose_pdf_gives_another_binding_is_refused(template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    load = text.load_page_texts
-
-    def drifting(pdf: Path, folder: Path) -> text.PageTexts:
-        texts = load(pdf, folder)
-        return dataclasses.replace(texts, extractor="drifted") if ".partial-" in pdf.parent.parent.name else texts
-
-    monkeypatch.setattr(text, "load_page_texts", drifting)
-    with pytest.raises(ValueError, match=f"work {OLD}: its copy {NEW} lost a bibliographic check"):
-        rekey.rekey_project(template, tmp_path / "out", cache)
-    assert list(tmp_path.iterdir()) == []
 
 
 def _disk_full(*_: object) -> None:
@@ -656,65 +570,64 @@ def _disk_full(*_: object) -> None:
 @pytest.mark.parametrize(
     "case",
     [  # (owner, attribute, replacement of the original, message)
-        (rekey, "_rekeyed_work", lambda write: lambda *args: write(*args).model_copy(update={"checks": []}), "lost a bibliographic check"),
         (rekey, "_rekeyed_resource", lambda write: lambda *args: write(*args).model_copy(update={"key": "other"}), "Invalid project folder"),
         (shutil, "copyfileobj", lambda _: _disk_full, "disk full"),  # the first copy: a PDF (`project_store.copy_pdf`)
         (common.files, "write_new_text", lambda _: _disk_full, "disk full"),  # the first new file: reports/rekey.tsv
     ],
-    ids=["stamps-lost-in-the-copy", "copy-does-not-load", "pdf-copy-fails", "report-write-fails"],
+    ids=["copy-does-not-load", "pdf-copy-fails", "report-write-fails"],
 )
 def test_a_copy_that_fails_leaves_no_target_and_an_unchanged_source(
-    template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[object, str, Callable[[Any], Any], str]
+    template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[object, str, Callable[[Any], Any], str]
 ) -> None:
     owner, name, replacement, message = case
     before = _files(template)
     monkeypatch.setattr(owner, name, replacement(getattr(owner, name)))
     with pytest.raises((OSError, ValueError), match=message):
-        rekey.rekey_project(template, tmp_path / "out", cache)
+        rekey.rekey_project(template, tmp_path / "out")
     assert _files(template) == before
     assert list(tmp_path.iterdir()) == []  # no target and no partial folder
 
 
-def test_an_existing_target_is_refused(template: Path, tmp_path: Path, cache: Path) -> None:
+def test_an_existing_target_is_refused(template: Path, tmp_path: Path) -> None:
     target = tmp_path / "out"
     target.mkdir()
     with pytest.raises(FileExistsError, match="exists"):
-        rekey.rekey_project(template, target, cache)
+        rekey.rekey_project(template, target)
     assert list(target.iterdir()) == []
     assert [path.name for path in tmp_path.iterdir()] == ["out"]
 
 
-def test_a_target_is_resolved_before_anything_is_written(template: Path, tmp_path: Path, cache: Path) -> None:
+def test_a_target_is_resolved_before_anything_is_written(template: Path, tmp_path: Path) -> None:
     source = shutil.copytree(template, tmp_path / "project", ignore=shutil.ignore_patterns(common.locks.PROJECT_LOCK))
     before = sorted(source.rglob("*"))
     with pytest.raises(common.locks.LockError, match="inside the project folder"):
-        rekey.rekey_project(source, source / "scratch" / ".." / "out", cache)
-    rekey.rekey_project(source, source / "scratch" / ".." / ".." / "out", cache)  # resolves to a sibling of the source
+        rekey.rekey_project(source, source / "scratch" / ".." / "out")
+    rekey.rekey_project(source, source / "scratch" / ".." / ".." / "out")  # resolves to a sibling of the source
     assert sorted(path for path in source.rglob("*") if path.name != common.locks.PROJECT_LOCK) == before  # but its lock file
     assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "project"]
 
 
-def test_a_target_inside_another_project_is_refused_before_the_partial_tree_is_created(template: Path, tmp_path: Path, cache: Path) -> None:
+def test_a_target_inside_another_project_is_refused_before_the_partial_tree_is_created(template: Path, tmp_path: Path) -> None:
     other = shutil.copytree(template, tmp_path / "other")  # another live project, whose lock the re-key does not hold
     before = sorted(other.rglob("*"))
     with pytest.raises(common.locks.LockError, match="inside the project folder"):
-        rekey.rekey_project(template, other / "reports" / "rekeyed", cache)
+        rekey.rekey_project(template, other / "reports" / "rekeyed")
     assert sorted(other.rglob("*")) == before
 
 
-def test_a_failed_publication_leaves_no_target(template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_failed_publication_leaves_no_target(template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(*_: object) -> None:
         msg = "rename failed"
         raise OSError(msg)
 
     monkeypatch.setattr(Path, "rename", fail)
     with pytest.raises(OSError, match="rename failed"):
-        rekey.rekey_project(template, tmp_path / "out", cache)
+        rekey.rekey_project(template, tmp_path / "out")
     assert list(tmp_path.iterdir()) == []
 
 
 def test_the_published_copy_is_durable_with_every_file_and_folder_and_each_new_folder_above_it(
-    template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch
+    template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, synced, fsync = tmp_path / "new" / "out", [], os.fsync  # `new` is created too
 
@@ -724,16 +637,14 @@ def test_the_published_copy_is_durable_with_every_file_and_folder_and_each_new_f
         fsync(descriptor)
 
     monkeypatch.setattr(os, "fsync", noted)
-    rekey.rekey_project(template, target, cache)
+    rekey.rekey_project(template, target)
     before, after = ({inode for inode, published in synced if published is state} for state in (False, True))
     tree = [target, *target.rglob("*")]  # the PDF copy and the carried sidecar included; a rename keeps every inode
     assert all((path.stat().st_dev, path.stat().st_ino) in before for path in tree)
     assert all((path.stat().st_dev, path.stat().st_ino) in after for path in (target.parent, tmp_path))  # the new entries `out` and `new`
 
 
-def test_a_target_that_appears_during_the_build_is_refused_and_kept(
-    template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_target_that_appears_during_the_build_is_refused_and_kept(template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target, load = tmp_path / "out", store.load_project
 
     def load_and_claim(folder: Path) -> store.Project:
@@ -743,14 +654,12 @@ def test_a_target_that_appears_during_the_build_is_refused_and_kept(
 
     monkeypatch.setattr(store, "load_project", load_and_claim)
     with pytest.raises(FileExistsError, match="appeared"):
-        rekey.rekey_project(template, target, cache)
+        rekey.rekey_project(template, target)
     assert [path.name for path in tmp_path.iterdir()] == ["out"]
     assert list(target.iterdir()) == []
 
 
-def test_the_source_is_locked_from_its_load_through_the_publication(
-    template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_source_is_locked_from_its_load_through_the_publication(template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A writer of the source refuses while the copy is verified and published; the next re-key of an empty claim refuses too."""
     source, publish, refused = shutil.copytree(template, tmp_path / "project"), rekey._publish, []
 
@@ -761,8 +670,8 @@ def test_the_source_is_locked_from_its_load_through_the_publication(
         publish(partial, target)
 
     monkeypatch.setattr(rekey, "_publish", publishing)
-    rekey.rekey_project(source, tmp_path / "out", cache)
+    rekey.rekey_project(source, tmp_path / "out")
     assert refused == [(tmp_path / "out").resolve()]
     (tmp_path / "claimed").mkdir()  # what a crash between the claim and the rename leaves
     with pytest.raises(FileExistsError, match="an empty one is the claim of a re-key that died"):
-        rekey.rekey_project(source, tmp_path / "claimed", cache)
+        rekey.rekey_project(source, tmp_path / "claimed")

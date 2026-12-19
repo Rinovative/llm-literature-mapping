@@ -1,9 +1,8 @@
-"""Lookups of works in OpenAlex by DOI and by title search, as `SourceWork` records.
+"""Lookups of works in OpenAlex by DOI and by id, as `SourceWork` records.
 
 Responsibilities:
-  - Declare `SourceWork`, the bibliographic record of a work as one source reports it (shared with `sources_crossref`),
-    with the DOI whose Crossref print or issue date gave its year once sources_identify dated it
-  - Look a work up by DOI (`/works/doi:<doi>`) and search titles (`/works?search=…&per_page=5`)
+  - Declare `SourceWork`, the bibliographic record of a work as one source reports it (shared with `sources_crossref`)
+  - Look a work up by DOI (`/works/doi:<doi>`) or by its `W…` id (`/works/<id>`)
 
 Design principles:
   - Ids are kept in their short form (`W` and digits); a work id of another form is refused, a reference of another
@@ -11,16 +10,16 @@ Design principles:
   - A field the answer lacks or holds in another type is empty, never guessed
   - A lookup by DOI may answer with another DOI of the same work, because OpenAlex merges a preprint with its published
     version; that DOI is kept as answered, an alias of the queried one
-  - A title search costs 0.001 USD per call (docs/PLAN.md section 6); a lookup by DOI is free
+  - A lookup by DOI or id is free
 
 This module does NOT:
-  - Decide whether a candidate is the work (sources_identify), cache or send requests itself (sources_http)
+  - Search by title, cache or send requests itself (sources_http)
 
 Notes:
   Answer fields read (OpenAlex work object):
     `id`, `doi`, `title` (else `display_name`), `publication_year`, `publication_date`, `authorships[].author.display_name`,
     `open_access.is_oa`, `open_access.oa_url`, `referenced_works`, `type`, `primary_location.source.display_name` and
-    `locations[].landing_page_url|pdf_url`; a search answers `{"results": [work, …]}`.
+    `locations[].landing_page_url|pdf_url`.
 
 """
 
@@ -34,7 +33,6 @@ from llm_literature_mapping.project import project_schema as schema
 from . import sources_http as http
 
 HOST = "api.openalex.org"
-SEARCH_RESULTS = 5
 _ID_PREFIX = "https://openalex.org/"
 
 
@@ -56,9 +54,6 @@ class SourceWork:
         Open-access status and URL; None for Crossref.
     referenced_ids : tuple[str, ...]
         OpenAlex ids of the reference list; empty for Crossref.
-    year_doi : str | None
-        The DOI whose Crossref print or issue date gave `year` (sources_identify dates a found work so); None when `year`
-        is the source's own.
     venue, type : str | None
         The journal or proceedings of the primary location and the work type, as the source names them.
     locations : tuple[str, ...]
@@ -75,7 +70,6 @@ class SourceWork:
     publication_date: str | None
     open_access: schema.OpenAccess | None
     referenced_ids: tuple[str, ...]
-    year_doi: str | None = None
     venue: str | None = None
     type: str | None = None
     locations: tuple[str, ...] = ()
@@ -137,11 +131,7 @@ def work_by_doi(client: http.JsonClient, doi: str) -> SourceWork | None:
     return None if data is None else _work(data)
 
 
-def search_title(client: http.JsonClient, title: str) -> tuple[SourceWork, ...]:
-    """Return the first `SEARCH_RESULTS` works of an OpenAlex search for the title, in OpenAlex order (0.001 USD per call)."""
-    data = client.get(HOST, "/works", {"search": title, "per_page": str(SEARCH_RESULTS)})
-    results = data.get("results") if data is not None else None
-    if not isinstance(results, list):
-        msg = f"OpenAlex answered the title search for {title!r} without a results list"
-        raise http.SourceError(msg)
-    return tuple(_work(result) for result in results if isinstance(result, dict))
+def work_by_id(client: http.JsonClient, openalex_id: str) -> SourceWork | None:
+    """Return the OpenAlex work of a `W…` id, or None when OpenAlex does not know it (404)."""
+    data = client.get(HOST, f"/works/{openalex_id}")
+    return None if data is None else _work(data)

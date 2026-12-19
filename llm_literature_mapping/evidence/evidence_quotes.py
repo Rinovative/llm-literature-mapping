@@ -301,7 +301,7 @@ def verify_quote(quote: str, pages: Sequence[str], page: int | None, *, minimum:
         Stated 1-based page, or None to search every page.
     minimum : int
         The letters and digits a quote needs at least, else it is `unverified` as too short; a caller that judges a
-        short quote by other means (the review gate's byline attestation) passes a lower one, never below 1.
+        short quote by other means passes a lower one, never below 1.
 
     Returns
     -------

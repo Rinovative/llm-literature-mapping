@@ -6,20 +6,20 @@ Responsibilities:
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
     check's field path against its own record, unique item ids and check paths, a check on page images only at the
     four bibliographic fields (`BIBLIOGRAPHIC_PATHS`) of a work with a bibliography, supporting quotes only for held
-    cells, a classification's `method_short` locator only beside its name and beside every checked one, and the
-    project's claim slots as distinct `Claims` field names
+    cells, a classification's `method_short` locator only beside its name and beside every checked one, the
+    project's claim slots as distinct `Claims` field names, its light outputs as distinct outputs, its slide
+    templates as relative paths without `.` or `..` segments (`PROJECT_PATH_PATTERN`; a reader resolves links) and
+    its presentation choices (`Presentation`: distinct columns, at least one slide column, a tier choice only with tiers)
   - Hold a work's checked title-page bibliography (structured author names, the PDF version, the title, byline and year
     locators) and refuse authors and a citation label that differ from it (`project_keys.citation_label`), a missing
     PDF and a locator that cites anything but the declared PDF
   - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
     item and the PDF text, or for a bibliographic field verified by agent the PDF's page images, `ImageBinding`) and
     the append-only audit of what a correction replaced
+  - Hold the slide texts and figure choices of a work's detail slide (`Slide`: four statements, a footnote and at most
+    three groups of one or two figures by page and caption)
   - Hold the candidate ledger's records and the search bounds of `project.yaml`: a candidate's discoveries (each route
-    with its own fields and level, no other route's), its normalised DOI and its append-only screening decisions
-  - Hold a search run's records: the query plan (`SearchPlan`: queries of one line without URL syntax, at most ten
-    distinct seeds, each an OpenAlex id or a normalised DOI) and the run record (`SearchRun`: a reason exactly when
-    stopped, a result digest exactly when complete, either a plan digest or the pins of a snowball round
-    (`SnowballRound`), never both)
+    with its own fields, no other route's) and its normalised DOI
   - Hold a fetch receipt (`FetchReceipt`: every download attempt of a candidate with its https URL and outcome, a reason
     exactly when not fetched, digest and size exactly when fetched, and then HTTP status 200) and the name of a fetched
     PDF (`fetched_pdf_name`), which the receipt's `pdf` must equal for its last fetched attempt
@@ -55,7 +55,7 @@ from http import HTTPStatus
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationError, ValidationInfo, field_validator, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from llm_literature_mapping import evidence, layout
@@ -71,6 +71,7 @@ ResourceKind = Literal["dataset", "software", "benchmark", "industrial"]
 ResourceLinkRole = Literal["uses", "describes", "implements", "method_reference"]
 ClaimName = Literal["result", "limit", "use", "setup", "hardware", "release", "role", "takeaway", "deck_use"]  # the fields of Claims
 WeightKey = Literal["cites", "compares", "uses", "extends", "hierarchy", "block", "describes", "refers"]
+Column = Literal["citation", "method", "mechanism", "tier", "area", "contribution", "year", "cluster"]  # an overview column of deck or workbook
 # The contribution type of a work: one fixed list for every project (`Classification.contribution`)
 Contribution = Literal["procedure", "component", "system", "training", "dataset", "evaluation", "software", "measurement", "theory", "review"]
 CONTRIBUTION_LABELS: Mapping[str, Mapping[Contribution, str]] = MappingProxyType(  # by project language
@@ -124,11 +125,11 @@ ITEM_NUMBER_PATTERN = r"[1-9][0-9]{0,8}"  # the number of a list-item id (r<n>, 
 _PATH_NAME = rf"[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\[{_SELECTOR}\])?"
 FIELD_PATH_PATTERN = rf"^{_PATH_NAME}(?:\.{_PATH_NAME})*$"  # "implementations[B023].how"
 _PDF_WORDS = r"(?:_[A-Za-z0-9]+)*\.pdf"  # what follows the work key in its PDF name (D6)
-SEARCH_RUN_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"  # a search run id, also its folder name under `candidates/runs/`
-MAX_QUERY_CHARS = 200
-MAX_SEEDS = 10
+SEARCH_RUN_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"  # a search run id, also the name of its cache folder and report
+_CHAR, _NOT_DOT = r"[^/\\:\x00-\x1f]", r"[^/\\:\x00-\x1f.]"  # a path character: no slash, backslash, colon or control
+_SEGMENT = rf"(?:{_NOT_DOT}{_CHAR}*|\.{_NOT_DOT}{_CHAR}*|\.\.{_CHAR}+)"  # a path segment other than . and .. (no look-ahead in pydantic)
+PROJECT_PATH_PATTERN = rf"^{_SEGMENT}(?:/{_SEGMENT})*$"  # a relative path that stays in the project folder, unless a link leads out
 FETCHED_DIGEST_CHARS = 12  # hex characters of the sha256 in a fetched PDF's name
-_QUERY_REFUSED = "&=?#\\"  # URL syntax a planned query must not carry into a request
 
 WorkKey = Annotated[str, StringConstraints(pattern=WORK_KEY_PATTERN, max_length=keys.MAX_KEY)]
 ResourceKey = Annotated[str, StringConstraints(pattern=RESOURCE_KEY_PATTERN, max_length=MAX_RESOURCE_KEY_CHARS)]
@@ -137,12 +138,14 @@ FieldPath = Annotated[str, StringConstraints(pattern=FIELD_PATH_PATTERN)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 OpenAlexId = Annotated[str, StringConstraints(pattern=OPENALEX_ID_PATTERN)]
 NonBlank = Annotated[str, StringConstraints(pattern=r"\S")]
+ProjectPath = Annotated[str, StringConstraints(pattern=PROJECT_PATH_PATTERN)]
+Theme = Literal["dark", "light"]
 _VERIFIED = ("verified", "verified_normalized")
 _DOI_PREFIXES = ("https://", "http://", "doi:")  # what a normalised DOI no longer starts with
 _DOI_RESOLVERS = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:")  # what `normalize_doi` strips
 # The fields a discovery route needs; `rank` is optional for a query hit, every other routed field is refused.
 _ROUTE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {"query": ("question", "query"), "reference": ("parent",), "citation": ("parent",), "seed": ()},
+    {"query": ("query",), "reference": ("parent",), "citation": ("parent",), "seed": ()},
 )
 # The four fields of a work its title-page bibliography decides, the only paths a check on page images (`ImageBinding`) names
 BIBLIOGRAPHIC_PATHS = frozenset({"metadata.title", "metadata.authors", "metadata.year", "metadata.citation_label"})
@@ -417,7 +420,10 @@ class MatrixSpec(_Record):
 
 
 class SearchSettings(_Record):
-    """Bounds of a search (`search` in `project.yaml`): the snowball rounds (`depth`), query pages and the parents per round."""
+    """Bounds of a search (`search` in `project.yaml`): the query pages, the parents read and the references and citation pages per parent.
+
+    `depth` is read from migrated project files and unused: a search runs no snowball rounds.
+    """
 
     depth: Annotated[int, Field(ge=1, le=2)] = 1  # a strict int, not Literal[1, 2], which would take YAML `1.0`
     pages_per_query: Annotated[int, Field(ge=1, le=10)] = 2
@@ -426,14 +432,43 @@ class SearchSettings(_Record):
     citation_pages_per_parent: Annotated[int, Field(ge=0, le=10)] = 2
 
 
+class Presentation(_Record):
+    """How the outputs order a project's works (`presentation` in `project.yaml`); the defaults are the look before the choice.
+
+    `group_by` is the element the deck's overview tables group by, `slide_columns` and `xlsx_columns` the overview
+    columns of deck and workbook in their order, `graph_colours` the colouring the graph page starts with. A work
+    without a value of the element lands in the deck's «without» group or gets an empty cell.
+    """
+
+    group_by: Literal["cluster", "tier", "method", "area", "contribution"] = "cluster"
+    slide_columns: Annotated[list[Column], Field(min_length=1)] = ["citation", "method", "mechanism", "tier"]
+    xlsx_columns: list[Column] = ["citation", "year", "tier", "cluster", "method", "area", "contribution"]
+    graph_colours: Literal["year", "tier"] = "year"
+
+    @field_validator("slide_columns", "xlsx_columns")
+    @classmethod
+    def _refuse_repeated_columns(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        if repeated := sorted({name for name in value if value.count(name) > 1}):
+            msg = f"{info.field_name} repeat columns: {repeated}"
+            raise ValueError(msg)
+        return value
+
+
 class ProjectSettings(_Record):
-    """Content of `project.yaml`; `search` is optional, its defaults apply to a project that does not set it."""
+    """Content of `project.yaml`; `search` is optional, its defaults apply to a project that does not set it.
+
+    `light_outputs` names the outputs built light, every other one is built dark; `slide_templates` names per theme a
+    pptx relative to the project folder that the deck of that theme is built on (without one, its built-in design);
+    `presentation` chooses the order and columns of the outputs (`Presentation`), a tier choice only with tiers.
+    """
 
     schema_version: Annotated[int, Field(ge=1, le=2)]  # a strict int: Literal[2] would take YAML `2.0` for 2; 1 is refused below
     name: str
     title: str
     language: Language
     outputs: list[Output] = []
+    light_outputs: list[Output] = []
+    slide_templates: dict[Theme, ProjectPath] = {}
     search_allowed: bool
     search: SearchSettings = SearchSettings()
     inclusion_criteria: list[str] = []
@@ -442,6 +477,22 @@ class ProjectSettings(_Record):
     tiers: list[Tier] = []
     matrix: MatrixSpec | None = None
     claims: list[ClaimName] = ["result", "limit"]  # the claim slots the project uses, each a review item of every work
+    presentation: Presentation = Presentation()
+
+    @model_validator(mode="after")
+    def _check_tier_choices(self) -> Self:
+        """Refuse a tier grouping or tier colouring of a project without tiers, and slide columns that would then be empty."""
+        if not self.tiers:
+            presentation = self.presentation
+            chosen = (("group_by", presentation.group_by), ("graph_colours", presentation.graph_colours))
+            problems: list[_Problem] = [
+                (("presentation", name), value, f"presentation.{name} tier needs the project's tiers") for name, value in chosen if value == "tier"
+            ]
+            if presentation.slide_columns == ["tier"]:  # the deck drops the tier column without tiers
+                columns = presentation.slide_columns
+                problems.append((("presentation", "slide_columns"), columns, "presentation.slide_columns needs a column besides tier"))
+            _refuse(self, problems)
+        return self
 
     @field_validator("schema_version")
     @classmethod
@@ -451,11 +502,11 @@ class ProjectSettings(_Record):
             raise ValueError(msg)
         return value
 
-    @field_validator("claims")
+    @field_validator("claims", "light_outputs")
     @classmethod
-    def _refuse_repeated_claims(cls, value: list[ClaimName]) -> list[ClaimName]:
+    def _refuse_repeated_names(cls, value: list[str], info: ValidationInfo) -> list[str]:
         if repeated := sorted({name for name in value if value.count(name) > 1}):
-            msg = f"claims repeat names: {repeated}"
+            msg = f"{info.field_name} repeat names: {repeated}"
             raise ValueError(msg)
         return value
 
@@ -584,12 +635,11 @@ class BibliographicEvidence(_Record):
 
 
 class SourceCandidate(_Record):
-    """A source row offered to a work's identity item, pinned as the lookup answered it (`sources_identify.offered`).
+    """A source row of a migrated record's identity item, kept as the earlier lookup pinned it; nothing writes it any more.
 
-    `year` is dated as the identification dates a found work (Crossref's print or issue year, then `year_doi`), `venue`
-    the source's journal or proceedings, `locations` its landing-page and PDF URLs (a repository copy among them), and
-    `doi_refused` the pinned validation of its DOI (`sources_identify` `_own_doi`): why the DOI is not the row's own, None
-    when it is or the row has none; a selection stores only a DOI that passed.
+    `venue` is the source's journal or proceedings, `locations` its landing-page and PDF URLs, `year_doi` a DOI-dated
+    year string the earlier lookup recorded, and `doi_refused` why the row's DOI is not its own (None when it is or the
+    row has none).
     """
 
     source: Literal["openalex", "crossref"]
@@ -635,7 +685,8 @@ class IdentityEvidence(_Record):
 
     `branch` is `select` (an offered source row) or `pdf` (the document identified from its PDF alone); `ref` names the
     proposal (`review_model.candidate_ref`), which this evidence in a record marks as consumed; `link` names the checked
-    version link of a selected row whose title the PDF does not print; `binding` the page texts it was verified on.
+    version link of a selected row whose title the PDF does not print; `binding` the page texts it was verified on, or
+    the title-page images two agreeing image readers read (`ImageBinding`, its locators `unverified`).
     """
 
     branch: Literal["select", "pdf"]
@@ -646,7 +697,7 @@ class IdentityEvidence(_Record):
     identifier: Locator | None = None
     year: Locator | None = None
     link: str | None = None
-    binding: EvidenceBinding
+    binding: EvidenceBinding | ImageBinding
 
 
 def _unset(value: object) -> bool:
@@ -854,6 +905,28 @@ class ApplicationEvidence(_Record):
     locators: list[Locator] = []
 
 
+class SlideFigure(_Record):
+    """A figure the agent chose for a slide: its 1-based physical page and a quote of its caption from the caption's start."""
+
+    page: Annotated[int, Field(ge=1)]
+    caption: NonBlank
+
+
+class Slide(_Record):
+    """The texts and figures of a work's detail slide, as the agent filed them; a work with a statement text gets one.
+
+    The four statements fill the slide's fields, `footnote` the line below them; `figures` holds at most three groups
+    of one or two figures, each group a figure slide. The deck build verifies the captions and crops the figures.
+    """
+
+    problem: Statement | None = None
+    core: Statement | None = None
+    results: Statement | None = None
+    scope: Statement | None = None
+    footnote: str | None = None
+    figures: Annotated[list[Annotated[list[SlideFigure], Field(min_length=1, max_length=2)]], Field(max_length=3)] = []
+
+
 class Work(_Record):
     """Content of `works/<key>.yaml`."""
 
@@ -868,6 +941,7 @@ class Work(_Record):
     implementations: list[Implementation] = []
     relations: list[Relation] = []
     application_evidence: list[ApplicationEvidence] = []
+    slide: Slide | None = None
     alternatives: list[Alternative] = []
     checks: list[Check] = []
     audit: list[AuditEntry] = []
@@ -979,64 +1053,38 @@ class OaLocation(_Record):
 
 
 class Discovery(_Record):
-    """How a search run found a candidate: a query hit of a guiding question, a reference or citation of a parent, or a seed.
+    """How a search run found a candidate: a query hit, or a reference or citation of a parent.
 
-    A query hit is level 0 with its guiding question id, query text and optional rank, the 1-based position of the hit in
-    its query's results across pages; a reference
-    or citation names its parent's OpenAlex id and the snowball level 1 or 2; a seed is level 0 without either.
+    A query hit names its query text and optional rank, the 1-based position of the hit in its query's results across
+    pages; a reference or citation names its parent's OpenAlex id. The route `seed` carries no further field: the fetch
+    records a work it looked up by name this way.
     """
 
     run: NonBlank
     route: Literal["query", "reference", "citation", "seed"]
-    question: NonBlank | None = None
     query: NonBlank | None = None
     parent: OpenAlexId | None = None
-    level: Annotated[int, Field(ge=0, le=2)]
     rank: Annotated[int, Field(ge=1)] | None = None
 
     @model_validator(mode="after")
     def _check_route(self) -> Self:
-        """Refuse a route without its fields, with a field another route uses, or at a level it does not reach."""
+        """Refuse a route without its fields and a field another route uses."""
         needed = _ROUTE_FIELDS[self.route]
         allowed = {*needed, "rank"} if self.route == "query" else set(needed)
         problems: list[_Problem] = [((name,), None, f"route {self.route} needs {name}") for name in needed if getattr(self, name) is None]
         problems += [
             ((name,), getattr(self, name), f"route {self.route} does not use {name}")
-            for name in ("question", "query", "parent", "rank")
+            for name in ("query", "parent", "rank")
             if name not in allowed and getattr(self, name) is not None
         ]
-        levels = (1, 2) if self.route in ("reference", "citation") else (0,)
-        if self.level not in levels:
-            problems.append((("level",), self.level, f"route {self.route} needs level {' or '.join(map(str, levels))}"))
         _refuse(self, problems)
         return self
 
 
-class Reason(_Record):
-    """Why a decision was taken: the inclusion criterion (0-based index), the argument and a verbatim quote of the abstract."""
-
-    criterion: Annotated[int, Field(ge=0)]
-    text: NonBlank
-    quote: NonBlank
-
-
-class Decision(_Record):
-    """A screening decision on a candidate's abstract under the inclusion criteria with the given digest."""
-
-    outcome: Literal["include", "exclude"]
-    criteria_sha256: Sha256
-    reasons: Annotated[list[Reason], Field(min_length=1)]
-    run: str
-    worker: str
-    checker: str
-    arbiter: str | None = None
-
-
 class Candidate(_Record):
-    """Content of `candidates/<id>.yaml`: a work a search found, keyed by its OpenAlex id, with provenance and decisions.
+    """Content of `candidates/<id>.yaml`: a work a search found, keyed by its OpenAlex id, with its provenance.
 
-    `doi` is normalised (`normalize_doi`: lower case, no resolver or `doi:` prefix); `discoveries` and `decisions` are
-    append-only, the latest decision under the current criteria digest is the one that counts.
+    `doi` is normalised (`normalize_doi`: lower case, no resolver or `doi:` prefix); `discoveries` are append-only.
     """
 
     id: OpenAlexId
@@ -1048,7 +1096,6 @@ class Candidate(_Record):
     abstract: str | None = None
     locations: list[OaLocation] = []
     discoveries: Annotated[list[Discovery], Field(min_length=1)]
-    decisions: list[Decision] = []
 
     @field_validator("doi")
     @classmethod
@@ -1064,111 +1111,6 @@ class CandidateExclusion(_Record):
 
     candidate: OpenAlexId
     reason: NonBlank
-
-
-# ---------------------------------------------------------------- candidates/runs/
-class PlannedQuery(_Record):
-    """A query of a search plan for one guiding question, with the reason for its words."""
-
-    question: NonBlank
-    query: str
-    rationale: NonBlank
-
-    @field_validator("query")
-    @classmethod
-    def _check_query(cls, value: str) -> str:
-        """Refuse a query outside 1 to `MAX_QUERY_CHARS` characters after stripping, of more than one line or with URL syntax."""
-        if not 1 <= len(value.strip()) <= MAX_QUERY_CHARS or value.splitlines() != [value] or any(char in value for char in _QUERY_REFUSED):
-            msg = f"a query holds 1 to {MAX_QUERY_CHARS} characters after stripping on one line, none of {' '.join(_QUERY_REFUSED)}"
-            raise ValueError(msg)
-        return value
-
-
-class SearchPlan(_Record):
-    """Content of `candidates/runs/<run>/plan.yaml`: the accepted queries and the optional seeds (OpenAlex ids or normalised DOIs)."""
-
-    queries: Annotated[list[PlannedQuery], Field(min_length=1)]
-    seeds: Annotated[list[str], Field(max_length=MAX_SEEDS)] = []
-
-    @field_validator("seeds")
-    @classmethod
-    def _check_seeds(cls, value: list[str]) -> list[str]:
-        """Refuse a seed that is neither an OpenAlex id nor a normalised DOI, and a repeated seed."""
-        problems = [
-            f"seed {seed!r} is neither an OpenAlex id nor a normalised DOI"
-            for seed in value
-            if not (re.fullmatch(OPENALEX_ID_PATTERN, seed) or _normalised(seed))
-        ]
-        problems += [f"seed {seed!r} repeats" for seed in sorted({seed for seed in value if value.count(seed) > 1})]
-        if problems:
-            raise ValueError("; ".join(problems))
-        return value
-
-
-class RunRequest(_Record):
-    """A request of a search run: its kind, the URL as the client keys it (without the API key) and the answer's digest (None for a 404)."""
-
-    kind: Literal["query", "seed", "parents", "references", "citations"]
-    url: str
-    sha256: Sha256 | None
-
-
-class SnowballRound(_Record):
-    """What a snowball round pinned before its first request: its level, predecessor, screening, includes and parents.
-
-    `predecessor` is the search run it follows with that run's result digest and the sha256 of the bytes of its
-    `run.yaml`; `screening` the folder name of the applied screening run, with the sha256 of its `run.yaml` and of its
-    `apply.journal.json`; `includes` every candidate with a current include under `criteria_sha256`, mapped to the sha256
-    of that decision's canonical JSON; `parents` the parents in OpenAlex id order and `overflow` the eligible includes
-    beyond `parents_per_level`.
-    """
-
-    level: Annotated[int, Field(ge=1, le=2)]
-    predecessor: Annotated[str, StringConstraints(pattern=SEARCH_RUN_PATTERN)]
-    predecessor_sha256: Sha256
-    predecessor_record_sha256: Sha256
-    screening: NonBlank
-    screening_plan_sha256: Sha256
-    screening_apply_sha256: Sha256
-    criteria_sha256: Sha256
-    includes: dict[OpenAlexId, Sha256]
-    parents: list[OpenAlexId]
-    overflow: list[OpenAlexId]
-
-
-class SearchRun(_Record):
-    """Content of `candidates/runs/<run>/run.yaml`: what a search run requested and recorded, and how it ended.
-
-    `reason` is set exactly when the run stopped, `result_sha256` (the digest of the sorted pairs of candidate id and
-    discovery the run recorded in the ledger, `sources_search.result_sha256`) exactly when it completed; a query run
-    holds its plan's digest `plan_sha256`, a snowball round its pins `snowball`
-    instead; `truncated` holds one line per cut.
-    """
-
-    run: Annotated[str, StringConstraints(pattern=SEARCH_RUN_PATTERN)]
-    plan_sha256: Sha256 | None = None
-    snowball: SnowballRound | None = None
-    settings: SearchSettings
-    status: Literal["running", "complete", "stopped"]
-    reason: NonBlank | None = None
-    seeds_unresolved: list[str] = []
-    requests: list[RunRequest] = []
-    counts: dict[str, int] = {}
-    truncated: list[str] = []
-    result_sha256: Sha256 | None = None
-
-    @model_validator(mode="after")
-    def _check_status(self) -> Self:
-        """Refuse a reason unless stopped, a result digest unless complete, the lack of either where due, and both or neither of plan and pins."""
-        problems: list[_Problem] = []
-        if (self.reason is not None) != (self.status == "stopped"):
-            problems.append((("reason",), self.reason, "a reason is set exactly when the run stopped"))
-        if (self.result_sha256 is not None) != (self.status == "complete"):
-            problems.append((("result_sha256",), self.result_sha256, "a result digest is set exactly when the run is complete"))
-        if (self.plan_sha256 is None) == (self.snowball is None):
-            problems.append((("plan_sha256",), self.plan_sha256, "a query run holds a plan digest, a snowball round its pins, never both"))
-        _refuse(self, problems)
-        return self
 
 
 # ---------------------------------------------------------------- fetched/

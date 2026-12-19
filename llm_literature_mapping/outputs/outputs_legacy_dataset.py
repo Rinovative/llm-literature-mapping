@@ -4,10 +4,10 @@ Responsibilities:
   - Build the page's `dataset` object, the semantic parts of `clusterAtlas` (`of`, `also`, group `key`, `label`, `short`,
     `size`), the `paperWebAccess` constant and the matrix legend from the records of a project
   - Map matrix cells back to the page's conservation keys through the inverted `graph_columns` of the migration config
-  - Mark every shown statement, relation and resource text whose item the review has not checked against the current PDF
-    (`outputs_checks.checked`), and the paper title of every work whose bibliography is not checked, with the marker of
-    the project language (D2); a title verified by agent on its page images carries the agent's marker instead, one
-    evidenced by code none (`title_marker`, the one title rule of the projection and the round trip)
+  - Mark every shown statement, relation and resource text whose item is not `verified` (`outputs_checks.item_status`)
+    with the marker of the project language (D2), and the paper title of every work whose bibliography was not found in
+    OpenAlex or Crossref with the label of `outputs_checks.BIBLIOGRAPHY_LABELS` (`title_marker`, the one title rule of
+    the projection and the round trip)
   - Derive the matrix legend (`derive_legend`) and the relations of each relation table in legacy order
     (`legacy_relations`), name the tables the renderer walks in array order with their row identity (`row_key`) and
     write a link as the page does (`link_row`)
@@ -33,17 +33,15 @@ This module does NOT:
   - Serve projects that were not migrated from a legacy page: the sidecar and the legacy ids are required
 
 Notes:
-  The D2 marker by the item path whose check decides (`outputs_checks.checked`): implementation `how` and `transfer` by
+  The D2 marker by the item path whose status decides (`outputs_checks.item_status`): implementation `how` and `transfer` by
   `implementations[<legacy_id>]`, the claims in `paperLabels` by `claims.<name>`, `conservationScope` by `matrix.scope`,
   the description in `drumEvidence` by `application_evidence[<id>]`. Relation texts the renderer shows by
   `relations[<id>]`: `edges[].d`, `additionalPaperRoles[].d` (evidence of a paper pair), `inheritance[].detail` (a
   transfer record) and `componentUses[].how` (evidence and work views). Resource texts by the resource's item,
   `resources[].workReason` by `described_by` and `resources[].connections[].reason` by `work_links[<id>]` of its link.
-  `papers[].title` by the whole bibliography (all four bibliographic fields, `outputs_checks.bibliography_state`): bare
-  when evidenced by code, `outputs_checks.AGENT_MARKERS` when verified by agent, the D2 marker when unverified
-  (`title_marker`), then ` [<label>]` of `outputs_checks.CLASSIFICATION_LABELS` while the work's classification is
-  not checked, the one visible per-work label of an unchecked or stale classification, outside the method, area, core,
-  tag and cluster values the page filters and lays out by; `papers[].id`, `cite`, `year` and the ordering fields stay data.
+  `papers[].title` by the bibliography (`outputs_checks.bibliography_found`): bare when found, else followed by
+  ` [<label>]` of `outputs_checks.BIBLIOGRAPHY_LABELS` (`title_marker`); the classification carries no label;
+  `papers[].id`, `cite`, `year` and the ordering fields stay data.
   `componentHierarchy[].d` stays unmarked: a taxonomy description without locator, not a statement about a paper.
   Relation rows keep the legacy order by `legacy.index`; only `edges` rows write it back as `idx`. A relation keeps
   its legacy kind and position only where the kind fits its role: `component_use` for role `uses_block` (a block
@@ -52,7 +50,7 @@ Notes:
   otherwise. Rows without legacy position follow the legacy rows of their table by relation id number (project work
   order on a tie), an `edges` row without `idx`.
   Several application evidences give one note: their distinct roles joined by ` / `, their descriptions (each marked by
-  its own check) joined by ` | `, their pages in entry order without repeats; one evidence gives its own values.
+  its own status) joined by ` | `, their pages in entry order without repeats; one evidence gives its own values.
   Combined codes (`B+M`) get their own legend entry, because the page's renderer is not changed: the page makes one
   filter checkbox per legend entry and matches a cell exactly, so the checkbox of `B` does not match a `B+M` cell.
   This limitation stays until P3's HTML generator replaces this bridge.
@@ -156,28 +154,21 @@ class _Sidecar:
 
 
 class _Projector:
-    """State of one projection: the project, the sidecar, the inverted columns, the legacy ids and the current bindings."""
+    """State of one projection: the project, the sidecar, the inverted columns and the legacy ids."""
 
-    def __init__(
-        self,
-        project: store.Project,
-        sidecar: Mapping[str, Any],
-        graph_columns: Mapping[str, str],
-        pdf_base: str,
-        bindings: Mapping[str, schema.EvidenceBinding],
-    ) -> None:
-        self.project, self.sidecar, self.pdf_base, self.bindings = project, _Sidecar(sidecar), pdf_base, bindings
+    def __init__(self, project: store.Project, sidecar: Mapping[str, Any], graph_columns: Mapping[str, str], pdf_base: str) -> None:
+        self.project, self.sidecar, self.pdf_base = project, _Sidecar(sidecar), pdf_base
         self.marker = MARKERS[project.settings.language]
         self.columns = {column: name for name, column in graph_columns.items()}  # matrix column -> page conservation key
         self.legacy = {key: work.legacy_id for key, work in project.works.items()}
         self.blocks = {block.id: block.name for block in project.taxonomy.building_blocks}
 
     def mark(self, text: str, owner: schema.Work | schema.Resource, path: str) -> str:
-        """Return the text with the D2 marker unless the item at the path is checked against the current PDF."""
-        return text if checks.checked(self.bindings, owner, path) else text + self.marker
+        """Return the text with the D2 marker unless the item at the path is `verified`."""
+        return text if checks.item_status(owner, path) == "verified" else text + self.marker
 
     def text(self, statement: schema.Statement | None, owner: schema.Work, path: str) -> str:
-        """Return the statement text, marked unless its item is checked; an absent statement is empty."""
+        """Return the statement text, marked unless its item is `verified`; an absent statement is empty."""
         return "" if statement is None else self.mark(statement.text, owner, path)
 
     def pdf(self, work: schema.Work) -> str:
@@ -194,7 +185,7 @@ class _Projector:
         return {
             "id": work.legacy_id,
             "cite": metadata.citation_label,
-            "title": metadata.title + title_marker(self.bindings, work, self.project.settings.language),  # id, cite and year stay data
+            "title": metadata.title + title_marker(work, self.project.settings.language),  # id, cite and year stay data
             "year": metadata.year,
             "method": classification.method,
             "area": classification.area or "",
@@ -334,7 +325,7 @@ class _Projector:
         return row | ({"detailSlide": display.detail_slide} if display.detail_slide is not None else {})
 
     def evidence(self, work: schema.Work) -> dict[str, Any] | None:
-        """Return the drumEvidence note of a work (module notes), each description marked by its own check; None without evidence."""
+        """Return the drumEvidence note of a work (module notes), each description marked by its own status; None without evidence."""
         items = work.application_evidence
         if not items:
             return None
@@ -381,11 +372,9 @@ class _Projector:
         return {"groups": groups, "of": cluster_of, "also": also}
 
 
-def title_marker(bindings: Mapping[str, schema.EvidenceBinding], work: schema.Work, language: str) -> str:
-    """Return the marker after a paper title (module notes): by its bibliography's state, then the label of an unchecked classification."""
-    state = checks.bibliography_state(bindings, work)
-    marker = "" if state == "code" else (checks.AGENT_MARKERS if state else MARKERS)[language]
-    return marker + ("" if checks.checked(bindings, work, "classification") else f" [{checks.CLASSIFICATION_LABELS[language]}]")
+def title_marker(work: schema.Work, language: str) -> str:
+    """Return the marker after a paper title (module notes): none when its bibliography was found, else its label."""
+    return "" if checks.bibliography_found(work) else f" [{checks.BIBLIOGRAPHY_LABELS[language]}]"
 
 
 def link_row(link: schema.Link) -> dict[str, Any]:
@@ -431,7 +420,6 @@ def project_payloads(
     *,
     graph_columns: Mapping[str, str],
     pdf_base: str,
-    bindings: Mapping[str, schema.EvidenceBinding],
 ) -> PagePayloads:
     """Project the records of a migrated project onto the payloads of its revised legacy graph page.
 
@@ -445,9 +433,6 @@ def project_payloads(
         The migration config's map of page conservation key to matrix column, inverted here.
     pdf_base : str
         Prefix of a filed PDF's name in a PDF target, relative to the output page (`../pdfs/`).
-    bindings : Mapping[str, schema.EvidenceBinding]
-        Current binding of each work's PDF by work key (`outputs_checks.current_bindings`); a text is unmarked only
-        when its item is checked against the binding of the work it cites.
 
     Returns
     -------
@@ -462,7 +447,7 @@ def project_payloads(
         no filed PDF and no web link.
 
     """
-    projector = _Projector(project, sidecar, graph_columns, pdf_base, bindings)
+    projector = _Projector(project, sidecar, graph_columns, pdf_base)
     works, taxonomy, relations = projector.works(), projector.taxonomy(), projector.relations()
     parts = works | taxonomy | relations
     dataset = {name: parts[name] for name in _DATASET_KEYS}

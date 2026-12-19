@@ -5,7 +5,10 @@ Responsibilities:
     implementation-id and OpenAlex-id patterns, field paths and their resolution on the owning record (`resolve_field`
     included, a malformed path refused before resolving), PDF names, matrix code lists, the column labels, cell locators
     and supporting quotes of a work, edge-type weights, the schema version (version 1 refused with its message) and the
-    claim slots of the settings (Claims field names, the default, repetitions refused)
+    claim slots of the settings (Claims field names, the default, repetitions refused), and the theme settings (no
+    light output and no slide template by default, a repeated light output, an unknown theme and a template path
+    outside the project refused), and the presentation choices (the defaults, a repeated column, empty slide columns
+    and a tier grouping or colouring without tiers refused, naming the field)
   - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
     per path, outcome vocabulary, digest and binding patterns, a binding to page images of one or two ascending pages,
     only for a bibliographic field of a work with a bibliography, a binding of both kinds' fields refused, and a work
@@ -392,6 +395,42 @@ def test_claim_slots_are_distinct_claims_field_names() -> None:
             schema.ProjectSettings.model_validate(settings_data() | {"claims": claims})
 
 
+def test_outputs_are_dark_unless_listed_light_and_a_slide_template_stays_in_the_project() -> None:
+    default = schema.ProjectSettings.model_validate(settings_data())
+    assert (default.light_outputs, default.slide_templates) == ([], {})
+    themed = {"light_outputs": ["xlsx"], "slide_templates": {"dark": "templates/OST dark.pptx", "light": "..light.pptx"}}
+    settings = schema.ProjectSettings.model_validate(settings_data() | themed)
+    assert (settings.light_outputs, settings.slide_templates["dark"]) == (["xlsx"], "templates/OST dark.pptx")
+    refused = [
+        ({"light_outputs": ["xlsx", "xlsx"]}, "light_outputs repeat names"),
+        ({"slide_templates": {"sepia": "deck.pptx"}}, "Input should be"),
+        *(({"slide_templates": {"dark": path}}, "should match pattern") for path in ("../deck.pptx", "/home/deck.pptx", "a/./b.pptx", "c:deck.pptx")),
+    ]
+    for changes, message in refused:
+        with pytest.raises(ValidationError, match=message):
+            schema.ProjectSettings.model_validate(settings_data() | changes)
+
+
+def test_presentation_defaults_keep_the_earlier_look_and_refuse_repeats_empty_slide_columns_and_tier_choices_without_tiers() -> None:
+    presentation = schema.ProjectSettings.model_validate(settings_data()).presentation
+    assert (presentation.group_by, presentation.graph_colours) == ("cluster", "year")
+    assert presentation.slide_columns == ["citation", "method", "mechanism", "tier"]
+    assert presentation.xlsx_columns == ["citation", "year", "tier", "cluster", "method", "area", "contribution"]
+    tiers = {"tiers": [{"key": "K1", "label": "Core", "description": "d", "core": True}]}
+    tiered = schema.ProjectSettings.model_validate(settings_data() | tiers | {"presentation": {"group_by": "tier", "graph_colours": "tier"}})
+    assert (tiered.presentation.group_by, tiered.presentation.graph_colours) == ("tier", "tier")
+    refused = [
+        ({"presentation": {"xlsx_columns": ["year", "area", "year"]}}, r"xlsx_columns repeat columns: \['year'\]"),
+        ({"presentation": {"slide_columns": []}}, r"presentation\.slide_columns\n  List should have at least 1 item"),
+        ({"presentation": {"slide_columns": ["tier"]}}, r"presentation\.slide_columns needs a column besides tier"),  # dropped without tiers
+        ({"presentation": {"group_by": "tier"}}, r"presentation\.group_by\n  presentation\.group_by tier needs the project's tiers"),
+        ({"presentation": {"graph_colours": "tier"}}, r"presentation\.graph_colours\n  presentation\.graph_colours tier needs the project's tiers"),
+    ]
+    for changes, message in refused:
+        with pytest.raises(ValidationError, match=message):
+            schema.ProjectSettings.model_validate(settings_data() | changes)
+
+
 @pytest.mark.parametrize(
     ("list_name", "prefix", "item", "other_prefix"),
     [
@@ -604,6 +643,7 @@ matrix:
 implementations: []
 relations: []
 application_evidence: []
+slide: null
 alternatives: []
 checks:
   - field: metadata.title

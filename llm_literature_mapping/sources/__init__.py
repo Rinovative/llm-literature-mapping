@@ -1,21 +1,24 @@
 """
-Bibliographic sources of a literature project: OpenAlex and Crossref lookups and the identification of works (docs/PLAN.md section 4.3).
+Bibliographic sources of a literature project: OpenAlex and Crossref lookups, search, fetch and import of PDFs (docs/PLAN.md section 4.3).
 
 Provides:
 - http: cached, paced JSON GET client of `api.openalex.org` and `api.crossref.org` (`JsonClient`, `fetch`, `request_url`,
   `read_env_file`)
-- openalex: `SourceWork`, lookup by DOI and title search
+- openalex: `SourceWork`, lookup by DOI and by id
 - crossref: lookup by DOI, the fallback for a DOI that OpenAlex does not know
-- fetch: download of open-access PDFs of the included candidates from their OpenAlex locations, checked and published
-  under `fetched/` with a receipt, and the report with the import command and the manual list (`run_fetch`, `Downloader`)
-- identify: identification of a project's works with fields, citation edges, PDF identity and report (`identify_works`)
-- importer: import of PDFs that no work names, attached to their work or, after the staged identification and title-page
-  check, filed as a new work named from its checked bibliography (`import_pdfs`)
-- search: OpenAlex search of a project in rounds, a query run from an accepted plan and snowball rounds over the
-  references and citations of screened includes, every hit recorded in the candidate ledger (`load_plan`, `run_search`,
-  `run_round`, `run_client`)
-- recall: the D1 recall test, a reference project's works exported and a complete chain of search runs scored against
-  them per tier and snowball level (`export_reference`, `score`, `render_markdown`, `verdict`)
+- fetch: download of open-access PDFs of named candidates or works, or of every work without PDF, from their OpenAlex
+  locations, checked and published under `fetched/` with a receipt, and the report with the import command and the
+  manual list (`run_fetch`, `Downloader`)
+- identify: identification of a PDF by its own DOI, the metadata of a first identification, the cache client, page
+  texts and title similarity, and the report tables (`identify_by_pdf_doi`, `identified_metadata`, `cache_client`,
+  `load_texts`, `pdf_title_score`, `table`, `literal`)
+- importer: import of PDFs, each attached to the work its own DOI identifies or filed as a new work with the provider's
+  metadata (`import_pdfs`)
+- search: OpenAlex search of a project as a tool, query pages or a snowball over the references and citations of given
+  works, every hit recorded in the candidate ledger, and the builder of a candidate from an OpenAlex work object, which
+  the fetch's lookup uses too (`run_queries`, `run_snowball`, `run_client`, `openalex_candidate`)
+- recall: the D1 recall test, a reference project's works exported and a search project's works and candidates scored
+  against them per tier and pooled over the core tiers (`export_reference`, `score`, `render_markdown`, `verdict`)
 - typography: typographic cleaning of source titles and author names (`clean_title`, `clean_name`)
 """
 

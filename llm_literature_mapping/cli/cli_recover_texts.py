@@ -1,7 +1,7 @@
 """Recover the page texts of PDFs without a usable text layer, by repairing it or else by OCR (RapidOCR), and print each outcome.
 
 Responsibilities:
-  - Add the arguments of `review recover-texts` and its handler to the parser `cli_main` gives
+  - Add the arguments of `recover-texts` and its handler to the parser `cli_main` gives
   - Run `evidence.text.recover_page_texts` for each PDF in the given order with the CPUs this process may use
     (`os.sched_getaffinity`, in a Slurm job those it allocated) and print `<pdf>: <outcome>` (`repaired`, `recovered`,
     `has_text` or `nothing_recognised`), or `<pdf>: refused: <reason>` for a held lock, a refused cache entry or a
@@ -21,15 +21,15 @@ This module does NOT:
     text layer is recovered
 
 Notes:
-  Usage (`--cache` is the page-text folder itself, as for `review run`):
-    llm-literature-mapping review recover-texts --cache C [--force] PDF [PDF ...]
+  Usage (`--cache` is the page-text folder itself):
+    llm-literature-mapping recover-texts --cache C [--force] PDF [PDF ...]
   The repair of a text layer whose word spaces print as one letter of a separator font is tried first (`repaired`), OCR
   only when it does not apply (`recovered`).
   `--force` is the explicit route for named PDFs whose usable text layer prints the title block with broken glyphs: their
   OCR entry replaces the text layer (only a garbled text layer is repaired), and an OCR entry is replaced only by a
   repaired text layer, where the PDF's text layer is garbled, each separator font lowers its page's share of long tokens
-  and the repair is usable (else `has_text`); the identification and the review then read the new entry (checks bound
-  to the old one go stale).
+  and the repair is usable (else `has_text`); later readers of the page texts read the new entry (checks bound to the
+  old one go stale).
 
 """
 
@@ -44,7 +44,7 @@ from llm_literature_mapping import common, evidence
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the arguments of `review recover-texts` and its handler to `parser`."""
+    """Add the arguments of `recover-texts` and its handler to `parser`."""
     parser.add_argument("--cache", type=Path, required=True, help="existing page-text cache folder")
     parser.add_argument(
         "--force", action="store_true", help="recover the named PDFs also where their text layer is usable; an OCR entry only by repair"

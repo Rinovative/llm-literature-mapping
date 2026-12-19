@@ -17,8 +17,8 @@ Responsibilities:
 Design principles:
   - Fail closed: a stray file in `taxonomy/`, `works/` or `resources/` (a temporary file a killed write left there
     included; live writes stage at the project's slot `common.locks.SLOT`, which a load leaves alone), a folder writers
-    write into that is a symbolic link or holds `project.yaml`, another project's (`WRITE_FOLDERS` and each search run
-    folder, `linked_folders`, which the candidate ledger's load uses too), a repeated YAML key, a YAML constructor error
+    write into that is a symbolic link or holds `project.yaml`, another project's (`WRITE_FOLDERS`,
+    `linked_folders`, which the candidate ledger's load uses too), a repeated YAML key, a YAML constructor error
     (a merge key `<<` included), a key that differs from its file name or repeats another record's key, or a dangling
     reference refuses the folder
   - One run lists every violation: a file error does not stop the scan, every repeated key is named with its line (also
@@ -59,8 +59,8 @@ from . import project_schema as schema
 PDF_SOURCES = Path("reports") / "pdf_sources.tsv"  # the file a project's PDFs were taken from, per work
 PDF_SOURCES_HEADER: tuple[str, ...] = ("key", "pdf_name", "legacy_path", "sha256")
 VOCABULARIES = ("areas", "methods")  # the optional taxonomy files of the classification fields of the same name; a missing one is empty
-# The folders the writers write into, each search run folder in `candidates/runs/` too: real folders, never a symbolic link
-WRITE_FOLDERS = ("works", "resources", "taxonomy", "pdfs", "reports", "fetched", "candidates", "candidates/runs")
+# The folders the writers write into: real folders, never a symbolic link
+WRITE_FOLDERS = ("works", "resources", "taxonomy", "pdfs", "reports", "fetched", "candidates")
 _NO_WRAP = 10**9  # a width no string reaches, so the dumper never folds a long string
 # Data that references point into, by the name `_check_references` gives its source, and what the skipped checks are called.
 _REFERENCE_TARGETS: Mapping[str, str] = MappingProxyType(
@@ -577,15 +577,13 @@ def classification_problems(
 
 
 def linked_folders(folder: Path) -> list[str]:
-    """Return a violation for each folder of `WRITE_FOLDERS` and run folder in `candidates/runs/` that is a symbolic link or holds `project.yaml`.
+    """Return a violation for each folder of `WRITE_FOLDERS` that is a symbolic link or holds `project.yaml`.
 
     The one check of `load_project` and `project_candidates.load`: a writer that loaded the folder under its lock writes
     only into the project it locks, never through a link into another one or into another project rooted in one of
     these folders (an entry `project.yaml` there, of any kind; nothing deeper is searched).
     """
-    runs = folder / "candidates" / "runs"
-    listed = runs.is_dir() and not any(path.is_symlink() for path in (runs.parent, runs))  # never listed through a link
-    paths = [*(folder / name for name in WRITE_FOLDERS), *(sorted(runs.iterdir()) if listed else [])]
+    paths = [folder / name for name in WRITE_FOLDERS]
     nested = f"holds {common.locks.PROJECT_FILE}, so it is another project's folder; a writer writes only into its own project"
     return [
         f"{path.relative_to(folder).as_posix()}/: {'a symbolic link; a writer writes only into real folders' if path.is_symlink() else nested}"

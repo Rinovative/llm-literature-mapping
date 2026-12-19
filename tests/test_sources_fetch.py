@@ -1,8 +1,14 @@
-"""Tests of the fetch of open-access PDFs: eligibility, locations, transport, checks, publication, report and script.
+"""Tests of the fetch of open-access PDFs: the choice of candidates, locations, transport, checks, publication, report and script.
 
 Responsibilities:
-  - Check the eligibility: an include under the current criteria is fetched; a decision under other criteria, an exclude,
-    an owner exclusion and a candidate a work holds (by OpenAlex id, by DOI) are neither fetched nor listed
+  - Check the choice of candidates: named candidate ids and work keys (the candidate of the work's OpenAlex id) are
+    fetched, a named work OpenAlex does not know, answers without title or that has no OpenAlex id and DOI is listed in
+    the report with its own reason; without a name every work without PDF that has an OpenAlex id or a DOI is taken,
+    and no other: its candidate (one the work holds by its DOI included), else the candidate its OpenAlex answer by id,
+    else by DOI, becomes (requested with the search's fields, recorded, then fetched like any other, or left to the
+    owner without an open-access location); the recorded candidate keeps every open-access location of the answer, so
+    a PDF URL beside a best location that is a landing page alone is fetched; a name that is neither a candidate id nor
+    a work key refuses the run, with every such name listed, before any request
   - Check the locations: recorded order, a non-OA, non-https or landing-only location skipped, the next one tried after a
     rejection (a malformed URL included); a rerun skips a verified receipt (not one whose recorded size differs), never
     retries a rejected location, also one a run recorded before it was interrupted, and retries a failed one
@@ -19,13 +25,15 @@ Responsibilities:
     folders exist and before the first publication, another file of that name refused, an invalid receipt, an output
     folder that is a symbolic link or a file and a process temporary folder (TMPDIR) inside another project refused
     before any request)
-  - Check the report (manual line with the doi.org link and the inbox, retryable mark with a `fetch` command that
-    parses, also for a project path that needs quoting, import command with the fetched paths) and the script's exit
-    codes (refusal 1, three 503 answers 0 with the retryable mark)
+  - Check the report (manual line with the doi.org link and the inbox, retryable mark with a `fetch` command for the
+    candidate that parses, also for a project path that needs quoting, import command with the fetched paths) and the
+    script's exit codes (refusal 1, three 503 answers 0 with the retryable mark)
 
 Design principles:
-  - The network is a fake transport keyed by URL that fails the test on any other URL; time is a fake clock whose
-    sleep advances it; the PDFs are built in the test with one Helvetica page, no binary fixture is versioned
+  - The network is a fake transport keyed by URL that fails the test on any other URL, the OpenAlex lookups a fake
+    keyed by the URL without its query that answers 404 to any other and records every URL in full, and every socket
+    connection fails; time is a fake clock whose sleep advances it; the PDFs are built in the test with one Helvetica
+    page, no binary fixture is versioned
 
 This module does NOT:
   - Test the import of the fetched files (test_sources_import), the candidate ledger's writers (test_project_candidates)
@@ -36,11 +44,13 @@ import email.utils
 import hashlib
 import http.client
 import itertools
+import json
 import shlex
+import socket
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 import yaml
@@ -51,6 +61,8 @@ from llm_literature_mapping.project import project_candidates as candidates
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 from llm_literature_mapping.sources import sources_fetch as fetch
+from llm_literature_mapping.sources import sources_http as http_source
+from llm_literature_mapping.sources import sources_search as search
 
 TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")
 SETTINGS: dict[str, Any] = {
@@ -63,8 +75,8 @@ SETTINGS: dict[str, Any] = {
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
 }
 TITLE = "Conserving Neural Operators"
-CRITERIA = candidates.criteria_sha256(schema.ProjectSettings.model_validate(SETTINGS))
-OTHER_CRITERIA = "0" * 64
+KNOWN, NO_CANDIDATE = "2020_Known_Work", "2022_No_Candidate"  # the works with OpenAlex ids W11 and W13, neither with a PDF
+API = "https://api.openalex.org/works/"
 
 
 def pdf(*lines: str, encrypted: bool = False) -> bytes:
@@ -155,17 +167,43 @@ def downloader(clock: Clock, answers: dict[str, list[fetch.Response | Exception]
     return fetch.Downloader(transport=net, sleep=clock.sleep, clock=clock.time, wall_clock=clock.wall), net
 
 
+class Lookups:
+    """Answer each OpenAlex request from a dictionary by its URL without the query, 404 for any other, and record every URL in full."""
+
+    def __init__(self, answers: dict[str, dict[str, Any]]) -> None:
+        """Keep the answers by URL without query."""
+        self.answers = answers
+        self.calls: list[str] = []
+
+    def __call__(self, url: str) -> tuple[int, bytes]:
+        """Record the URL and answer it."""
+        self.calls.append(url)
+        answer = self.answers.get(url.partition("?")[0])
+        return (404, b"not found") if answer is None else (200, json.dumps(answer).encode())
+
+
+def lookup_url(path: str) -> str:
+    """Return the URL of the lookup of a work by `W…` id or `doi:…`, which asks for the search's fields."""
+    return http_source.request_url("api.openalex.org", f"/works/{path}", {"select": search.SELECT})
+
+
+def answer(work_id: str, *locations: dict[str, Any]) -> dict[str, Any]:
+    """Return the OpenAlex work object of a lookup, titled as `GOOD`, with the locations, the first its best one; closed without any."""
+    best = locations[0] if locations else None
+    return {"id": f"https://openalex.org/{work_id}", "display_name": TITLE, "best_oa_location": best, "locations": list(locations)}
+
+
+def oa_location(pdf_url: str | None, landing: str | None = None) -> dict[str, Any]:
+    """Return an open-access location as OpenAlex answers it."""
+    return {"pdf_url": pdf_url, "landing_page_url": landing, "is_oa": True}
+
+
 def location(url: str | None, *, is_oa: bool = True, landing: str | None = None) -> dict[str, Any]:
     return {"pdf_url": url, "landing_url": landing, "is_oa": is_oa, "version": "acceptedVersion", "license": None}
 
 
-def decision(outcome: str, criteria: str = CRITERIA) -> dict[str, Any]:
-    reason = {"criterion": 0, "text": "Uses a neural operator.", "quote": "neural operator"}
-    return {"outcome": outcome, "criteria_sha256": criteria, "reasons": [reason], "run": "s1", "worker": "w", "checker": "c"}
-
-
 def add_candidate(project: Path, candidate_id: str, locations: list[dict[str, Any]], **fields: object) -> None:
-    """Write an included candidate with the locations; `fields` (doi, decisions, title) replace its defaults."""
+    """Write a candidate with the locations; `fields` (doi, title) replace its defaults."""
     data = {
         "id": candidate_id,
         "doi": None,
@@ -173,25 +211,30 @@ def add_candidate(project: Path, candidate_id: str, locations: list[dict[str, An
         "authors": ["Ada Lovelace"],
         "year": 2021,
         "locations": locations,
-        "discoveries": [{"run": "s1", "route": "seed", "level": 0}],
-        "decisions": [decision("include")],
+        "discoveries": [{"run": "s1", "route": "query", "query": "neural operator", "rank": 1}],
         **fields,
     }
     candidates.create(project)
     store.write_record(project / "candidates" / f"{candidate_id}.yaml", schema.Candidate.model_validate(data))
 
 
+def add_work(folder: Path, key: str, openalex_id: str | None = None, doi: str | None = None, *, pdf: bool = False) -> None:
+    """Write a work with the OpenAlex id and DOI, and with a PDF record when `pdf`."""
+    metadata = {"title": key, "citation_label": key, "openalex_id": openalex_id, "doi": doi, "pdf": {"name": f"{key}.pdf"} if pdf else None}
+    record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": True}, "display": {"title": key}}
+    store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+
+
 def make_project(folder: Path) -> Path:
-    """Write a project with one work (OpenAlex id W11, DOI 10.1000/known) and no candidates."""
+    """Write a project with four works: W11 and W13 without PDF, W12 with one, and one without OpenAlex id or DOI; no candidates."""
     for name in ("taxonomy", "works", "resources"):
         (folder / name).mkdir(parents=True)
     store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
         (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
-    key = "2020_Known_Work"
-    metadata = {"title": "Known Work", "citation_label": key, "doi": "https://doi.org/10.1000/KNOWN", "openalex_id": "W11"}
-    record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": True}, "display": {"title": "Known Work"}}
-    store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+    for key, openalex_id in ((KNOWN, "W11"), (NO_CANDIDATE, "W13"), ("2019_No_Id", None)):
+        add_work(folder, key, openalex_id)
+    add_work(folder, "2021_Has_Pdf", "W12", pdf=True)
     return folder
 
 
@@ -211,27 +254,79 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(common.locks, "MOUNTS", mounts)
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail every socket connection, so a lookup that reached the real transport sends nothing."""
+
+    def refuse(*_args: object, **_kwargs: object) -> NoReturn:
+        msg = "a test tried to open a network connection"
+        raise OSError(msg)
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+
+
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     return make_project(tmp_path / "project")
 
 
-# ---------------------------------------------------------------- eligibility and locations
-def test_only_an_include_under_the_current_criteria_of_a_candidate_no_work_holds_is_fetched_or_listed(project: Path) -> None:
+# ---------------------------------------------------------------- the choice of candidates and locations
+def test_named_candidates_and_work_keys_are_fetched_and_a_work_without_candidate_is_listed_with_its_reason(project: Path) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
-    add_candidate(project, "W2", [location("https://a.org/2.pdf")], decisions=[decision("include", OTHER_CRITERIA)])
-    add_candidate(project, "W3", [location("https://a.org/3.pdf")], decisions=[decision("include"), decision("exclude")])
-    add_candidate(project, "W4", [location("https://a.org/4.pdf")])
-    add_candidate(project, "W11", [location("https://a.org/11.pdf")])
-    add_candidate(project, "W5", [location("https://a.org/5.pdf")], doi="10.1000/known")
-    store.write_record(project / "candidates" / "exclusions.yaml", [schema.CandidateExclusion(candidate="W4", reason="Off topic.")])
-    clock = Clock()
-    loader, net = downloader(clock, {"https://a.org/1.pdf": [ok()]})
-    report = fetch.run_fetch(project, loader)
-    assert net.urls() == ["https://a.org/1.pdf"]
-    assert [entry.candidate.id for entry in report.entries] == ["W1"]
-    assert report.counts() == {"eligible": 1, "fetched": 1, "manual": 0, "retryable": 0}
-    assert sorted(path.name for path in (project / "fetched").iterdir()) == sorted(["W1.yaml", name_of("W1")])
+    add_candidate(project, "W2", [location("https://a.org/2.pdf")])
+    add_candidate(project, "W11", [location("https://a.org/11.pdf")])  # the candidate of the work 2020_Known_Work
+    add_work(project, "2025_Untitled", "W14")
+    loader, net = downloader(Clock(), {"https://a.org/1.pdf": [ok()], "https://a.org/11.pdf": [ok()]})
+    lookups = Lookups({f"{API}W14": answer("W14") | {"display_name": None}})  # OpenAlex does not know W13 and answers W14 without title
+    report = fetch.run_fetch(project, loader, ["W1", KNOWN, NO_CANDIDATE, "2019_No_Id", "2025_Untitled", "W1"], lookup=lookups)
+    assert net.urls() == ["https://a.org/1.pdf", "https://a.org/11.pdf"]  # W2 is not named; a name repeated is fetched once
+    assert lookups.calls == [lookup_url("W13"), lookup_url("W14")]  # a work without OpenAlex id and DOI is not looked up
+    assert [entry.candidate.id for entry in report.entries] == ["W1", "W11"]
+    assert list(report.without) == [NO_CANDIDATE, "2019_No_Id", "2025_Untitled"]
+    assert len(set(report.without.values())) == 3  # not known, neither id nor DOI, an unusable answer: each its own reason
+    assert report.counts() == {"chosen": 2, "fetched": 2, "manual": 0, "retryable": 0, "without_candidate": 3}
+    assert sorted(path.name for path in (project / "fetched").iterdir()) == sorted(["W1.yaml", name_of("W1"), "W11.yaml", name_of("W11")])
+    text = (project / "reports" / "fetch.md").read_text(encoding="utf-8")
+    assert [f"- {key}: kein Kandidat (" in text for key in report.without] == [True, True, True]
+    assert "W2" not in text
+
+
+def test_without_a_name_every_work_without_pdf_that_has_an_openalex_id_or_a_doi_is_fetched_a_missing_candidate_looked_up(project: Path) -> None:
+    add_work(project, "2023_Held_By_Doi", doi="10.1000/held")
+    add_work(project, "2024_Doi_Only", doi="10.1000/new")
+    add_candidate(project, "W1", [location("https://a.org/1.pdf")], doi="10.1000/held")  # 2023_Held_By_Doi holds it by its DOI
+    add_candidate(project, "W2", [location("https://a.org/2.pdf")])  # a candidate no work holds: not chosen without its name
+    add_candidate(project, "W12", [location("https://a.org/12.pdf")])  # its work has a PDF already
+    found = {f"{API}W11": answer("W11", oa_location("https://a.org/11.pdf")), f"{API}W13": answer("W13")}
+    lookups = Lookups(found | {f"{API}doi:10.1000/new": answer("W30", oa_location("https://a.org/30.pdf"))})
+    loader, net = downloader(Clock(), {url: [ok()] for url in ("https://a.org/11.pdf", "https://a.org/1.pdf", "https://a.org/30.pdf")})
+    report = fetch.run_fetch(project, loader, lookup=lookups)
+    assert lookups.calls == [lookup_url(path) for path in ("W11", "W13", "doi:10.1000/new")]  # by id, else by DOI; none for the holder of W1
+    assert net.urls() == ["https://a.org/11.pdf", "https://a.org/1.pdf", "https://a.org/30.pdf"]
+    assert ([entry.candidate.id for entry in report.entries], dict(report.without)) == (["W11", "W13", "W1", "W30"], {})
+    assert report.counts()["manual"] == 1  # OpenAlex knows no open-access location of W13
+    recorded = candidates.load(project).candidates
+    assert [recorded[key].discoveries for key in ("W11", "W13", "W30")] == [[schema.Discovery(run="fetch", route="seed")]] * 3
+
+
+def test_a_looked_up_work_keeps_every_open_access_location_so_a_pdf_beside_a_landing_page_is_fetched(project: Path) -> None:
+    landing, repository = oa_location(None, landing="https://a.org/13"), oa_location("https://b.org/13.pdf")
+    lookups = Lookups({f"{API}W13": answer("W13", landing, repository)})  # the best open-access location is a landing page alone
+    loader, net = downloader(Clock(), {"https://b.org/13.pdf": [ok()]})
+    report = fetch.run_fetch(project, loader, [NO_CANDIDATE], lookup=lookups)
+    assert net.urls() == ["https://b.org/13.pdf"]
+    assert report.counts()["fetched"] == 1
+    recorded = candidates.load(project).candidates["W13"].locations
+    assert [(item.pdf_url, item.landing_url) for item in recorded] == [(None, "https://a.org/13"), ("https://b.org/13.pdf", None)]
+
+
+def test_a_name_that_is_neither_a_candidate_nor_a_work_key_refuses_the_run_before_any_request(project: Path) -> None:
+    add_candidate(project, "W1", [location("https://a.org/1.pdf")])
+    loader, net = downloader(Clock(), {})
+    lookups = Lookups({})
+    with pytest.raises(ValueError, match=r"W99, nope$"):  # a work key, with or without OpenAlex id, is no refusal
+        fetch.run_fetch(project, loader, ["W1", "W99", "nope", "2019_No_Id"], lookup=lookups)
+    assert (net.urls(), lookups.calls, (project / "fetched").exists()) == ([], [], False)
 
 
 def test_locations_are_tried_in_order_skipping_unusable_ones_and_a_rerun_skips_done_and_rejected(project: Path) -> None:
@@ -246,7 +341,7 @@ def test_locations_are_tried_in_order_skipping_unusable_ones_and_a_rerun_skips_d
     add_candidate(project, "W1", locations)
     clock = Clock()
     loader, net = downloader(clock, {"https://a.org/missing.pdf": [status(404)], "https://b.org/good.pdf": [ok()]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == ["https://a.org/missing.pdf", "https://b.org/good.pdf"]
     first = receipt(project, "W1")
     assert [(attempt.url, attempt.outcome, attempt.status) for attempt in first.attempts] == [
@@ -255,12 +350,12 @@ def test_locations_are_tried_in_order_skipping_unusable_ones_and_a_rerun_skips_d
     ]
     assert first.attempts[1].version == "acceptedVersion"
     loader, net = downloader(clock, {})
-    fetch.run_fetch(project, loader)  # the receipt's PDF verifies: no request
+    fetch.run_fetch(project, loader, ["W1"])  # the receipt's PDF verifies: no request
     assert net.urls() == []
     assert receipt(project, "W1") == first
     (project / "fetched" / name_of("W1")).unlink()
     loader, net = downloader(clock, {"https://b.org/good.pdf": [ok()]})
-    fetch.run_fetch(project, loader)  # the rejected location is not tried again, the fetched one is
+    fetch.run_fetch(project, loader, ["W1"])  # the rejected location is not tried again, the fetched one is
     assert net.urls() == ["https://b.org/good.pdf"]
     assert [attempt.outcome for attempt in receipt(project, "W1").attempts] == ["rejected", "fetched", "fetched"]
 
@@ -269,11 +364,11 @@ def test_a_failed_location_is_retried_by_a_rerun_and_a_rejected_one_is_not(proje
     add_candidate(project, "W1", [location("https://a.org/busy.pdf"), location("https://b.org/gone.pdf")])
     clock = Clock()
     loader, _ = downloader(clock, {"https://a.org/busy.pdf": [status(503)] * 3, "https://b.org/gone.pdf": [status(410)]})
-    report = fetch.run_fetch(project, loader)
+    report = fetch.run_fetch(project, loader, ["W1"])
     assert [attempt.outcome for attempt in receipt(project, "W1").attempts] == ["failed", "rejected"]
-    assert report.counts() == {"eligible": 1, "fetched": 0, "manual": 1, "retryable": 1}
+    assert report.counts() == {"chosen": 1, "fetched": 0, "manual": 1, "retryable": 1, "without_candidate": 0}
     loader, net = downloader(clock, {"https://a.org/busy.pdf": [ok()]})
-    report = fetch.run_fetch(project, loader)
+    report = fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == ["https://a.org/busy.pdf"]
     assert [attempt.outcome for attempt in receipt(project, "W1").attempts] == ["failed", "rejected", "fetched"]
     assert report.counts()["fetched"] == 1
@@ -282,7 +377,7 @@ def test_a_failed_location_is_retried_by_a_rerun_and_a_rejected_one_is_not(proje
 def test_a_malformed_url_is_rejected_and_the_next_location_is_tried(project: Path) -> None:
     add_candidate(project, "W1", [location("https://[invalid"), location("https://b.org/good.pdf")])
     loader, net = downloader(Clock(), {"https://b.org/good.pdf": [ok()]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     bad, good = receipt(project, "W1").attempts
     assert (bad.url, bad.outcome, bad.status) == ("https://[invalid", "rejected", None)
     assert "malformed URL" in (bad.reason or "")
@@ -295,10 +390,10 @@ def test_each_attempt_is_recorded_before_the_next_location_so_an_interrupted_run
     clock = Clock()
     loader, _ = downloader(clock, {"https://a.org/gone.pdf": [status(404)], "https://b.org/good.pdf": [RuntimeError("killed")]})
     with pytest.raises(RuntimeError, match="killed"):
-        fetch.run_fetch(project, loader)
+        fetch.run_fetch(project, loader, ["W1"])
     assert [attempt.outcome for attempt in receipt(project, "W1").attempts] == ["rejected"]
     loader, net = downloader(clock, {"https://b.org/good.pdf": [ok()]})
-    fetch.run_fetch(project, loader)  # the rejected location is not requested again
+    fetch.run_fetch(project, loader, ["W1"])  # the rejected location is not requested again
     assert net.urls() == ["https://b.org/good.pdf"]
     assert [attempt.outcome for attempt in receipt(project, "W1").attempts] == ["rejected", "fetched"]
 
@@ -311,7 +406,7 @@ def test_a_pdf_whose_size_differs_from_its_receipt_does_not_verify(project: Path
     stored = schema.FetchReceipt.model_validate({"candidate": "W1", "attempts": [attempt], "pdf": name_of("W1")})
     store.write_record(project / "fetched" / "W1.yaml", stored)
     loader, net = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == ["https://a.org/1.pdf"]
     assert [attempt.size for attempt in receipt(project, "W1").attempts] == [len(GOOD) + 1, len(GOOD)]
 
@@ -425,7 +520,7 @@ def broken_off() -> Iterator[bytes]:
 def test_a_body_that_ends_early_after_a_200_is_failed_with_that_status(project: Path, answer: Callable[[], fetch.Response], reason: str) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
     loader, net = downloader(Clock(), {"https://a.org/1.pdf": [answer() for _ in range(3)]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     (attempt,) = receipt(project, "W1").attempts
     assert (attempt.outcome, attempt.status) == ("failed", 200)
     assert reason in (attempt.reason or "")
@@ -473,7 +568,7 @@ def test_any_other_status_or_error_rejects_without_retry(answer: fetch.Response 
 def test_bytes_that_fail_a_check_are_rejected_with_the_reason_and_the_next_location_is_tried(project: Path, body: bytes, reason: str) -> None:
     add_candidate(project, "W1", [location("https://a.org/bad.pdf"), location("https://b.org/good.pdf")])
     loader, _ = downloader(Clock(), {"https://a.org/bad.pdf": [ok(body)], "https://b.org/good.pdf": [ok()]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     bad, good = receipt(project, "W1").attempts
     assert (bad.outcome, bad.status, bad.sha256) == ("rejected", 200, None)
     assert reason in (bad.reason or "")
@@ -484,7 +579,7 @@ def test_bytes_that_fail_a_check_are_rejected_with_the_reason_and_the_next_locat
 def test_a_candidate_without_a_title_is_rejected_without_scoring(project: Path) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")], title="")
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     (attempt,) = receipt(project, "W1").attempts
     assert (attempt.outcome, attempt.reason) == ("rejected", "no title to check")
 
@@ -503,13 +598,13 @@ def test_the_pdf_and_its_receipt_are_published_and_a_crash_between_them_is_recov
     monkeypatch.setattr(store, "write_record", crash)
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok(), ok()]})
     with pytest.raises(RuntimeError, match="killed"):
-        fetch.run_fetch(project, loader)
+        fetch.run_fetch(project, loader, ["W1"])
     published = project / "fetched" / name_of("W1")
     assert published.read_bytes() == GOOD
     assert not (project / "fetched" / "W1.yaml").exists()
     inode = published.stat().st_ino
     monkeypatch.setattr(store, "write_record", write_record)
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     assert published.stat().st_ino == inode  # the file of that name and digest is kept
     (attempt,) = receipt(project, "W1").attempts
     assert (attempt.sha256, attempt.size) == (hashlib.sha256(GOOD).hexdigest(), len(GOOD))
@@ -537,7 +632,7 @@ def test_every_run_syncs_the_project_folder_once_its_output_folders_exist_before
     monkeypatch.setattr(common.files, "sync_folder", noted)
     monkeypatch.setattr(common.files, "write_new_bytes", published)
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     first = next(index for index, (_, ready) in enumerate(events) if ready is None)
     assert (project.resolve(), True) in events[:first]  # the new entries `fetched` and `reports` are durable before the first publication
 
@@ -548,7 +643,7 @@ def test_another_file_under_the_pdf_name_is_refused(project: Path) -> None:
     (project / "fetched" / name_of("W1")).write_bytes(b"other bytes")
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
     with pytest.raises(ValueError, match="exists with other content"):
-        fetch.run_fetch(project, loader)
+        fetch.run_fetch(project, loader, ["W1"])
     assert (project / "fetched" / name_of("W1")).read_bytes() == b"other bytes"
     assert not (project / "fetched" / "W1.yaml").exists()
 
@@ -572,7 +667,7 @@ def test_an_invalid_receipt_refuses_the_run_before_any_request(project: Path, at
     (project / "fetched" / "W1.yaml").write_text(yaml.safe_dump({"candidate": "W1", "attempts": [attempt], "pdf": pdf}), encoding="utf-8")
     loader, net = downloader(Clock(), {})
     with pytest.raises(ValueError, match=field):
-        fetch.run_fetch(project, loader)
+        fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == []
 
 
@@ -586,17 +681,8 @@ def test_a_process_temporary_folder_inside_a_project_refuses_the_run_before_any_
     monkeypatch.setattr(tempfile, "tempdir", str(other / "works"))  # TMPDIR: the downloaded bytes would wait there for PDFium
     loader, net = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
     with pytest.raises(common.locks.LockError, match="inside the project folder"):
-        fetch.run_fetch(project, loader)
+        fetch.run_fetch(project, loader, ["W1"])
     assert (net.urls(), list((other / "works").iterdir()), (project / "fetched").exists()) == ([], [], False)
-
-
-def test_a_pending_review_apply_refuses_the_run_before_any_request(project: Path) -> None:
-    add_candidate(project, "W1", [location("https://a.org/1.pdf")])
-    (project / f"{common.locks.PENDING}r1").write_text("{}\n", encoding="utf-8")
-    loader, net = downloader(Clock(), {})
-    with pytest.raises(common.locks.LockError, match=r"\.review\.pending\.r1.*recover"):
-        fetch.run_fetch(project, loader)
-    assert (net.urls(), (project / "fetched").exists(), (project / "reports").exists()) == ([], False, False)
 
 
 @pytest.mark.parametrize(("name", "kind"), [("fetched", "link"), ("reports", "link"), ("fetched", "file")])
@@ -612,7 +698,7 @@ def test_an_output_folder_that_is_a_symbolic_link_or_a_file_refuses_the_run_befo
         (project / name).write_text("no folder\n", encoding="utf-8")
     loader, net = downloader(Clock(), {})
     with pytest.raises(ValueError, match=name):
-        fetch.run_fetch(project, loader)
+        fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == []
     assert list(outside.iterdir()) == []
     assert not (project / ("reports" if name == "fetched" else "fetched")).exists()  # nothing written
@@ -624,7 +710,7 @@ def test_the_report_lists_the_import_command_and_the_manual_lines(project: Path)
     add_candidate(project, "W2", [], doi="10.1000/manual")
     add_candidate(project, "W3", [location("https://a.org/3.pdf", landing="https://a.org/landing")])
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()], "https://a.org/3.pdf": [status(500)] * 3})
-    report = fetch.run_fetch(project, loader)
+    report = fetch.run_fetch(project, loader, ["W1", "W2", "W3"])
     text = (project / "reports" / "fetch.md").read_text(encoding="utf-8")
     assert report.path == project / "reports" / "fetch.md"
     assert f"fetched/{name_of('W1')}" in text
@@ -643,11 +729,11 @@ def test_the_retry_hint_is_a_fetch_command_for_the_project(tmp_path: Path) -> No
     project = make_project(tmp_path / "my project")  # a folder name the command must quote
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [status(500)] * 3})
-    fetch.run_fetch(project, loader)
+    fetch.run_fetch(project, loader, ["W1"])
     (line,) = [line for line in (project / "reports" / "fetch.md").read_text(encoding="utf-8").splitlines() if line.startswith("- W1 ")]
     program, *argv = shlex.split(line.split("erneut versuchbar: `")[1].split("`")[0])
     args = cli_main.build_parser().parse_args(argv)
-    assert (program, args.command, args.project) == ("llm-literature-mapping", "fetch", project)
+    assert (program, args.command, args.project, args.names) == ("llm-literature-mapping", "fetch", project, ["W1"])
 
 
 def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
@@ -666,7 +752,7 @@ def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
     net = Net(clock, {"https://a.org/1.pdf": [status(503)] * 3})
     original = fetch.Downloader
     monkeypatch.setattr(fetch, "Downloader", lambda: original(transport=net, sleep=clock.sleep, clock=clock.time))
-    assert cli.main(["fetch", "--project", str(project)]) == 0
+    assert cli.main(["fetch", "--project", str(project), "W1"]) == 0
     out = capsys.readouterr().out
     assert "retryable: 1" in out
     assert str(project / "reports" / "fetch.md") in out

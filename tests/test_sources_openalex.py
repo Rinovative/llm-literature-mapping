@@ -7,7 +7,8 @@ Responsibilities:
   - Check that the real transport sends only https to the two hosts and refuses a redirect without naming the key
   - Check that the API key reaches only the request URL: no cache file name or content, no error message, no `repr`; an
     answer that echoes it, also JSON-escaped or from the cache, is refused
-  - Check that an OpenAlex work object becomes a `SourceWork` with short ids, a normalised DOI, authors and open access
+  - Check that an OpenAlex work object becomes a `SourceWork` with short ids, a normalised DOI, authors and open access,
+    and that a lookup by id answers that record, None for an id OpenAlex does not know
 
 Design principles:
   - The fake transport answers from a dictionary by URL and records every URL it receives; sleep and clock are fakes too
@@ -126,11 +127,13 @@ def test_the_transport_sends_only_https_to_the_two_hosts_and_refuses_every_redir
 
 
 def test_the_key_reaches_only_the_request_url(tmp_path: Path) -> None:
-    search = "https://api.openalex.org/works?per_page=5&search=Alpha"
-    transport = FakeTransport({search: [(200, {"results": [work_object()]})], DOI_URL: [(403, "forbidden")]})
+    by_id = "https://api.openalex.org/works/W11"
+    transport = FakeTransport({by_id: [(200, work_object())], DOI_URL: [(403, "forbidden")]})
     keyed = client(tmp_path, transport, api_key=KEY)
-    assert [work.id for work in openalex.search_title(keyed, "Alpha")] == ["W11"]
-    assert transport.calls == [f"{search}&api_key={KEY}"]
+    found = openalex.work_by_id(keyed, "W11")
+    assert found is not None
+    assert found.id == "W11"
+    assert transport.calls == [f"{by_id}?api_key={KEY}"]
     with pytest.raises(http.SourceError) as refused:
         openalex.work_by_doi(keyed, "10.1000/alpha")
     assert transport.calls[-1] == f"{DOI_URL}?api_key={KEY}"
@@ -186,3 +189,11 @@ def test_an_openalex_work_becomes_a_source_work(tmp_path: Path) -> None:
         open_access=openalex.schema.OpenAccess(is_oa=True, url="https://arxiv.org/pdf/1"),
         referenced_ids=("W12",),
     )
+
+
+def test_a_lookup_by_id_answers_the_source_work_and_none_for_an_unknown_id(tmp_path: Path) -> None:
+    lookup = client(tmp_path, FakeTransport({"https://api.openalex.org/works/W11": [(200, work_object())]}))
+    found = openalex.work_by_id(lookup, "W11")
+    assert found is not None
+    assert (found.id, found.doi) == ("W11", "10.1000/alpha")
+    assert openalex.work_by_id(lookup, "W99") is None

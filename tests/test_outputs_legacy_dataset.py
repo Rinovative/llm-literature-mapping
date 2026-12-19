@@ -10,13 +10,12 @@ Responsibilities:
     their kind from `legacy` or the role; a relation whose legacy kind no longer fits its role in the table of its role
     without position; several application evidences in one note; and the refusal of a work without sidecar date key
   - Check the D2 marker of statements and shown relation and resource texts for both project languages: on every text
-    whose item is not checked, none on an item checked against the binding of the work it cites; the marker on a paper
-    title unless all four bibliographic checks are current (current, missing and stale stamps, a work without PDF and
-    statements), its id, label, year and date key unchanged; and that the sidecar is consumed completely
+    whose item is not `verified`, none on a verified one; the label on a paper title whose bibliography was not found in
+    OpenAlex or Crossref, none on one found, its id, label, year and date key unchanged; and that the sidecar is
+    consumed completely
   - Check that the writer replaces exactly the three payload spans and the legend literal, keeps every other byte of a
     CRLF template, re-reads equal payloads (also a legend label with braces), keeps the template's layout and row order,
     and refuses an existing output or a template whose anchors are missing or repeated
-  - Check the three states of a paper title: evidenced by code, verified by agent, unverified (missing or stale)
 
 Design principles:
   - One small synthetic project and template page built in the test; no real project content
@@ -38,15 +37,10 @@ from llm_literature_mapping.evidence import evidence_quotes as quotes
 from llm_literature_mapping.migration import migration_page
 from llm_literature_mapping.outputs import outputs_legacy_dataset as dataset
 from llm_literature_mapping.outputs import outputs_legacy_page as page
-from llm_literature_mapping.project import project_checks as checks
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 _KEYS = ("2020_Alpha_First", "2021_Beta_Second")
-_BINDINGS = {
-    _KEYS[0]: schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="x"),
-    _KEYS[1]: schema.EvidenceBinding(pdf_sha256="c" * 64, pages_sha256="d" * 64, extractor="x"),
-}
 _COLUMNS = {"Zahl": "count", "Masse": "mass"}  # page conservation key -> matrix column
 _SIDECAR = {
     "papers[P1].dateKey": 20200100,
@@ -144,25 +138,9 @@ def _project(language: schema.Language = "de") -> store.Project:
     return store.Project(settings, taxonomy, {work.key: work for work in (first, second)}, {resource.key: resource})
 
 
-def _project_payloads(
-    project: store.Project | None = None, sidecar: dict[str, Any] | None = None, bindings: Mapping[str, schema.EvidenceBinding] | None = None
-) -> dataset.PagePayloads:
+def _project_payloads(project: store.Project | None = None, sidecar: dict[str, Any] | None = None) -> dataset.PagePayloads:
     sidecar = _SIDECAR if sidecar is None else sidecar
-    return dataset.project_payloads(project or _project(), sidecar, graph_columns=_COLUMNS, pdf_base="../pdfs/", bindings=bindings or {})
-
-
-def _check(owner: schema.Work | schema.Resource, path: str, binding: schema.EvidenceBinding | schema.ImageBinding) -> schema.Check:
-    digest = checks.item_digest(owner, path, binding)
-    return schema.Check(field=path, outcome="confirmed", digest=digest, evidence=binding, worker="w", checker="c", run="run1")
-
-
-def _with_checks(project: store.Project) -> store.Project:
-    """Return the project with checks of the implementation, the relations r2 and r3 and the work link l2 (Beta's binding)."""
-    first, resource = project.works[_KEYS[0]], project.resources["r1"]
-    found = [_check(first, path, _BINDINGS[_KEYS[0]]) for path in ("implementations[B1]", "relations[r2]", "relations[r3]")]
-    first = first.model_copy(update={"checks": found})
-    resource = resource.model_copy(update={"checks": [_check(resource, "work_links[l2]", _BINDINGS[_KEYS[1]])]})
-    return store.Project(project.settings, project.taxonomy, {**project.works, _KEYS[0]: first}, {"r1": resource})
+    return dataset.project_payloads(project or _project(), sidecar, graph_columns=_COLUMNS, pdf_base="../pdfs/")
 
 
 def test_projection_maps_direct_rule_and_sidecar_values() -> None:
@@ -224,7 +202,7 @@ def test_projection_appends_relations_without_legacy_position_in_id_order() -> N
     expected = [("cites it [ungeprüft]", True), ("new 6 [ungeprüft]", False), ("new 7 [ungeprüft]", False)]  # text, has idx
     assert [(row["d"], "idx" in row) for row in data["edges"]] == expected
     assert [row["how"] for row in data["componentUses"]] == ["uses_block it [ungeprüft]", "new 5 [ungeprüft]"]
-    assert [row["d"] for row in data["additionalPaperRoles"]] == ["compares it [ungeprüft]", "new 8 [ungeprüft]"]
+    assert [row["d"] for row in data["additionalPaperRoles"]] == ["compares it", "new 8 [ungeprüft]"]  # r2 is verified
 
 
 @pytest.mark.parametrize(
@@ -255,9 +233,8 @@ def test_projection_joins_several_application_evidences_into_one_note() -> None:
             ],
         },
     )
-    first = first.model_copy(update={"checks": [_check(first, "application_evidence[e2]", _BINDINGS[_KEYS[0]])]})
-    note = _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["drumEvidence"]["P1"]
-    assert note == {"pages": [3, 2], "role": "Simulation / Experiment", "description": "Drum [ungeprüft] | Bench | Mill [ungeprüft]"}
+    note = _project_payloads(_replaced(_project(), first)).dataset["drumEvidence"]["P1"]
+    assert note == {"pages": [3, 2], "role": "Simulation / Experiment", "description": "Drum [ungeprüft] | Bench | Mill"}
 
 
 def _shown(data: Mapping[str, Any]) -> list[str]:
@@ -269,40 +246,17 @@ def _shown(data: Mapping[str, Any]) -> list[str]:
 
 
 @pytest.mark.parametrize(("language", "marker"), [("de", " [ungeprüft]"), ("en", " [unverified]")])
-def test_projection_marks_every_text_whose_item_is_not_checked(language: schema.Language, marker: str) -> None:
+def test_projection_marks_every_text_whose_item_is_not_verified(language: schema.Language, marker: str) -> None:
     texts = ["How text", "Transfer text", "cites it", "compares it", "extends it", "uses_block it", "describes it", "uses it", "checked"]
-    assert _shown(_project_payloads(_with_checks(_project(language))).dataset) == [text + marker for text in texts]  # no bindings
-    checked = _shown(_project_payloads(_with_checks(_project(language)), bindings=_BINDINGS).dataset)
-    unmarked = {"How text", "Transfer text", "compares it", "extends it", "checked"}  # the implementation, r2, r3 and l2 (Beta's PDF)
-    assert checked == [text if text in unmarked else text + marker for text in texts]
+    unmarked = {"How text", "Transfer text", "compares it", "extends it", "checked"}  # the implementation, r2, r3 and l2
+    assert _shown(_project_payloads(_project(language)).dataset) == [text if text in unmarked else text + marker for text in texts]
 
 
-def _with_bibliography(work: schema.Work, binding: schema.EvidenceBinding | schema.ImageBinding | None) -> schema.Work:
-    """Return the work with a title-page bibliography its label and authors agree with, its four checks against the binding where given."""
-    byline = _locator("verified").model_copy(update={"source": schema.SourceRef(artifact="pdf", ref=f"{work.key}.pdf")})
-    data = work.model_dump(mode="json")
-    data["metadata"] |= {"authors": ["Alpha"], "bibliography": {"version": "other", "names": [{"family": "Alpha"}], "byline": byline.model_dump()}}
-    work = schema.Work.model_validate(data)
-    stamps = [] if binding is None else [_check(work, path, binding) for path in sorted(schema.BIBLIOGRAPHIC_PATHS)]
-    return work.model_copy(update={"checks": stamps})
-
-
-IMAGES = schema.ImageBinding(pdf_sha256=_BINDINGS[_KEYS[0]].pdf_sha256, pages=[1, 2], images_sha256="b" * 64, render="png/1")
-
-
-@pytest.mark.parametrize(
-    ("stamps", "suffix"),
-    [(_BINDINGS[_KEYS[0]], ""), (IMAGES, " [vom Agenten geprüft]"), (None, " [ungeprüft]"), (_BINDINGS[_KEYS[1]], " [ungeprüft]")],
-    ids=["evidenced-by-code", "verified-by-agent", "missing", "stale"],
-)
-def test_projection_shows_the_three_states_of_a_paper_title(stamps: schema.EvidenceBinding | schema.ImageBinding | None, suffix: str) -> None:
-    first = _with_bibliography(_project().works[_KEYS[0]], stamps)  # a stale stamp holds the binding of another PDF
-    unclassified = {row["id"]: row for row in _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["papers"]}
-    first = first.model_copy(update={"checks": [*first.checks, _check(first, "classification", _BINDINGS[_KEYS[0]])]})
-    papers = {row["id"]: row for row in _project_payloads(_replaced(_project(), first), bindings=_BINDINGS).dataset["papers"]}
-    assert (unclassified["P1"]["title"], papers["P1"]["title"]) == ("First" + suffix + " [Einordnung ungeprüft]", "First" + suffix)
-    assert papers["P2"]["title"] == "Second [ungeprüft] [Einordnung ungeprüft]"  # no PDF and no statement, still a title that shows its status
-    assert (unclassified["P1"]["method"], unclassified["P1"]["area"]) == (papers["P1"]["method"], papers["P1"]["area"])  # the label is no value
+def test_projection_labels_the_title_of_a_work_whose_bibliography_was_not_found() -> None:
+    first = _project().works[_KEYS[0]]
+    found = first.metadata.model_copy(update={"identified_from": schema.SourceRef(artifact="crossref", ref="10.1/x")})
+    papers = {row["id"]: row for row in _project_payloads(_replaced(_project(), first.model_copy(update={"metadata": found}))).dataset["papers"]}
+    assert (papers["P1"]["title"], papers["P2"]["title"]) == ("First", "Second [nicht in OpenAlex oder Crossref gefunden]")
     assert (papers["P1"]["id"], papers["P1"]["cite"], papers["P1"]["year"], papers["P1"]["dateKey"]) == ("P1", "Alpha (2020)", 2020, 20200100)
 
 

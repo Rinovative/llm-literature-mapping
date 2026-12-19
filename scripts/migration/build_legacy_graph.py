@@ -2,12 +2,10 @@
 
 Responsibilities:
   - Load the project, its legacy sidecar `reports/legacy_unmapped.json` and the `graph_columns` of its migration config
-  - Compute the current binding of each work's PDF from the page-text cache, so a text is unmarked only when the review
-    checked its item against the current PDF (D2)
-  - Project the records onto the page payloads and write them into a copy of the template page
-  - Print each work whose bibliography is not checked with the reason (its paper title carries the D2 marker), each
-    work whose classification is not checked with the reason (its title carries the classification label), and their
-    counts, also where the round trip does not apply
+  - Project the records onto the page payloads and write them into a copy of the template page; a text is unmarked
+    only when its item is `verified` (`outputs_checks.item_status`, D2)
+  - Print each work whose bibliography was not found in OpenAlex or Crossref (its paper title carries the label of
+    `outputs_checks.BIBLIOGRAPHY_LABELS`) and their count, also where the round trip does not apply
   - Where the round trip applies (`legacy_roundtrip.applies`: no check and no audit entry of another run than the
     migration), compare the template's own payloads with the written ones, write the Markdown report, print the counts
     per rule and payload key and exit 1 on any unexplained difference; otherwise print one line saying that the project
@@ -24,8 +22,8 @@ This module does NOT:
   - Change the template, the project or the config, or check the page in a browser
 
 Notes:
-  Usage (from the checkout; a light step for the login node once the page texts are cached):
-    python scripts/migration/build_legacy_graph.py --template T --project P --config C --cache K --out O [--pdf-base ../pdfs/] [--report R]
+  Usage (from the checkout; a light step for the login node):
+    python scripts/migration/build_legacy_graph.py --template T --project P --config C --out O [--pdf-base ../pdfs/] [--report R]
 
 """
 
@@ -44,7 +42,6 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--template", type=Path, required=True, help="revised legacy page used as template (read only)")
     parser.add_argument("--project", type=Path, required=True, help="migrated project folder with reports/legacy_unmapped.json")
     parser.add_argument("--config", type=Path, required=True, help="migration config of the project (its graph_columns)")
-    parser.add_argument("--cache", type=Path, required=True, help="existing page-text cache folder")
     parser.add_argument("--out", type=Path, required=True, help="new file for the page")
     parser.add_argument("--pdf-base", default="../pdfs/", help="path of the filed PDFs relative to the page (default ../pdfs/)")
     parser.add_argument("--report", type=Path, help="new file for the Markdown round-trip report, written where the round trip applies")
@@ -67,23 +64,19 @@ def main() -> None:
         msg = f"{args.project / _SIDECAR}: the legacy sidecar is not a JSON object"
         raise SystemExit(msg)
     config = migration.run.load_config(args.config)
-    columns, (bindings, unbound) = config.graph_columns, outputs.checks.current_bindings(args.project, loaded, args.cache)
-    payloads = outputs.legacy_dataset.project_payloads(loaded, sidecar, graph_columns=columns, pdf_base=args.pdf_base, bindings=bindings)
+    columns = config.graph_columns
+    payloads = outputs.legacy_dataset.project_payloads(loaded, sidecar, graph_columns=columns, pdf_base=args.pdf_base)
     reference = outputs.legacy_page.read_payloads(args.template)
     written = outputs.legacy_page.write_page(args.template, payloads, targets["out"])
     print(f"page written to {args.out}")
-    problems = outputs.checks.bibliography_problems(bindings, unbound, loaded)
-    for key, problem in problems.items():
-        print(f"bibliography unchecked\t{key}\t{problem}")
-    print(f"unchecked bibliographies\t{len(problems)}")
-    unclassified = outputs.checks.unchecked_classifications(bindings, unbound, loaded)
-    for key, problem in unclassified.items():
-        print(f"classification unchecked\t{key}\t{problem}")
-    print(f"unchecked classifications\t{len(unclassified)}")
+    not_found = [key for key, work in loaded.works.items() if not outputs.checks.bibliography_found(work)]
+    for key in not_found:
+        print(f"bibliography not found in OpenAlex or Crossref\t{key}")
+    print(f"works not found\t{len(not_found)}")
     if not outputs.legacy_roundtrip.applies(loaded):
         print("the project carries review changes, so the round trip (the migration's acceptance) does not apply")
         return
-    report = outputs.legacy_roundtrip.compare(reference, written, loaded, graph_columns=columns, pdf_base=args.pdf_base, bindings=bindings)
+    report = outputs.legacy_roundtrip.compare(reference, written, loaded, graph_columns=columns, pdf_base=args.pdf_base)
     if "report" in targets:
         common.files.write_new_text(targets["report"], outputs.legacy_roundtrip.render_markdown(report))
     for (rule, key), count in report.counts.items():

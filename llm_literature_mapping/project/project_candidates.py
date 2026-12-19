@@ -1,33 +1,31 @@
-"""The candidate ledger of a literature project: works a search found, with provenance and screening decisions (docs/PLAN.md 4.2, 4.4).
+"""The candidate ledger of a literature project: works a search found, with their provenance, and the owner's exclusions (docs/PLAN.md 4.2, 4.4).
 
 Responsibilities:
   - Load and validate `<project>/candidates/` (`load`): one `<id>.yaml` per candidate and the owner's `exclusions.yaml`,
     each of its rows validated on its own, refused with one error that lists every violation
-  - Tell whether a work of the project holds a candidate (`held`: by OpenAlex id or normalised DOI), the one comparison
-    of the search's record and the fetch's eligibility
-  - Record a search result (`record`), the one writer of search results: a known work or a conflicting DOI writes nothing,
-    a new candidate is written, a seen one gets the discovery appended and a DOI it lacks filled
-  - Append a screening decision (`decide`, its composition `appended` without a write, which the review apply stages)
-    and an owner exclusion (`exclude`), and select the decision taken under the current inclusion criteria (`current`,
-    by the digest `criteria_sha256`)
+  - Tell which work of the project holds a candidate (`holder`: by OpenAlex id or normalised DOI), the one comparison
+    of the search's report
+  - Record a search result (`record`), the one writer of search results: a conflicting DOI writes nothing, a new
+    candidate is written, a seen one gets the discovery appended and a DOI it lacks filled; a candidate a work holds is
+    recorded like any other, since the fetch reads the open-access locations of a work without PDF from it
+  - Append an owner exclusion (`exclude`)
   - Create the ledger (`create`): `candidates/` with an empty `exclusions.yaml`, published together, before its first
-    candidate or search run folder
+    candidate
 
 Design principles:
   - A candidate never becomes a work here and never gets a work key; the import is the only way into `works/`
-  - Append-only: a recorded candidate keeps every field as first recorded, the abstract its decisions were taken on
-    included, with one exception: a later hit fills a DOI the candidate lacks, after the conflict check, so a DOI another
-    candidate holds is refused and a recorded DOI is never replaced or removed; discoveries, decisions and exclusions are
-    only appended, and a decision under other criteria stays as history
-  - The writers (`record`, `decide`, `exclude`) read no file: each takes the ledger `load` or the previous writer call
-    returned and returns the ledger after the call, equal to what `load` reads then; a call that writes nothing returns
-    the ledger it was given
+  - Append-only: a recorded candidate keeps every field as first recorded, with one exception: a later hit fills a DOI
+    the candidate lacks, after the conflict check, so a DOI another candidate holds is refused and a recorded DOI is
+    never replaced or removed; discoveries and exclusions are only appended
+  - The writers (`record`, `exclude`) read no file: each takes the ledger `load` or the previous writer call returned
+    and returns the ledger after the call, equal to what `load` reads then; a call that writes nothing returns the
+    ledger it was given
   - Each call writes at most one file, replaced atomically by `project_store.write_record` through the project's slot
     (`common.locks.SLOT`), so no call leaves two files inconsistent; `record` with nothing new writes nothing
   - The owner's exclusions are never lost silently: an existing `candidates/` without a regular `exclusions.yaml`
     refuses the ledger, and `create` publishes the folder only together with that file; only a missing entry
-    `candidates` is an unused ledger, and a symbolic link there, at `runs/`, at a run folder in it or at another folder
-    writers write into refuses, dangling or not, an unused ledger included (`project_store.linked_folders`)
+    `candidates` is an unused ledger, and a symbolic link there or at another folder writers write into refuses,
+    dangling or not, an unused ledger included (`project_store.linked_folders`)
   - A DOI is compared normalised: a candidate holds it so (the schema refuses another form), a work's DOI is normalised by
     `schema.normalize_doi` for the comparison and stays as stored
   - Fail closed: a stray entry, a file name that is not its candidate's id, a DOI two candidate files share, an exclusion
@@ -39,7 +37,7 @@ This module does NOT:
   - Take the project lock or check that a ledger it is given is current: the commands that call it hold
     `common.locks.PROJECT_LOCK` for their whole run, as the import does, and pass the ledger `load` or the previous writer
     call returned
-  - Read `candidates/runs/` (the search's run records), query an API or decide on inclusion
+  - Query an API or decide on inclusion
 
 Notes:
   Cost:
@@ -53,8 +51,6 @@ Notes:
 
 """
 
-import hashlib
-import json
 import os
 import re
 import tempfile
@@ -74,9 +70,8 @@ from . import project_store as store
 
 FOLDER = "candidates"  # `<project>/candidates/`
 EXCLUSIONS = "exclusions.yaml"
-RUNS = "runs"  # the search's run records, a folder this module neither reads nor writes
 
-Outcome = Literal["known_work", "conflict", "new", "seen"]
+Outcome = Literal["conflict", "new", "seen"]
 
 _CANDIDATE = TypeAdapter(schema.Candidate)
 _EXCLUSION = TypeAdapter(schema.CandidateExclusion)
@@ -171,7 +166,7 @@ def load(folder: Path) -> Ledger:
     ValueError
         If `candidates/` is a symbolic link, dangling or not, or another folder writers write into is one
         (`project_store.linked_folders`), before anything is read; if an entry of `candidates/` is neither `<id>.yaml`,
-        `exclusions.yaml` nor the folder `runs/`, a file is invalid or its candidate's id is not its file name, two
+        nor `exclusions.yaml`, a file is invalid or its candidate's id is not its file name, two
         candidate files hold one DOI, `exclusions.yaml` is missing, no regular file (a symbolic link included) or no
         list, or one of its rows is invalid, or a valid row excludes no candidate or repeats an exclusion; the message
         lists every violation. A candidate file that did not load still counts as a candidate by its file name for the
@@ -195,12 +190,12 @@ def load(folder: Path) -> Ledger:
         exclusions = []
         errors.append(f"{FOLDER}/{EXCLUSIONS}: missing or no regular file; restore it, or create it holding [] once the owner confirms none is lost")
     for path in sorted(directory.iterdir()):
-        if (path.name == RUNS and path.is_dir()) or path == owner:
+        if path == owner:
             continue
         if path.is_file() and path.suffix == ".yaml":
             files[path.stem] = _candidate(path, errors)
         else:
-            errors.append(f"{FOLDER}/{path.name}: not a ledger entry; only <id>.yaml, {EXCLUSIONS} and {RUNS}/ belong here")
+            errors.append(f"{FOLDER}/{path.name}: not a ledger entry; only <id>.yaml and {EXCLUSIONS} belong here")
     _check(files, exclusions, errors)
     if errors:
         raise ValueError("\n".join([f"Invalid candidate ledger {directory}:", *(f"- {error}" for error in errors)]))
@@ -265,17 +260,10 @@ def load_files(folder: Path, ids: Iterable[str]) -> Mapping[str, schema.Candidat
     return MappingProxyType(found)
 
 
-def criteria_sha256(settings: schema.ProjectSettings) -> str:
-    """Return the sha256 of the inclusion criteria as canonical JSON (sorted keys, no spaces, UTF-8), a decision's criteria version."""
-    text = json.dumps(settings.inclusion_criteria, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def create(folder: Path) -> None:
     """Create `candidates/` holding `exclusions.yaml` with `[]`, by one rename of a folder staged beside the project, unless it exists.
 
-    The first write of the ledger and of a search run folder calls it, under the project lock (not checked); module
-    Notes: creation.
+    The first write of the ledger calls it, under the project lock (not checked); module Notes: creation.
 
     Raises
     ------
@@ -305,13 +293,16 @@ def _write(folder: Path, ledger: Ledger, candidate: schema.Candidate) -> Ledger:
     return Ledger(MappingProxyType(dict(sorted({**ledger.candidates, candidate.id: candidate}.items()))), ledger.exclusions)
 
 
-def held(candidate: schema.Candidate, works: Mapping[str, schema.Work]) -> bool:
-    """Return whether a work holds the candidate: its id is a work's OpenAlex id, or its DOI a work's DOI after `schema.normalize_doi`."""
-    dois = {schema.normalize_doi(work.metadata.doi) for work in works.values() if work.metadata.doi is not None}
-    return any(candidate.id == work.metadata.openalex_id for work in works.values()) or candidate.doi in dois
+def holder(candidate: schema.Candidate, works: Mapping[str, schema.Work]) -> str | None:
+    """Return the key of the first work that holds the candidate, or None: the work's OpenAlex id is the candidate's id, or its DOI the same."""
+    for key, work in works.items():
+        same_doi = candidate.doi is not None and work.metadata.doi is not None and schema.normalize_doi(work.metadata.doi) == candidate.doi
+        if candidate.id == work.metadata.openalex_id or same_doi:
+            return key
+    return None
 
 
-def record(folder: Path, ledger: Ledger, found: schema.Candidate, works: Mapping[str, schema.Work]) -> tuple[Outcome, Ledger]:
+def record(folder: Path, ledger: Ledger, found: schema.Candidate) -> tuple[Outcome, Ledger]:
     """Record a candidate a search found, with its one discovery.
 
     Parameters
@@ -322,31 +313,26 @@ def record(folder: Path, ledger: Ledger, found: schema.Candidate, works: Mapping
         The ledger `load` or the previous writer call returned, while the caller holds the project lock for its run (not
         checked).
     found : schema.Candidate
-        The candidate as the search read it, with exactly one discovery and no decisions.
-    works : Mapping[str, schema.Work]
-        The project's works (`project_store.load_project(folder).works`).
+        The candidate as the search read it, with exactly one discovery.
 
     Returns
     -------
     tuple[Outcome, Ledger]
-        The first outcome that applies: `known_work` (a work holds the candidate, `held`), `conflict` (the DOI is another
-        candidate's, or the id is a candidate with another DOI where both are set), both writing nothing; `new`
-        (written); `seen` (the candidate exists: the discovery is appended unless an equal one is there, the DOI of
-        `found` is taken when the candidate has none, and every other field stays as first recorded; written only when
-        the discovery is new or the DOI is filled). Then the ledger after the call, the given one when nothing was
-        written. A recorded DOI is never replaced or removed.
+        The first outcome that applies: `conflict` (the DOI is another candidate's, or the id is a candidate with
+        another DOI where both are set), writing nothing; `new` (written); `seen` (the candidate exists: the discovery
+        is appended unless an equal one is there, the DOI of `found` is taken when the candidate has none, and every
+        other field stays as first recorded; written only when the discovery is new or the DOI is filled). Then the
+        ledger after the call, the given one when nothing was written. A recorded DOI is never replaced or removed.
 
     Raises
     ------
     ValueError
-        If `found` holds not exactly one discovery or holds a decision.
+        If `found` holds not exactly one discovery.
 
     """
-    if len(found.discoveries) != 1 or found.decisions:
-        msg = f"candidate {found.id}: a search result holds exactly one discovery and no decisions"
+    if len(found.discoveries) != 1:
+        msg = f"candidate {found.id}: a search result holds exactly one discovery"
         raise ValueError(msg)
-    if held(found, works):
-        return "known_work", ledger
     existing = ledger.candidates.get(found.id)
     if found.doi is not None and any(other.doi == found.doi for other in ledger.candidates.values() if other.id != found.id):
         return "conflict", ledger
@@ -358,42 +344,6 @@ def record(folder: Path, ledger: Ledger, found: schema.Candidate, works: Mapping
     discoveries = existing.discoveries if discovery in existing.discoveries else [*existing.discoveries, discovery]
     updated = existing.model_copy(update={"doi": existing.doi or found.doi, "discoveries": discoveries})
     return "seen", ledger if updated == existing else _write(folder, ledger, updated)
-
-
-def appended(ledger: Ledger, candidate_id: str, decision: schema.Decision) -> schema.Candidate:
-    """Return the ledger's candidate with the screening decision appended, writing nothing: what `decide` writes.
-
-    Raises
-    ------
-    ValueError
-        If the id is no candidate of the ledger.
-
-    """
-    candidate = ledger.candidates.get(candidate_id)
-    if candidate is None:
-        msg = f"{candidate_id!r} is no candidate of the ledger"
-        raise ValueError(msg)
-    return candidate.model_copy(update={"decisions": [*candidate.decisions, decision]})
-
-
-def decide(folder: Path, ledger: Ledger, candidate_id: str, decision: schema.Decision) -> Ledger:
-    """Append a screening decision to a candidate (`appended`), write its file and return the ledger after the call.
-
-    `ledger` is the one `load` or the previous writer call returned, while the caller holds the project lock for its run
-    (not checked).
-
-    Raises
-    ------
-    ValueError
-        If the id is no candidate of the ledger.
-
-    """
-    return _write(folder, ledger, appended(ledger, candidate_id, decision))
-
-
-def current(candidate: schema.Candidate, criteria: str) -> schema.Decision | None:
-    """Return the candidate's latest decision taken under the criteria digest (`criteria_sha256`), or None."""
-    return next((decision for decision in reversed(candidate.decisions) if decision.criteria_sha256 == criteria), None)
 
 
 def exclude(folder: Path, ledger: Ledger, candidate_id: str, reason: str) -> Ledger:

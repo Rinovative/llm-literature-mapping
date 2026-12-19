@@ -42,9 +42,9 @@ where = ["."]
 include = ["llm_literature_mapping", "llm_literature_mapping.*"]
 namespaces = false
 
-# The page scripts that the legacy-page embedders insert are read next to their modules.
+# The page assets (template, styles, scripts) that the page renderers insert are read next to their modules.
 [tool.setuptools.package-data]
-"llm_literature_mapping.outputs" = ["*.js"]
+"llm_literature_mapping.outputs" = ["*.js", "*.css", "*.html"]
 
 # One project-wide lint policy; the formatter owns whitespace and trailing commas.
 [tool.ruff]

@@ -333,6 +333,11 @@ def citation_label(families: Sequence[str], year: int | None) -> str:
     return label
 
 
+def display_families(authors: Sequence[str]) -> list[str]:
+    """Return each display name's last word as its family (no particle rules); a blank name gives "", which `citation_authors` refuses."""
+    return [words[-1] if (words := name.split()) else "" for name in authors]
+
+
 def citation_authors(families: Sequence[str]) -> CitationAuthors:
     """Return the key authors of the families: the first two, et al. from ET_AL_FROM families on.
 

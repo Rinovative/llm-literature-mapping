@@ -1,12 +1,13 @@
-"""Tests of the candidate ledger: search settings, discovery routes, recording, loading, decisions and exclusions.
+"""Tests of the candidate ledger: search settings, discovery routes, recording, loading and exclusions.
 
 Responsibilities:
   - Check that settings without `search` load with its defaults, a bound refuses, and a folder without `candidates/` is
     an empty ledger
   - Check one valid discovery per route and the refusal of a field another route uses
-  - Check every outcome of `record`: new, seen with a new discovery (other fields as first recorded), seen again without
-    a write, a known work by OpenAlex id and by DOI (also a work DOI in another spelling), and a DOI conflict; a seen hit
-    fills a DOI the candidate lacks (with or without a new discovery), once, and the filled DOI refuses another candidate
+  - Check every outcome of `record`: new (also a candidate a work holds), seen with a new discovery (other fields as
+    first recorded), seen again without a write, and a DOI conflict; a seen hit fills a DOI the candidate lacks (with or
+    without a new discovery), once, and the filled DOI refuses another candidate
+  - Check `holder`: the work by OpenAlex id and by DOI (also a work DOI in another spelling), None for none
   - Check that one load error names a stray file, a file name that is not the id, a DOI two files share (by both file
     names, also beside a wrong file name) and an exclusion of no candidate, checks the valid exclusion rows beside an
     invalid one, and refuses an exclusion file that is no list with one violation
@@ -19,9 +20,8 @@ Responsibilities:
     read as an unused ledger, as is an unused ledger beside a `works/` that is one, and that a SIGKILL right before or
     after the rename of the first creation leaves no ledger or a whole empty one and no other entry in the project, on
     which the next write goes on
-  - Check the decisions, criteria digest and exclusions, and that every writer returns the ledger `load` reads after it
-    (the given one when it writes nothing) without reading a ledger file; that `appended` composes exactly what
-    `decide` writes without touching a file
+  - Check the exclusions, and that every writer returns the ledger `load` reads after it (the given one when it writes
+    nothing) without reading a ledger file
 
 Design principles:
   - Candidates, works and settings are small dictionaries validated by the schema; the ledger lives in a temporary folder
@@ -52,12 +52,11 @@ SETTINGS: dict[str, Any] = {
     "inclusion_criteria": ["Neural operators", "Conserved quantities"],
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
 }
-QUERY = {"run": "s1", "route": "query", "question": "T1", "query": "neural operator mass", "level": 0, "rank": 3}
-REFERENCE = {"run": "s1", "route": "reference", "parent": "W9", "level": 1}
-CITATION = {"run": "s2", "route": "citation", "parent": "W9", "level": 2}
-SEED = {"run": "s1", "route": "seed", "level": 0}
+QUERY = {"run": "s1", "route": "query", "query": "neural operator mass", "rank": 3}
+REFERENCE = {"run": "s1", "route": "reference", "parent": "W9"}
+CITATION = {"run": "s2", "route": "citation", "parent": "W9"}
+SEED = {"run": "s1", "route": "seed"}  # the route of a work the fetch looked up
 LOCATION = {"pdf_url": "https://example.org/a.pdf", "landing_url": None, "is_oa": True, "version": "publishedVersion", "license": "cc-by"}
-ROLES = {"run": "r1", "worker": "w", "checker": "c"}
 
 
 def candidate(candidate_id: str, doi: str | None, discovery: dict[str, Any] = QUERY, abstract: str = "We conserve mass.") -> schema.Candidate:
@@ -74,11 +73,6 @@ def candidate(candidate_id: str, doi: str | None, discovery: dict[str, Any] = QU
             "discoveries": [discovery],
         },
     )
-
-
-def decision(outcome: str, criteria: str) -> schema.Decision:
-    reason = {"criterion": 0, "text": "Uses a neural operator.", "quote": "We conserve mass."}
-    return schema.Decision.model_validate({"outcome": outcome, "criteria_sha256": criteria, "reasons": [reason], **ROLES})
 
 
 def works(doi: str, openalex_id: str) -> dict[str, schema.Work]:
@@ -120,26 +114,21 @@ def test_a_discovery_refuses_a_field_of_another_route() -> None:
         schema.Discovery.model_validate(SEED | {"parent": "W9"})
 
 
-def test_record_writes_new_appends_seen_and_skips_known_works_and_conflicts(tmp_path: Path) -> None:
+def test_record_writes_new_appends_seen_and_skips_conflicts(tmp_path: Path) -> None:
     path = tmp_path / "candidates" / "W1.yaml"
-    outcome, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", "10.1/a"), WORKS)
+    outcome, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", "10.1/a"))
     assert outcome == "new"
     assert loaded(ledger, tmp_path)
-    outcome, ledger = candidates.record(tmp_path, ledger, candidate("W1", "10.1/a", CITATION, abstract="Another abstract."), WORKS)
+    outcome, ledger = candidates.record(tmp_path, ledger, candidate("W1", "10.1/a", CITATION, abstract="Another abstract."))
     assert outcome == "seen"
     assert loaded(ledger, tmp_path)
     recorded = ledger.candidates["W1"]
     assert recorded.abstract == "We conserve mass."
     assert recorded.discoveries == [schema.Discovery.model_validate(QUERY), schema.Discovery.model_validate(CITATION)]
     before = (path.read_bytes(), path.stat().st_ino)
-    unchanged = [
-        (candidate("W1", "10.1/a", CITATION), "seen"),
-        (candidate("W100", None), "known_work"),
-        (candidate("W2", "10.1000/alpha"), "known_work"),
-        (candidate("W3", "10.1/a"), "conflict"),
-    ]
+    unchanged = [(candidate("W1", "10.1/a", CITATION), "seen"), (candidate("W3", "10.1/a"), "conflict")]
     for found, expected in unchanged:
-        outcome, after = candidates.record(tmp_path, ledger, found, WORKS)
+        outcome, after = candidates.record(tmp_path, ledger, found)
         assert outcome == expected
         assert after is ledger
     assert (path.read_bytes(), path.stat().st_ino) == before
@@ -147,12 +136,15 @@ def test_record_writes_new_appends_seen_and_skips_known_works_and_conflicts(tmp_
     assert list(candidates.load(tmp_path).candidates) == ["W1"]
 
 
-def test_record_finds_a_known_work_by_another_spelling_of_its_doi(tmp_path: Path) -> None:
-    ledger = candidates.load(tmp_path)
-    outcome, after = candidates.record(tmp_path, ledger, candidate("W5", "10.1000/alpha"), works("https://doi.org/10.1000/ALPHA", "W200"))
-    assert outcome == "known_work"
-    assert after is ledger
-    assert not (tmp_path / "candidates").exists()
+def test_record_writes_a_candidate_a_work_holds_and_holder_names_the_work(tmp_path: Path) -> None:
+    key = "2020_Alpha_Network"
+    outcome, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W100", None))  # the fetch reads its locations from here
+    assert (outcome, list(ledger.candidates)) == ("new", ["W100"])
+    assert candidates.holder(candidate("W100", None), WORKS) == key  # by OpenAlex id
+    assert candidates.holder(candidate("W2", "10.1000/alpha"), WORKS) == key  # by DOI
+    assert candidates.holder(candidate("W5", "10.1000/alpha"), works("https://doi.org/10.1000/ALPHA", "W200")) == key  # in another spelling
+    assert candidates.holder(candidate("W3", "10.1/a"), WORKS) is None
+    assert candidates.holder(candidate("W3", None), WORKS) is None
 
 
 @pytest.mark.parametrize(("discovery", "discoveries"), [(CITATION, [QUERY, CITATION]), (QUERY, [QUERY])], ids=["new-discovery", "same-discovery"])
@@ -160,9 +152,9 @@ def test_record_fills_a_missing_doi_and_refuses_it_to_another_candidate(
     tmp_path: Path, discovery: dict[str, Any], discoveries: list[dict[str, Any]]
 ) -> None:
     path = tmp_path / "candidates" / "W1.yaml"
-    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
+    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
     found = candidate("W1", "10.1000/a", discovery, abstract="Another abstract.")
-    outcome, ledger = candidates.record(tmp_path, ledger, found, WORKS)
+    outcome, ledger = candidates.record(tmp_path, ledger, found)
     assert outcome == "seen"
     assert loaded(ledger, tmp_path)
     recorded = ledger.candidates["W1"]
@@ -170,7 +162,7 @@ def test_record_fills_a_missing_doi_and_refuses_it_to_another_candidate(
     assert recorded.discoveries == [schema.Discovery.model_validate(item) for item in discoveries]
     before = (path.read_bytes(), path.stat().st_ino)
     for hit, expected in ((found, "seen"), (candidate("W2", "10.1000/a"), "conflict")):
-        outcome, after = candidates.record(tmp_path, ledger, hit, WORKS)
+        outcome, after = candidates.record(tmp_path, ledger, hit)
         assert outcome == expected
         assert after is ledger
     assert (path.read_bytes(), path.stat().st_ino) == before
@@ -180,7 +172,6 @@ def test_record_fills_a_missing_doi_and_refuses_it_to_another_candidate(
 def test_load_names_every_violation_in_one_error(tmp_path: Path) -> None:
     folder = tmp_path / "candidates"
     folder.mkdir()
-    (folder / "runs").mkdir()
     store.write_record(folder / "W1.yaml", candidate("W1", "10.1/a"))
     store.write_record(folder / "W2.yaml", candidate("W2", "10.1/a"))
     store.write_record(folder / "W3.yaml", candidate("W4", None))
@@ -190,7 +181,7 @@ def test_load_names_every_violation_in_one_error(tmp_path: Path) -> None:
         "- candidates/W2.yaml: doi '10.1/a' is also the doi of candidates/W1.yaml",
         "- candidates/W3.yaml: id 'W4' differs from the file name",
         "- candidates/exclusions.yaml: [0].candidate: 'W7' is no candidate",
-        "- candidates/notes.txt: not a ledger entry; only <id>.yaml, exclusions.yaml and runs/ belong here",
+        "- candidates/notes.txt: not a ledger entry; only <id>.yaml and exclusions.yaml belong here",
     ]
 
 
@@ -254,48 +245,8 @@ def test_load_files_refuses_an_id_that_is_no_openalex_id_before_a_file_is_touche
             candidates.load_files(tmp_path, ["../W1", "W1", "../W2"])
 
 
-def test_decide_keeps_decisions_per_criteria_version_and_current_picks_the_given_one(tmp_path: Path) -> None:
-    first = schema.ProjectSettings.model_validate(SETTINGS)
-    parsed = store.parse_yaml("inclusion_criteria:\n  - Neural operators\n  -   Conserved quantities\n")
-    assert isinstance(parsed, dict)
-    reformatted = schema.ProjectSettings.model_validate(SETTINGS | parsed)
-    changed = schema.ProjectSettings.model_validate(SETTINGS | {"inclusion_criteria": ["Neural operators"]})
-    old, new = candidates.criteria_sha256(first), candidates.criteria_sha256(changed)
-    assert candidates.criteria_sha256(reformatted) == old != new
-    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
-    ledger = candidates.decide(tmp_path, ledger, "W1", decision("include", old))
-    ledger = candidates.decide(tmp_path, ledger, "W1", decision("exclude", new))
-    assert loaded(ledger, tmp_path)
-    written = ledger.candidates["W1"]
-    assert [item.outcome for item in written.decisions] == ["include", "exclude"]
-    assert candidates.current(written, old) == decision("include", old)
-    assert candidates.current(written, new) == decision("exclude", new)
-    assert candidates.current(written, "0" * 64) is None
-    with pytest.raises(ValueError, match="is no candidate"):
-        candidates.decide(tmp_path, ledger, "W2", decision("include", old))
-
-
-def test_appended_composes_what_decide_writes_and_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
-    ledger = candidates.decide(tmp_path, ledger, "W1", decision("include", "0" * 64))
-    path, before = tmp_path / candidates.FOLDER / "W1.yaml", (tmp_path / candidates.FOLDER / "W1.yaml").read_bytes()
-
-    def refuse(*_: object, **__: object) -> NoReturn:
-        pytest.fail("the composition wrote a file")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(candidates.store, "write_record", refuse)
-        patch.setattr(Path, "mkdir", refuse)
-        composed = candidates.appended(ledger, "W1", decision("exclude", "1" * 64))
-        with pytest.raises(ValueError, match="is no candidate"):
-            candidates.appended(ledger, "W2", decision("exclude", "1" * 64))
-    assert (path.read_bytes(), [item.outcome for item in composed.decisions]) == (before, ["include", "exclude"])
-    candidates.decide(tmp_path, ledger, "W1", decision("exclude", "1" * 64))
-    assert path.read_text(encoding="utf-8") == store.dump_record(composed)  # one renderer: the bytes the apply stages
-
-
 def test_exclude_is_written_loaded_and_refused_when_repeated(tmp_path: Path) -> None:
-    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
+    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
     ledger = candidates.exclude(tmp_path, ledger, "W1", "off topic")
     assert loaded(ledger, tmp_path)
     assert candidates.load(tmp_path).exclusions == (schema.CandidateExclusion(candidate="W1", reason="off topic"),)
@@ -304,7 +255,7 @@ def test_exclude_is_written_loaded_and_refused_when_repeated(tmp_path: Path) -> 
 
 
 def test_the_first_write_creates_the_ledger_with_empty_exclusions_through_the_slot(tmp_path: Path) -> None:
-    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
+    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
     assert ((tmp_path / "candidates" / "exclusions.yaml").read_text(encoding="utf-8"), ledger.exclusions) == ("[]\n", ())
     assert sorted(path.name for path in tmp_path.iterdir()) == ["candidates"]  # no staging folder and no slot left
     candidates.create(tmp_path)  # an existing ledger stays as it is
@@ -313,7 +264,7 @@ def test_the_first_write_creates_the_ledger_with_empty_exclusions_through_the_sl
 
 @pytest.mark.parametrize("damage", ["missing", "symbolic-link", "folder", "malformed"])
 def test_a_ledger_without_a_regular_valid_exclusions_file_is_refused(tmp_path: Path, damage: str) -> None:
-    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
+    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
     candidates.exclude(tmp_path, ledger, "W1", "off topic")
     owner = tmp_path / "candidates" / "exclusions.yaml"
     moved = owner.rename(tmp_path / "kept.yaml")
@@ -382,7 +333,7 @@ def test_a_kill_during_the_first_ledger_creation_leaves_no_ledger_or_a_whole_one
     assert done.returncode == -signal.SIGKILL, done.stderr
     assert candidates.load(project) == candidates.Ledger({}, ())  # an unused ledger, or a whole one without candidates
     assert sorted(path.name for path in project.iterdir()) == (["candidates"] if when == "after" else [])  # nothing staged inside
-    _, ledger = candidates.record(project, candidates.load(project), candidate("W1", None), WORKS)
+    _, ledger = candidates.record(project, candidates.load(project), candidate("W1", None))
     assert loaded(ledger, project)
 
 
@@ -394,9 +345,8 @@ def test_the_writers_take_the_ledger_and_read_no_ledger_file(tmp_path: Path, mon
 
     monkeypatch.setattr(candidates.store, "read_yaml", refuse)
     monkeypatch.setattr(candidates, "load", refuse)
-    first, ledger = candidates.record(tmp_path, ledger, candidate("W2", None), WORKS)
-    second, ledger = candidates.record(tmp_path, ledger, candidate("W10", None), WORKS)
-    ledger = candidates.decide(tmp_path, ledger, "W2", decision("include", "0" * 64))
+    first, ledger = candidates.record(tmp_path, ledger, candidate("W2", None))
+    second, ledger = candidates.record(tmp_path, ledger, candidate("W10", None))
     ledger = candidates.exclude(tmp_path, ledger, "W10", "off topic")
     monkeypatch.undo()
     assert (first, second) == ("new", "new")

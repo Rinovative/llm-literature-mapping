@@ -1,28 +1,27 @@
 """Workbook output of a literature project: overview, implementations and three views of the method tree (docs/PLAN.md section 4.6).
 
 Responsibilities:
-  - Project the records of a loaded project onto six sheets: overview (a row per work), implementations (a row per
-    implementation), method tree and approach comparison (a row per building-block assignment), research questions and
-    original physics (a row per implementation)
-  - Mark every statement whose item the review has not checked against the current PDF (`outputs_checks.checked`, D2):
-    italic grey text; the next column shows the word for checked or else the locator's status word; a legend row at the
-    top of each sheet explains it
-  - Mark the overview title of every work whose bibliography is not checked (all four bibliographic fields,
-    `outputs_checks.bibliography_state`) the same way, write the agent's word after a title verified by agent on its
-    page images and leave one evidenced by code plain, and explain the three states in the legend
-  - Show in the overview's classification column whether the work's classification bundle is checked (the checked word)
-    or not (`outputs_checks.CLASSIFICATION_LABELS`, marked), a status cell apart from the tier, cluster and method values
-  - Compute the current binding of each work's PDF from the page-text cache (`outputs_checks.current_bindings`)
-  - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet, the
-    number of marked cells and why each unchecked bibliography and classification is not checked; the destination is
-    written into its folder's real path, under the lock and through the write slot (`common.locks.SLOT`) of the project
-    that path lies in, and any entry there, a symbolic link included, refuses before anything is staged; a cache or a
-    process temporary folder (openpyxl's scratch) inside a project refuses first
+  - Project the records of the shown works (`outputs_checks.shown_project`, no excluded work) onto six sheets:
+    overview (a row per work), implementations (a row per implementation), method tree and approach comparison (a row
+    per building-block assignment), research questions and original physics (a row per implementation)
+  - Give the overview the key, then the project's `presentation.xlsx_columns` in their order (citation, year, tier only
+    for a project with tiers, cluster, method, area, contribution and the mechanism, the first sentence of the
+    description as on the slides, `outputs_slides.mechanism`), then title, DOI, PDF, code, weights, implementations and
+    unchecked statements
+  - Style the sheets light (Excel's look) or dark (`_DARK`: a dark fill with light text on the legend row, the header
+    and every row cell, links and markings in colours that read on it)
+  - Mark every statement whose item is not `verified` (`outputs_checks.item_status`, D2): italic grey text; the next
+    column shows the status word of `outputs_checks.STATUS_LABELS`; a legend row at the top of each sheet explains it
+  - Mark the overview title of every work whose bibliography was not found in OpenAlex or Crossref
+    (`outputs_checks.bibliography_found`) the same way, followed by the label of `outputs_checks.BIBLIOGRAPHY_LABELS`
+  - Serialise the workbook in memory and return its bytes with the rows per sheet, the number of marked cells, the
+    counts of the `unverified` and `missing` items behind the workbook's statements and the works not found; a process
+    temporary folder (openpyxl's scratch) inside a project refuses first
 
 Design principles:
-  - The workbook is a pure function of the project and the current bindings of its PDFs (marks, status words and counts
-    change with a PDF or its page texts): document times are fixed, widths come from one table and no formula or
-    error value is written (every text is a string, also one that starts with `=` or reads `#N/A`)
+  - The workbook's bytes are a pure function of the project: document times and zip member times are fixed
+    (`common.files.fix_zip_times`), widths come from one table and no formula or error value is written (every text is
+    a string, also one that starts with `=` or reads `#N/A`)
   - Texts and link targets lose the characters XML 1.0 cannot hold (control characters other than tab and line breaks,
     surrogates, U+FFFE and U+FFFF); a text longer than an Excel cell holds (32,767 UTF-16 code units) refuses the build
     instead of being cut, and the error names the sheet, the cell and the work or implementation of its row
@@ -30,28 +29,30 @@ Design principles:
   - Rows follow the file order of works, implementations and taxonomy, so the same project gives the same sheets
 
 This module does NOT:
-  - Show alternatives, issues or relations, verify quotes, overwrite an existing file or create the output folder
+  - Show alternatives, issues or relations, verify quotes, load the project, take its lock or write a file
+    (`outputs_build` does)
 
 Notes:
-  The D2 marker by the item path whose check decides: `how` and `transfer` by `implementations[<legacy_id>]`; the
+  The D2 marker by the item path whose status decides: `how` and `transfer` by `implementations[<legacy_id>]`; the
   overview counts the claims (`claims.<name>`), the scope (`matrix.scope`) and every `how` and `transfer` whose item is
-  not checked.
+  not `verified`; the build summary counts each of these items once (an implementation's `how` and `transfer` as one),
+  not the other evidence items of the graph projection (matrix cells, relations, application evidence, the items of
+  resources) that `status` and the page count.
 
 """
 
-import contextlib
 import re
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
-from openpyxl.styles import Font
+from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 from openpyxl.writer.excel import ExcelWriter
@@ -61,26 +62,20 @@ from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 from . import outputs_checks as checks
+from . import outputs_slides as slides
 
 if TYPE_CHECKING:
     from openpyxl.cell.cell import Cell
 
 _FIXED_TIME = datetime(2000, 1, 1)  # noqa: DTZ001 - a fixed document time, not a clock reading
-_HELD = "another writer of the project runs"
 _MAX_TEXT = 32_767  # UTF-16 code units in an Excel cell; openpyxl would cut a longer text without notice
 _NOT_XML = re.compile(r"[^\t\n\r\x20-\U0000D7FF\U0000E000-\U0000FFFD\U00010000-\U0010FFFF]")  # a character outside XML 1.0
-_MARK = Font(italic=True, color="808080")
-_HEADER = Font(bold=True)
-_LINK = Font(color="0563C1", underline="single")
 _FIRST_ROW = 3  # the legend takes row 1 and the header row 2
 _DEFAULT_WIDTH = 20.0
 _SHEETS = ("overview", "implementations", "tree", "comparison", "questions", "physics")
-_COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+_OVERVIEW_TAIL = ("title", "doi", "pdf", "code", "weights", "implementations", "unchecked")  # after the key and the chosen columns
+_COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(  # the sheets but the overview (`_View.overview_columns`)
     {
-        "overview": (
-            *("key", "label", "title", "year", "tier", "cluster", "method", "doi", "pdf"),
-            *("code", "weights", "implementations", "unchecked", "classification"),
-        ),
         "implementations": (
             "key",
             "label",
@@ -114,6 +109,7 @@ _WIDTHS: Mapping[str, float] = MappingProxyType(
         "physics": 30,
         "tag": 30,
         "pdf": 30,
+        "mechanism": 60,
     },
 )
 # Texts as (German, English) pairs: sheet names, column headers and status words.
@@ -136,7 +132,9 @@ _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "tier": ("Stufe", "Tier"),
         "cluster": ("Cluster", "Cluster"),
         "method": ("Methode", "Method"),
-        "classification": ("Einordnung", "Classification"),
+        "area": ("Bereich", "Area"),
+        "contribution": ("Beitragsart", "Contribution"),
+        "mechanism": ("Mechanismus", "Mechanism"),
         "doi": ("DOI", "DOI"),
         "pdf": ("PDF", "PDF"),
         "code": ("Code", "Code"),
@@ -164,26 +162,11 @@ _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "tag": ("Physik-Tag", "Physics tag"),
     },
 )
-_STATUS_WORDS: Mapping[str, tuple[str, str]] = MappingProxyType(
-    {
-        "verified": ("verifiziert", "verified"),
-        "verified_normalized": ("verifiziert (normalisiert)", "verified (normalized)"),
-        "needs_review": ("zu prüfen", "needs review"),
-        "unverified": ("ungeprüft", "unverified"),
-        "no_text": ("kein Text", "no text"),
-    },
-)
-_CHECKED = ("geprüft", "checked")  # status word of a statement whose item is checked
-_AGENT = (checks.AGENT_MARKERS["de"], checks.AGENT_MARKERS["en"])  # after a title whose bibliography is verified by agent
 _LEGEND = (
-    "Kursiv grau: Aussage von der Prüfung nicht gegen das aktuelle PDF geprüft; ihr Status steht in der Spalte daneben. "
-    "Ein kursiv grauer Titel: Bibliographie (Titel, Autoren, Jahr, Zitierlabel) nicht gegen das aktuelle PDF geprüft; "
-    f"ein Titel mit{_AGENT[0]}: vom Agenten auf den Bildern der Titelseite des aktuellen PDF geprüft. "
-    f"{checks.CLASSIFICATION_LABELS['de']}: Stufe, Cluster, Gebiet, Beitragsart und Methode nicht gegen das aktuelle PDF geprüft.",
-    "Italic grey: statement not checked by the review against the current PDF; its status is in the column next to it. "
-    "An italic grey title: bibliography (title, authors, year, citation label) not checked against the current PDF; a "
-    f"title with{_AGENT[1]}: verified by agent on the title-page images of the current PDF. "
-    f"{checks.CLASSIFICATION_LABELS['en']}: tier, cluster, area, contribution type and method not checked against the current PDF.",
+    "Kursiv grau: Aussage, deren Zitat nicht wörtlich im PDF-Text bestätigt ist (ungeprüft) oder fehlt; ihr Status steht "
+    f"in der Spalte daneben. Ein kursiv grauer Titel: Bibliographie {checks.BIBLIOGRAPHY_LABELS['de']}.",
+    "Italic grey: statement whose quote is not confirmed verbatim in the PDF text (unverified) or is missing; its status is "
+    f"in the column next to it. An italic grey title: bibliography {checks.BIBLIOGRAPHY_LABELS['en']}.",
 )
 _OTHER = ("(andere)", "(other)")  # group of the questions that name no guiding question
 _NONE = ("(keine)", "(none)")  # question of the method groups that serve no guiding question
@@ -196,10 +179,8 @@ class _Words:
 
     sheets: Mapping[str, str]
     headers: Mapping[str, str]
-    statuses: Mapping[str, str]
-    checked: str
-    agent: str
-    unclassified: str
+    statuses: Mapping[checks.Status, str]
+    not_found: str
     legend: str
     other: str
     none: str
@@ -207,19 +188,38 @@ class _Words:
 
 
 def _words(language: str) -> _Words:
-    index = 0 if language == "de" else 1
+    index, code = (0, "de") if language == "de" else (1, "en")
     return _Words(
         {key: pair[index] for key, pair in _SHEET_NAMES.items()},
         {key: pair[index] for key, pair in _HEADERS.items()},
-        {key: pair[index] for key, pair in _STATUS_WORDS.items()},
-        _CHECKED[index],
-        _AGENT[index],
-        checks.CLASSIFICATION_LABELS[language if language == "de" else "en"],
+        checks.STATUS_LABELS[code],
+        checks.BIBLIOGRAPHY_LABELS[code],
         _LEGEND[index],
         _OTHER[index],
         _NONE[index],
         _NO_GROUP[index],
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Look:
+    """The cell styles of a theme: plain text (None: Excel's default), marked text, header, link and the fill of every table cell."""
+
+    plain: Font | None
+    mark: Font
+    header: Font
+    link: Font
+    fill: PatternFill | None
+
+
+_LIGHT = _Look(None, Font(italic=True, color="808080"), Font(bold=True), Font(color="0563C1", underline="single"), None)
+_DARK = _Look(
+    Font(color="F2F2F2"),
+    Font(italic=True, color="A6A6A6"),
+    Font(bold=True, color="FFFFFF"),
+    Font(color="6CB4FF", underline="single"),
+    PatternFill("solid", fgColor="262626"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,16 +240,18 @@ type _Assignments = list[tuple[schema.Work, schema.Implementation, schema.Assign
 
 @dataclass(frozen=True, slots=True)
 class XlsxSummary:
-    """Result of a build: rows per sheet name, marked cells (statements and titles), the unchecked bibliographies and classifications by key.
+    """Result of a build: rows per sheet name, marked cells (statements and titles), status counts and the works not found.
 
-    `unchecked_bibliographies` and `unchecked_classifications` name why each is not checked
-    (`outputs_checks.bibliography_problems`, `outputs_checks.unchecked_classifications`).
+    `unverified` and `missing` count the items behind the workbook's statements, each once (module notes), not every
+    evidence item of the project; `not_found` holds the keys of the works whose bibliography was not found in OpenAlex
+    or Crossref, in project order.
     """
 
     rows: Mapping[str, int]
     marked_cells: int
-    unchecked_bibliographies: Mapping[str, str]
-    unchecked_classifications: Mapping[str, str]
+    unverified: int
+    missing: int
+    not_found: tuple[str, ...]
 
 
 def _origin(work: schema.Work, implementation: schema.Implementation | None = None) -> str:
@@ -263,10 +265,10 @@ def _urls(links: list[schema.Link]) -> _Link | None:
 
 
 class _View:
-    """The row projections of one project with the current bindings of its PDFs."""
+    """The row projections of one project."""
 
-    def __init__(self, project: store.Project, bindings: Mapping[str, schema.EvidenceBinding]) -> None:
-        self.project, self.bindings = project, bindings
+    def __init__(self, project: store.Project) -> None:
+        self.project = project
         self.words = _words(project.settings.language)
         taxonomy = project.taxonomy
         self._blocks = {block.id: block.name for block in taxonomy.building_blocks}
@@ -288,23 +290,26 @@ class _View:
                 by_block.setdefault(assignment.block, []).append((work, implementation, assignment))
         return by_block
 
-    def checked(self, work: schema.Work, path: str) -> bool:
-        """Return whether the work's item at the path is checked against the current PDF."""
-        return checks.checked(self.bindings, work, path)
-
     def title(self, work: schema.Work) -> _Cell:
-        """Return the overview title by its bibliography's state: plain by code, with the agent's word by agent, else marked."""
-        state = checks.bibliography_state(self.bindings, work)
+        """Return the overview title: plain when its bibliography was found, else marked and followed by the label."""
         title = work.metadata.title
-        return title if state == "code" else title + self.words.agent if state else _Marked(title)
+        return title if checks.bibliography_found(work) else _Marked(f"{title} [{self.words.not_found}]")
 
     def statement(self, statement: schema.Statement | None, work: schema.Work, implementation: schema.Implementation) -> list[_Cell]:
-        """Return the statement cell of an implementation, marked unless the implementation is checked, and its status word."""
+        """Return the statement cell of an implementation, marked unless the implementation is `verified`, and its status word."""
         if statement is None:
             return [None, None]
-        if self.checked(work, f"implementations[{implementation.legacy_id}]"):
-            return [statement.text, self.words.checked]
-        return [_Marked(statement.text), self.words.statuses[statement.locator.status]]
+        status = checks.item_status(work, f"implementations[{implementation.legacy_id}]")
+        return [statement.text if status == "verified" else _Marked(statement.text), self.words.statuses[status]]
+
+    @staticmethod
+    def shown(work: schema.Work) -> list[tuple[str, schema.Statement]]:
+        """Return the statement items the overview counts (module notes): scope, claims, every `how` and `transfer`."""
+        claims = ((f"claims.{name}", getattr(work.claims, name)) for name in type(work.claims).model_fields)
+        shown = [("matrix.scope", work.matrix.scope), *claims]
+        for implementation in work.implementations:
+            shown += [(f"implementations[{implementation.legacy_id}]", item) for item in (implementation.how, implementation.transfer)]
+        return [(path, item) for path, item in shown if item is not None]
 
     def blocks(self, implementation: schema.Implementation) -> str:
         blocks = dict.fromkeys(item.block for item in implementation.assignments)  # a block assigned for two tasks shows once
@@ -313,36 +318,37 @@ class _View:
     def physics(self, codes: list[str]) -> str:
         return "; ".join(self._physics.get(code, code) for code in codes)
 
+    def overview_columns(self) -> tuple[str, ...]:
+        """Return the overview columns: the key, the project's `xlsx_columns` (the tier only with tiers), then `_OVERVIEW_TAIL`."""
+        settings = self.project.settings
+        chosen = ("label" if name == "citation" else name for name in settings.presentation.xlsx_columns if name != "tier" or settings.tiers)
+        return ("key", *chosen, *_OVERVIEW_TAIL)
+
     def overview(self) -> list[_Row]:
+        columns, contributions = self.overview_columns(), schema.CONTRIBUTION_LABELS[self.project.settings.language]
         rows: list[_Row] = []
         for key, work in self.project.works.items():
             metadata, classification, links = work.metadata, work.classification, work.links
-            claims = ((f"claims.{name}", getattr(work.claims, name)) for name in type(work.claims).model_fields)
-            shown = [("matrix.scope", work.matrix.scope), *claims]
-            for implementation in work.implementations:
-                shown += [(f"implementations[{implementation.legacy_id}]", item) for item in (implementation.how, implementation.transfer)]
-            doi = metadata.doi
-            rows.append(
-                (
-                    _origin(work),
-                    [
-                        key,
-                        metadata.citation_label,
-                        self.title(work),
-                        metadata.year,
-                        self._tiers.get(classification.tier, classification.tier) if classification.tier else None,
-                        self._clusters.get(classification.cluster, classification.cluster) if classification.cluster else None,
-                        classification.method,
-                        _Link(doi, doi if doi.startswith("http") else f"https://doi.org/{doi}") if doi else None,
-                        _Link(metadata.pdf.name, f"../pdfs/{metadata.pdf.name}") if metadata.pdf else None,
-                        _urls(links.code),
-                        _urls(links.weights),
-                        len(work.implementations),
-                        sum(1 for path, item in shown if item is not None and not self.checked(work, path)),
-                        self.words.checked if self.checked(work, "classification") else _Marked(self.words.unclassified),
-                    ],
-                ),
-            )
+            doi, contribution = metadata.doi, classification.contribution
+            values: dict[str, _Cell] = {
+                "key": key,
+                "label": metadata.citation_label,
+                "title": self.title(work),
+                "year": metadata.year,
+                "tier": self._tiers.get(classification.tier, classification.tier) if classification.tier else None,
+                "cluster": self._clusters.get(classification.cluster, classification.cluster) if classification.cluster else None,
+                "method": classification.method,
+                "area": classification.area,
+                "contribution": contributions[contribution] if contribution else None,
+                "mechanism": slides.mechanism(work) or None,
+                "doi": _Link(doi, doi if doi.startswith("http") else f"https://doi.org/{doi}") if doi else None,
+                "pdf": _Link(metadata.pdf.name, f"../pdfs/{metadata.pdf.name}") if metadata.pdf else None,
+                "code": _urls(links.code),
+                "weights": _urls(links.weights),
+                "implementations": len(work.implementations),
+                "unchecked": sum(1 for path, _ in self.shown(work) if checks.item_status(work, path) != "verified"),
+            }
+            rows.append((_origin(work), [values[column] for column in columns]))
         return rows
 
     def implementation_rows(self) -> list[_Row]:
@@ -463,8 +469,16 @@ def _text(value: str) -> str:
     return _NOT_XML.sub("", value)
 
 
-def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _Words) -> int:
-    """Write the legend, header and rows, style links and marked cells, and return the number of marked cells.
+def _paint(cell: "Cell", look: _Look, font: Font | None) -> None:
+    """Set the cell's font (None keeps the default) and the look's fill, if it has one."""
+    if font is not None:
+        cell.font = font
+    if look.fill is not None:
+        cell.fill = look.fill
+
+
+def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _Words, look: _Look) -> int:
+    """Write the legend, header and rows in the look, style links and marked cells, and return the number of marked cells.
 
     Raises
     ------
@@ -472,10 +486,12 @@ def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _
         If a text is longer than an Excel cell holds; the message names the sheet, the cell and the row's work or implementation.
 
     """
-    sheet.cell(1, 1, _text(words.legend)).font = _MARK
+    _paint(cast("Cell", sheet.cell(1, 1, _text(words.legend))), look, look.mark)
     for index, column in enumerate(columns, start=1):
-        sheet.cell(2, index, words.headers[column]).font = _HEADER
+        _paint(cast("Cell", sheet.cell(2, index, words.headers[column])), look, look.header)
         sheet.column_dimensions[get_column_letter(index)].width = _WIDTHS.get(column, _DEFAULT_WIDTH)
+        if look.fill is not None and index > 1:  # the legend row filled across the table, under the legend's overflow
+            _paint(cast("Cell", sheet.cell(1, index)), look, None)
     marked = 0
     for number, (origin, row) in enumerate(rows, start=_FIRST_ROW):
         for index, value in enumerate(row, start=1):
@@ -484,16 +500,18 @@ def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _
             if isinstance(shown, str) and (size := len(_text(shown).encode("utf-16-le")) // 2) > _MAX_TEXT:
                 msg = f"sheet {sheet.title!r}, cell {cell.coordinate} ({origin}): {size} UTF-16 code units exceed the {_MAX_TEXT} of an Excel cell"
                 raise ValueError(msg)
+            font = look.plain
             match value:
                 case None:
-                    continue
+                    pass
                 case _Link(text, target):
-                    cell.value, cell.hyperlink, cell.font = _text(text), _text(target), _LINK
+                    cell.value, cell.hyperlink, font = _text(text), _text(target), look.link
                 case _Marked(text):
-                    cell.value, cell.font = _text(text), _MARK
+                    cell.value, font = _text(text), look.mark
                     marked += 1
                 case _:
                     cell.value = _text(value) if isinstance(value, str) else value
+            _paint(cell, look, font)
             if isinstance(cell.value, str):  # a text that starts with "=" or reads "#N/A" stays a string, no formula or error value
                 cell.data_type = "s"
     sheet.freeze_panes = f"A{_FIRST_ROW}"
@@ -501,76 +519,64 @@ def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _
 
 
 def _serialize(workbook: Workbook) -> bytes:
-    """Return the workbook as xlsx bytes; `Workbook.save` would stamp the modified time with the clock, so the writer runs directly."""
+    """Return the workbook as xlsx bytes with every zip member time fixed (`common.files.fix_zip_times`; the zip writer stamps the clock).
+
+    The writer runs directly: `Workbook.save` would also stamp the document's modified time with the clock.
+    """
     buffer = BytesIO()
     with ZipFile(buffer, "w", ZIP_DEFLATED, allowZip64=True) as archive:
         ExcelWriter(workbook, archive).save()
-    return buffer.getvalue()
+    return common.files.fix_zip_times(buffer.getvalue())
 
 
-def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
-    """Build the workbook of a project folder and write it to a new file.
+def build_xlsx(project: store.Project, *, dark: bool) -> tuple[bytes, XlsxSummary]:
+    """Build the workbook of a loaded project and return its xlsx bytes with the summary.
 
     Parameters
     ----------
-    project : Path
-        Project folder, as `load_project` reads it.
-    out : Path
-        New workbook; its folder must exist (by convention `<project>/outputs/`, so a PDF link `../pdfs/<name>` reaches the PDFs).
-        It is written into its folder's real path (`common.locks.resolve_new`); when that lies in a project folder, the
-        build holds that project's lock (`common.locks.hold_project`, on a local file system) from the load through the
-        publication, which goes through the project's write slot.
-    cache : Path
-        Existing page-text cache folder outside every project, from which the current binding of each work's PDF is computed.
+    project : store.Project
+        The loaded project; its PDF links `../pdfs/<name>` reach the PDFs from the project's `outputs/`.
+    dark : bool
+        Whether every table cell gets a dark fill with light text, links and markings; else Excel's look.
 
     Returns
     -------
-    XlsxSummary
-        Data rows per sheet, the number of cells marked as not checked and the reasons of the unchecked bibliographies
-        and classifications.
+    tuple[bytes, XlsxSummary]
+        The workbook's bytes; data rows per sheet, the number of marked cells, the counts of the `unverified` and
+        `missing` items behind the workbook's statements (`XlsxSummary`) and the works whose bibliography was not found.
 
     Raises
     ------
     ValueError
-        If the project folder is invalid, or a text is longer than an Excel cell holds (the message names the sheet, the cell
-        and the work or implementation of its row).
-    FileExistsError
-        If an entry exists at `out`, a symbolic link (dangling or not) included, before anything is read or staged.
-    FileNotFoundError
-        If the cache folder does not exist.
+        If a text is longer than an Excel cell holds (the message names the sheet, the cell and the work or
+        implementation of its row).
     common.locks.LockError
-        If the cache or the process's temporary folder, where openpyxl stages each sheet, lies inside a project folder
-        (checked first, before any lock or read), or the destination's project is locked by another writer, holds a
-        pending review apply or lies on no local file system.
+        If the process's temporary folder, where openpyxl stages each sheet, lies inside a project folder (checked
+        first, before any sheet is built).
 
     """
-    common.locks.require_outside(cache)
     common.locks.temporary_folder()
-    target, owner = common.locks.resolve_new(out)  # the real folder written into and its project; any entry at `out` refuses
-    if owner is not None:
-        common.locks.require_local(owner)
-    with common.locks.hold_project(owner, _HELD) if owner is not None else contextlib.nullcontext():  # from the load to the publication
-        loaded = store.load_project(project)
-        bindings, unbound = checks.current_bindings(project, loaded, cache)
-        view = _View(loaded, bindings)
-        words = view.words
-        sheets = {
-            "overview": view.overview(),
-            "implementations": view.implementation_rows(),
-            "tree": view.tree(),
-            "comparison": view.comparison(),
-            "questions": view.questions(),
-            "physics": view.physics_rows(),
-        }
-        workbook = Workbook()
-        if workbook.active is not None:
-            workbook.remove(workbook.active)
-        workbook.properties.created = workbook.properties.modified = _FIXED_TIME
-        marked = 0
-        for name in _SHEETS:
-            marked += _fill(workbook.create_sheet(words.sheets[name]), _COLUMNS[name], sheets[name], words)
-        common.files.write_new_bytes(target, _serialize(workbook), temporary=None if owner is None else owner / common.locks.SLOT)
+    project = checks.shown_project(project)
+    view = _View(project)
+    words = view.words
+    sheets = {
+        "overview": view.overview(),
+        "implementations": view.implementation_rows(),
+        "tree": view.tree(),
+        "comparison": view.comparison(),
+        "questions": view.questions(),
+        "physics": view.physics_rows(),
+    }
+    workbook = Workbook()
+    if workbook.active is not None:
+        workbook.remove(workbook.active)
+    workbook.properties.created = workbook.properties.modified = _FIXED_TIME
+    marked = 0
+    for name in _SHEETS:
+        columns = view.overview_columns() if name == "overview" else _COLUMNS[name]
+        marked += _fill(workbook.create_sheet(words.sheets[name]), columns, sheets[name], words, _DARK if dark else _LIGHT)
     rows = MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS})
-    return XlsxSummary(
-        rows, marked, checks.bibliography_problems(bindings, unbound, loaded), checks.unchecked_classifications(bindings, unbound, loaded)
-    )
+    works = project.works.values()
+    statuses = Counter(checks.item_status(work, path) for work in works for path in dict.fromkeys(path for path, _ in view.shown(work)))
+    not_found = tuple(work.key for work in works if not checks.bibliography_found(work))
+    return _serialize(workbook), XlsxSummary(rows, marked, statuses["unverified"], statuses["missing"], not_found)

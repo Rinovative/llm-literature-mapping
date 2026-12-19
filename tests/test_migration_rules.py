@@ -7,42 +7,29 @@ Responsibilities:
     their order, reason and rule; an extension replaces only the statement's text, its locator stays
   - Check the readings left for the review (a rewording that is no extension, an implementation name, matrix cells and
     labels) and that the input project stays unchanged
-  - Check the invariant on the project after the workbook and deck merges: every alternative left on a work is, by its
-    index, a reading of an item of the work's review manifest (`review_manifest.build_manifest`, every work in scope)
 
 Design principles:
   - One synthetic project of three works and a resource, built and resolved once for the module; generic labels only
-  - Every work is in scope for the review: identified, its PDF filed with its sha256, and page texts of that PDF whose
-    first page holds the title and an author, so the PDF identity check matches
 
 This module does NOT:
   - Run a migration from files (`test_migration_run.py` checks that `migrate` applies the rules)
 """
 
-from dataclasses import fields
 from types import MappingProxyType
-from typing import Literal
 
 import pytest
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 
-from llm_literature_mapping.evidence import evidence_text as text
-from llm_literature_mapping.migration import migration_merge as merge
 from llm_literature_mapping.migration import migration_records as records
 from llm_literature_mapping.migration import migration_rules as rules
-from llm_literature_mapping.migration.migration_deck import DeckEntry
-from llm_literature_mapping.migration.migration_workbook import SheetCell, SheetRow
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
-from llm_literature_mapping.review import review_manifest as manifest
 
 A, B, C = "2020_Alpha_Network", "2021_Beta_Model", "2020a_Alpha_Other"
 SHA = {A: "a" * 64, B: "b" * 64, C: "c" * 64}  # the sha256 of each work's filed PDF
 RESOURCE = "data-set"
 KEPT = object()  # the value before the rule stays
-COLUMNS = merge.WorkbookColumns(*(role.name.title() for role in fields(merge.WorkbookColumns)))
-DECK_COLUMNS = {"alpha": ["Alpha"], "beta": ["Beta", "Beta specific"]}
 
 
 def _source(artifact: schema.Artifact, ref: str) -> schema.SourceRef:
@@ -107,7 +94,7 @@ BETA_READINGS = [
 
 
 def _work(key: str, identity: tuple[str, str, str], url: str | None, tier: str | None, slide: int | None, **parts: object) -> schema.Work:
-    """Return a work in scope for the review: identified, its PDF filed with its sha256 (`_texts` gives its page texts)."""
+    """Return an identified work whose PDF is filed with its sha256."""
     legacy, cite, title = identity
     metadata = schema.Metadata(
         title=title,
@@ -280,47 +267,3 @@ def test_only_the_rules_readings_leave_and_the_input_stays(resolved: records.Mig
     project = _project()
     assert rules.resolve(project) == resolved
     assert project == _project()  # the input is not changed
-
-
-def _row(number: int, **cells: str | tuple[str, str]) -> SheetRow:
-    found = {role.title(): SheetCell(*value) if isinstance(value, tuple) else SheetCell(value, None) for role, value in cells.items()}
-    return SheetRow(number, MappingProxyType(found))
-
-
-def _deck(kind: Literal["table", "detail"], citation: str, cells: dict[str, str], slide: tuple[int, int], title: str | None = None) -> DeckEntry:
-    """Return a deck entry on the slide (printed number, ordinal)."""
-    printed, ordinal = slide
-    return DeckEntry(ordinal, printed, kind, citation, title, MappingProxyType(cells))
-
-
-def _texts(work: schema.Work) -> text.PageTexts:
-    """Return the page texts of the work's filed PDF; the first page holds its title and author, so the identity check matches."""
-    return text.PageTexts(SHA[work.key], (f"{work.metadata.title}. {work.metadata.authors[0]}.",), "text-range/1 pypdfium2/1", "f" * 64)
-
-
-def test_every_alternative_left_after_the_merges_is_a_reading_of_a_review_item() -> None:
-    project = _project()
-    alpha = {"citation": "Alpha (2020)", "work": "Alpha network", "name": "Idea B1"}
-    rows = [
-        _row(7, **alpha, how="Original how and further words", transfer="New transfer", physics="Grain", place=("Fig. 2", "f.pdf#page=9")),
-        _row(8, **alpha, how="Original how", tier="Second", publication=("open", "https://example.org/p2"), code=("c", "https://example.org/c3")),
-        _row(9, **alpha, how="Original how", data=("d", "https://example.org/d")),
-        _row(10, citation="Beta (2021)", work="Beta model", name="Paper method", how="Beta how, extended", weights=("w", "https://example.org/w")),
-    ]
-    project = merge.merge_workbook(project, rows, COLUMNS, sheet="Sheet", tiers={"Second": "T2"})
-    entries = [
-        _deck("table", "Alpha (2020)", {"Alpha": "Y", "Beta": "Y"}, (5, 10), "alpha  NETWORK"),
-        _deck("table", "Beta (2021)", {"Alpha": "Q"}, (6, 11), "Beta model"),
-        _deck("detail", "Alpha (2020)", {"Alpha": "?", "Beta specific": "X"}, (5, 12)),  # names A and C
-    ]
-    merged = merge.merge_deck(project, entries, DECK_COLUMNS)
-    result = rules.resolve(merged)
-    loaded = store.Project(result.settings, result.taxonomy, result.works, result.resources)
-    for key, work in result.works.items():
-        found = manifest.build_manifest(loaded, key, _texts(work))
-        read = {reading.index for item in found.items if item.owner_kind == "work" for reading in item.readings}
-        assert (found.in_scope, found.not_reviewed, read) == (True, [], set(range(len(work.alternatives)))), key
-    assert all(result.works[key].alternatives for key in (A, B, C))  # the review still has readings to decide on each work
-    assert all(resource.alternatives == [] for resource in result.resources.values())
-    unresolved = {alternative.field for work in merged.works.values() for alternative in work.alternatives}
-    assert {"links.code", "metadata.url", "metadata.title", "classification.tier", "display.deck_slide"} <= unresolved  # the rules had work

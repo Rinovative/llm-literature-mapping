@@ -16,7 +16,7 @@ Design principles:
     with a ToUnicode map, so pypdfium2 reads real characters; no binary fixture is versioned
 
 This module does NOT:
-  - Judge bylines on layouts (test_review_gate owns that) or test the page-text cache (test_evidence_text owns that)
+  - Test the figure crops (test_evidence_figures owns them) or the page-text cache (test_evidence_text owns that)
 """
 
 import dataclasses

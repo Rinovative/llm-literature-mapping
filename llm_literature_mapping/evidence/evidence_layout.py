@@ -2,9 +2,8 @@
 
 Responsibilities:
   - Read, with pypdfium2, every character's box, origin, font size, font name and weight on the first pages of a PDF
-    whose page texts the text layer gave (`evidence_text.TEXT_LAYER`), the pages a consumer shows (the metadata pass its
-    first `sources_identify.TEXT_PAGES` of the usable page texts, as `review_manifest` selects them), and map them onto
-    the page text through PDFium's character and text indices
+    whose page texts the text layer gave (`evidence_text.TEXT_LAYER`), as many of its first usable page texts as the
+    caller shows (`pages`), and map them onto the page text through PDFium's character and text indices
   - Give each such page as lines in page-text order (line k of the page text is layout line k), each with its box, its
     baseline, its dominant font and its words (runs between whitespace) with their boxes and dominant fonts
     (`read_layouts`)
@@ -22,7 +21,7 @@ Design principles:
   - Documents, pages and text pages are closed on every path
 
 This module does NOT:
-  - Extract or cache page texts (evidence_text owns that), judge a byline (review_gate owns that) or read OCR boxes
+  - Extract or cache page texts (evidence_text owns that), judge a byline or read OCR boxes
 
 Notes:
   Coordinates are PDF points as PDFium gives them, left, bottom, right, top, on the unrotated page. A character's font is
@@ -36,11 +35,10 @@ Notes:
   splitting a word (U+0002) stands as U+FFFE in its text output, so it rebuilds that. The dominant font of a word or
   line is the font of most of its letters (of most of its characters without a letter), a tie going to the larger size,
   then to the name and weight in order; a word also gives the font of each of its characters in order, so a glyph set
-  in another font than the word (an envelope in a symbol font glued to a name) is seen. Lines are those of
-  `str.splitlines`, each without its break, so they are the lines the review gate splits the page text into; each break
-  must be a carriage return and line feed whose two characters PDFium generated, so a page whose text a glyph breaks
-  otherwise (one mapped to U+2028, say) has no layout. A line's baseline is the y of the origin of its first letter (of
-  its first character without a letter).
+  in another font than the word (an envelope in a symbol font glued to a name) is seen. Lines are those of the page
+  text's `str.splitlines()`, each without its break; each break must be a carriage return and line feed whose two
+  characters PDFium generated, so a page whose text a glyph breaks otherwise (one mapped to U+2028, say) has no layout.
+  A line's baseline is the y of the origin of its first letter (of its first character without a letter).
 
 """
 
@@ -226,8 +224,7 @@ def read_layouts(pdf: Path, texts: text.PageTexts, *, pages: int) -> tuple[PageL
     texts : evidence.text.PageTexts
         Its page texts, as `evidence_text.load_page_texts` serves them.
     pages : int
-        How many of the first usable page texts (`evidence_text.usable_pages`) a consumer shows and so are laid out:
-        the metadata pass's `sources_identify.TEXT_PAGES`.
+        How many of the first usable page texts (`evidence_text.usable_pages`) the caller shows and so are laid out.
 
     Returns
     -------

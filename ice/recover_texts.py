@@ -1,9 +1,9 @@
-"""Run the text recovery (repair, else OCR) of `llm-literature-mapping review recover-texts` on ICE, only in a Slurm job step.
+"""Run the text recovery (repair, else OCR) of `llm-literature-mapping recover-texts` on ICE, only in a Slurm job step.
 
 Responsibilities:
-  - Parse the arguments of `review recover-texts`, so `--help` and an argument error behave as argparse's anywhere
+  - Parse the arguments of `recover-texts`, so `--help` and an argument error behave as argparse's anywhere
   - Refuse to run the recovery outside a Slurm job step on a compute node (exit 2), as `provision_native.sh` does
-  - Run the recovery of `review recover-texts` on the parsed arguments and exit with its status (0, or 1 when a PDF
+  - Run the recovery of `recover-texts` on the parsed arguments and exit with its status (0, or 1 when a PDF
     was refused or the cache folder is missing; 128 + signal number when SIGTERM or SIGINT ends it)
 
 Design principles:

@@ -1,11 +1,12 @@
 """Tests of the typographic cleaning of source titles and author names on real OpenAlex cases.
 
 Responsibilities:
-  - Check each title rule once: entities (nested ones too) and HTML/MathML tags (one with a quoted `>` in an attribute,
-    `<inf>`, `<p>`, unprefixed MathML, a self-closing tag and `<br>`), a MathML annotation dropped with its content, NFC
-    and whitespace, U+2010, `--`, a one-sided dash space, curly quotes; and idempotence
-  - Check that no literal text goes: a dash spaced on both sides, an inequality that is no markup or only resembles a tag
-    (escaped too), and a tag without its pair stay, and a closing tag pairs with the nearest opening tag
+  - Check each title rule once: entities (nested ones too) and JATS/MathML tags (one with a quoted `>` in an attribute,
+    unprefixed MathML, a self-closing tag), a MathML annotation dropped with its content, NFC and whitespace, U+2010,
+    `--`, a one-sided dash space, curly quotes; and idempotence
+  - Check that no literal text goes: a dash spaced on both sides, an HTML element, an inequality that is no markup or
+    only resembles a tag (escaped too), and a tag without its pair stay, and a closing tag pairs with the nearest opening
+    tag
   - Check the name cleaning once, with a nested entity, and its idempotence
   - Check the accent folding once per rule (a spacing accent inside a word, a space after a spacing accent or before a
     combining mark that splits a word, a precomposed letter with its case kept, a spacing accent NFD makes, compatibility
@@ -16,7 +17,8 @@ Responsibilities:
     line) and at a line start spaced or alone on its line, in a text with CR LF line ends; a spaced letter inside a line
     (the article in "John Sanda, a University researcher", the conjunction "e"), an uppercase letter, a letter inside a
     word and one before a lowercase letter do not; and the marks run from "a" without a gap, so a lone letter after a
-    gap (a footnote's "y", a "g" without "a" to "f") is none
+    gap (a footnote's "y", a "g" without "a" to "f") is none; without `spaced` only the glued form counts, never an
+    article at a line start
 
 Design principles:
   - Non-ASCII characters are written by their Unicode names, so the expected texts are unambiguous
@@ -37,9 +39,9 @@ CASES = [
     ("Weighted\N{HYPHEN}Average flux", "Weighted-Average flux"),
     ("Computer \N{LEFT DOUBLE QUOTATION MARK}Experiments\N{RIGHT DOUBLE QUOTATION MARK} on Fluids", 'Computer "Experiments" on Fluids'),
     ("Newton\N{RIGHT SINGLE QUOTATION MARK}s law", "Newton's law"),
-    ("Flow of <i>granular</i> media in R<sup>3</sup> &amp; <scp>CFD</scp>", "Flow of granular media in R3 & CFD"),
+    ("Flow of <jats:italic>granular</jats:italic> media in R<jats:sup>3</jats:sup> &amp; CFD", "Flow of granular media in R3 & CFD"),
     ("A <mml:math><mml:mi>k</mml:mi></mml:math>-omega model", "A k-omega model"),
-    ('<span class="a>b">Granular</span> flow', "Granular flow"),  # a quoted `>` does not end the tag
+    ('<jats:italic class="a>b">Granular</jats:italic> flow', "Granular flow"),  # a quoted `>` does not end the tag
     (
         'A <mml:math><mml:semantics><mml:mi>k</mml:mi><mml:annotation encoding="application/x-tex">k</mml:annotation>'
         "</mml:semantics></mml:math>-omega model",
@@ -50,16 +52,17 @@ CASES = [
         '<annotation encoding="application/x-tex">k</annotation></semantics></math>-omega',
         "k-omega",
     ),
-    ("<p>CO<inf>2</inf> capture by <math><mi>k</mi></math>-means</p>", "CO2 capture by k-means"),
-    ('Granular <br>flow <br/>in <mml:mspace width="1em"/>silos', "Granular flow in silos"),  # void and self-closing alone
-    ("Granular flow<br/>in silos", "Granular flow in silos"),  # a line break separates the words it joins
+    ("<jats:p>CO<jats:sub>2</jats:sub> capture by <math><mi>k</mi></math>-means</jats:p>", "CO2 capture by k-means"),
+    ('Granular <mml:mspace/>flow in <mml:mspace width="1em"/>silos', "Granular flow in silos"),  # self-closing alone
+    ('Granular flow<mml:mspace width="1em"/>in silos', "Granular flow in silos"),  # a space element separates the words it joins
+    ("Flow of <i>granular</i> media", "Flow of <i>granular</i> media"),  # an HTML element is no recognised tag: stays
     ("Bounds x<y and z>0", "Bounds x<y and z>0"),  # no markup: stays
-    ("Bounds x<b and y>0", "Bounds x<b and y>0"),  # resembles a `b` tag, but no `</b>` follows: stays
-    ("Bounds x&lt;b and y&gt;0", "Bounds x<b and y>0"),
-    ("Bounds x<b and y>0 in <b>bold</b>", "Bounds x<b and y>0 in bold"),  # `</b>` pairs with the nearest `<b>`
-    ("<b>Bounds x&lt;b and y&gt;0</b>", "Bounds x<b and y>0"),  # a bare word makes no tag, so the inequality stays inside bold
-    ("a <i> b", "a <i> b"),  # no closing tag: stays
-    ("x</i> and <i>y", "x</i> and <i>y"),  # a closing tag before its opening tag: both stay
+    ("Bounds x<mi and y>0", "Bounds x<mi and y>0"),  # resembles an `mi` tag, but no `</mi>` follows: stays
+    ("Bounds x&lt;mi and y&gt;0", "Bounds x<mi and y>0"),
+    ("Bounds x<mi and y>0 in <mi>k</mi>", "Bounds x<mi and y>0 in k"),  # `</mi>` pairs with the nearest `<mi>`
+    ("<mi>Bounds x&lt;mi and y&gt;0</mi>", "Bounds x<mi and y>0"),  # a bare word makes no tag, so the inequality stays inside
+    ("a <mi> b", "a <mi> b"),  # no closing tag: stays
+    ("x</mi> and <mi>y", "x</mi> and <mi>y"),  # a closing tag before its opening tag: both stay
     ("A &amp;amp; B", "A & B"),  # escaped twice
     ("Cafe\N{COMBINING ACUTE ACCENT}\N{NO-BREAK SPACE} and   tea\n", "Caf\N{LATIN SMALL LETTER E WITH ACUTE} and tea"),
     (f"Fluids {EN_DASH} a review - part 1", f"Fluids {EN_DASH} a review - part 1"),  # spaced on both sides: stays
@@ -148,6 +151,12 @@ def test_affiliation_letters_are_lowercase_letters_glued_to_a_capital_or_at_a_li
 
 def test_affiliation_letters_take_no_spaced_letter_inside_a_line() -> None:
     assert typography.affiliation_letters("John Sanda, a University researcher") == frozenset()  # the article in running text
+
+
+def test_affiliation_letters_without_spaced_take_the_glued_form_alone() -> None:
+    page = "a University Research Group\r\nbDepartment of Physics"  # an article at a line start, then a glued mark
+    assert (typography.affiliation_letters(page), typography.affiliation_letters(page, spaced=False)) == ({"a", "b"}, frozenset())
+    assert typography.affiliation_letters("aDepartment\r\nbGoogle Research", spaced=False) == {"a", "b"}
 
 
 def test_affiliation_letters_run_from_a_without_a_gap() -> None:

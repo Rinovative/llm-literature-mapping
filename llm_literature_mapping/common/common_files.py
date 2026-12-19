@@ -1,4 +1,4 @@
-"""Atomic publication of a text or binary file, under a new path or in place of an existing file.
+"""Atomic publication of a text or binary file, under a new path or in place of an existing file; fixed zip member times.
 
 Responsibilities:
   - Write a text (UTF-8) or bytes through a temporary file and publish it in one step: `write_new_text` and
@@ -10,6 +10,8 @@ Responsibilities:
     (`ensure_folders`), and every file and folder of a staged tree before one rename publishes it (`sync_tree`)
   - Defer SIGTERM and SIGINT while a block runs and act on the first one noted after it (`deferred_signals`), for the
     publication here and for callers whose block must not be cut short (the per-PDF lock of evidence_text)
+  - Rewrite a zip archive with every member stamped one fixed time (`fix_zip_times`), so an archive whose writer stamps
+    the clock (the workbook's, the deck's) has the same bytes for the same content
 
 Design principles:
   - `write_new_text` and `write_new_bytes` never overwrite: the hard link fails when the path exists, unlike a rename
@@ -31,15 +33,18 @@ This module does NOT:
 """
 
 import contextlib
+import io
 import os
 import signal
 import tempfile
 import traceback
+import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
 _SIGNALS = (signal.SIGTERM, signal.SIGINT)  # a Slurm cancellation or time limit, an interrupt
+_ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # the earliest zip member time, written for every member
 
 
 def sync_folder(folder: Path) -> None:
@@ -271,3 +276,16 @@ def replace_text(path: Path, text: str, *, temporary: Path | None = None) -> Non
 
     """
     _publish(path, text, os.replace, temporary)
+
+
+def fix_zip_times(data: bytes) -> bytes:
+    """Return the zip archive rewritten with every member stamped `_ZIP_TIME` and deflated, in member order.
+
+    Each member keeps its name and content; its other fields (attributes, extra field, comment) take the defaults of
+    `zipfile.ZipInfo`, so the same members give the same bytes whatever times the writer stamped.
+    """
+    fixed = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(fixed, "w", zipfile.ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            target.writestr(zipfile.ZipInfo(info.filename, date_time=_ZIP_TIME), source.read(info), compress_type=zipfile.ZIP_DEFLATED)
+    return fixed.getvalue()

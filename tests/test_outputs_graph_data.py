@@ -1,22 +1,22 @@
 """Tests of the projection of a project onto the graph and details model of the literature-network page.
 
 Responsibilities:
-  - Check the statuses on one fixture project: a current, a stale and an absent classification check, an item without
-    PDF binding despite a verified locator and a check, a product setup checked against the PDF it cites, the four
-    bibliography items of a current bibliography verified by agent (with its byline) and of a missing one, a missing quote
+  - Check the statuses on one fixture project: verified, unverified and missing items of works and of a resource, with
+    their locators, and a bibliography found and one not found
   - Check the structure on the same project: a new isolated work without cluster or relations, parallel and reversed
     relations kept apart, identical memberships sharing one edge, repeated hierarchy rows and assignments with their own
     ids on that edge, a self-reference and an invalid target in the diagnostics, the placement of taxonomy and resource
     nodes, empty clusters, an authored cluster key beside the Unassigned region and the chronology
+  - Check that an excluded work leaves the projection: its node, items, implementations and chronology place, and every
+    relation, resource link, edge and hierarchy evidence that names it, without a diagnostic
   - Check that a tie of summed incidences falls to the taxonomy order whatever the rounding of partial sums
   - Check that shuffled unordered inputs give byte-identical JSON and that node ids round-trip
 
 Design principles:
-  - Records are built in memory as a `project_store.Project`, so an invalid target the loader refuses can be projected;
-    the bindings are given directly
+  - Records are built in memory as a `project_store.Project`, so an invalid target the loader refuses can be projected
 
 This module does NOT:
-  - Read PDFs or the page-text cache (test_outputs_checks owns the bindings) or test layout and rendering
+  - Test the status rule per branch (test_outputs_checks owns it) or test layout and rendering
 """
 
 import dataclasses
@@ -25,38 +25,21 @@ from typing import Any
 import pytest
 
 from llm_literature_mapping.outputs import outputs_graph_data as graph_data
-from llm_literature_mapping.project import project_checks as checks
-from llm_literature_mapping.project import project_keys as keys
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Net", "2021_Beta_Model", "2022_Gamma_Case", "nd_Delta_Isolated"
 GHOST = "2099_Ghost_Work"
-BINDINGS = {
-    ALPHA: schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="x"),
-    BETA: schema.EvidenceBinding(pdf_sha256="c" * 64, pages_sha256="d" * 64, extractor="x"),
-}  # Gamma declares a PDF without binding
-_GAMMA_BINDING = schema.EvidenceBinding(pdf_sha256="e" * 64, pages_sha256="f" * 64, extractor="x")
 
 
-def _locator(pdf: str, *, quote: bool = True) -> dict[str, Any]:
+def _locator(pdf: str, *, quote: bool = True, status: str = "verified") -> dict[str, Any]:
     if not quote:
         return {"status": "unverified", "source": {"artifact": "openalex", "ref": "W1"}}
-    return {"page": 1, "place": "Sec. 1", "quote": "a quote", "status": "verified", "source": {"artifact": "pdf", "ref": pdf}}
+    return {"page": 1, "place": "Sec. 1", "quote": "a quote", "status": status, "source": {"artifact": "pdf", "ref": pdf}}
 
 
 def _relation(number: int, role: str, target: str, *, quote: bool = True) -> dict[str, Any]:
     return {"id": f"r{number}", "role": role, "target": target, "detail": f"detail {number}", "citing": _locator("x.pdf", quote=quote)}
-
-
-def _checked[R: (schema.Work, schema.Resource)](record: R, binding: schema.EvidenceBinding | schema.ImageBinding, *paths: str) -> R:
-    found = [
-        schema.Check(
-            field=path, outcome="confirmed", digest=checks.item_digest(record, path, binding), evidence=binding, worker="w", checker="c", run="r"
-        )
-        for path in paths
-    ]
-    return record.model_copy(update={"checks": [*record.checks, *found]})
 
 
 def _work(key: str, year: int | None, cluster: str | None, **fields: object) -> schema.Work:
@@ -73,10 +56,8 @@ def _work(key: str, year: int | None, cluster: str | None, **fields: object) -> 
 
 def _alpha() -> schema.Work:
     pdf = f"{ALPHA}.pdf"
-    byline = {"page": 1, "place": "Byline", "quote": "A. Alpha", "status": "unverified", "source": {"artifact": "pdf", "ref": pdf}}
-    bibliography = {"version": "other", "names": [{"family": "Alpha", "given": "Ann"}], "byline": byline}
-    metadata = {"title": "Alpha", "citation_label": keys.citation_label(["Alpha"], 2020), "authors": ["Ann Alpha"], "year": 2020}
-    metadata |= {"publication_date": "2020-05-01", "pdf": {"name": pdf, "sha256": "a" * 64}, "bibliography": bibliography}
+    metadata = {"title": "Alpha", "citation_label": "Alpha (2020)", "year": 2020, "publication_date": "2020-05-01"}
+    metadata |= {"pdf": {"name": pdf, "sha256": "a" * 64}, "identified_from": {"artifact": "openalex", "ref": "W1"}}
     implementation = {
         "name": "n",
         "question": "q",
@@ -86,19 +67,15 @@ def _alpha() -> schema.Work:
     }
     relations = [_relation(1, "cites", BETA), _relation(2, "cites", BETA), _relation(3, "extends", ALPHA), _relation(4, "cites", GHOST)]
     work = _work(ALPHA, 2020, "c1", metadata=metadata, relations=relations)
-    work = work.model_copy(
+    return work.model_copy(
         update={"implementations": [schema.Implementation.model_validate(implementation | {"legacy_id": name}) for name in ("B1", "B2")]}
     )
-    image = schema.ImageBinding(pdf_sha256="a" * 64, pages=[1], images_sha256="9" * 64, render="r")
-    work = _checked(work, image, *sorted(schema.BIBLIOGRAPHIC_PATHS))
-    return _checked(work, BINDINGS[ALPHA], "classification", "relations[r1]")
 
 
 def _project(*, shuffled: bool = False) -> store.Project:
-    beta = _checked(_work(BETA, 2021, "c2", relations=[_relation(1, "uses", ALPHA, quote=False)]), BINDINGS[BETA], "classification")
-    beta = beta.model_copy(update={"classification": schema.Classification(core=True, cluster="c2")})  # its check goes stale
+    beta = _work(BETA, 2021, "c2", relations=[_relation(1, "uses", ALPHA, quote=False)])
     claims = {"result": {"text": "result", "locator": _locator(f"{GAMMA}.pdf")}}
-    gamma = _checked(_work(GAMMA, 2022, "c2", claims=claims), _GAMMA_BINDING, "classification", "claims.result")
+    gamma = _work(GAMMA, 2022, "c2", claims=claims)
     delta = schema.Work.model_validate(
         {
             "key": DELTA,
@@ -108,11 +85,11 @@ def _project(*, shuffled: bool = False) -> store.Project:
             "display": {"title": "D"},
         }
     )
-    link = {"id": "l1", "work": ALPHA, "role": "uses", "reason": "uses", "locator": _locator(f"{ALPHA}.pdf")}
+    link = {"id": "l1", "work": ALPHA, "role": "uses", "reason": "uses", "locator": _locator(f"{ALPHA}.pdf", status="needs_review")}
     setup = {"text": "rig", "locator": _locator(f"{ALPHA}.pdf")}
     product = {"category": "c", "configuration": "c", "model": "m", "price": {"text": "1"}, "setup": setup}
     data = {"key": "demo-set", "kind": "dataset", "name": "Demo", "description": "d", "work_links": [link], "product": product}
-    resource = _checked(schema.Resource.model_validate(data), BINDINGS[ALPHA], "product.setup")  # the setup cites Alpha's PDF
+    resource = schema.Resource.model_validate(data)
     weights = schema.EdgeTypeWeights(cites=1, compares=2, uses=2, extends=3, hierarchy=3, block=2, describes=2, refers=1)
     settings = schema.ProjectSettings(schema_version=2, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights)
     clusters = tuple(schema.TopicCluster(key=key, label=key.upper(), short=key) for key in ("c1", "c2", "c3"))
@@ -133,50 +110,18 @@ def _project(*, shuffled: bool = False) -> store.Project:
 
 @pytest.fixture(scope="module")
 def graph() -> graph_data.GraphData:
-    return graph_data.project_graph(_project(), BINDINGS)
+    return graph_data.project_graph(_project())
 
 
-def _status(graph: graph_data.GraphData, kind: str, ident: str) -> str:
-    if kind == "evidence":
-        return next(item.status for item in graph.evidence if item.id == ident)
-    work = next(node.work for node in graph.nodes if node.id == ident)
-    assert work is not None
-    return work.classification if kind == "classification" else work.bibliography
-
-
-@pytest.mark.parametrize(
-    ("kind", "ident", "expected"),
-    [
-        ("classification", ALPHA, "current"),
-        ("classification", BETA, "stale"),  # a check whose digest no longer recomputes
-        ("classification", DELTA, "unchecked"),  # no check at all
-        ("classification", GAMMA, "unchecked"),  # a check, but no binding of the PDF
-        ("evidence", f"{GAMMA}/claims.result", "unchecked"),  # verified locator and a check, but no binding
-        ("evidence", f"{ALPHA}/relations[r1]", "current"),
-        ("evidence", f"{ALPHA}/relations[r2]", "unchecked"),
-        ("evidence", f"{BETA}/relations[r1]", "missing"),  # no quote
-        ("evidence", "resource:demo-set/work_links[l1]", "unchecked"),
-        ("evidence", "resource:demo-set/product.setup", "current"),  # checked against Alpha's PDF, which it cites
-        ("evidence", f"{ALPHA}/metadata.authors", "current"),  # the whole bibliography, verified by agent
-        ("evidence", f"{BETA}/metadata.title", "missing"),  # no bibliography
-        ("bibliography", ALPHA, "current"),
-        ("bibliography", BETA, "missing"),
-    ],
-)
-def test_every_status_follows_the_check_and_the_binding(graph: graph_data.GraphData, kind: str, ident: str, expected: str) -> None:
-    assert _status(graph, kind, ident) == expected
-
-
-def test_a_bibliography_verified_by_agent_keeps_its_verifier_and_shows_its_four_items_with_the_byline(graph: graph_data.GraphData) -> None:
-    alpha = next(node.work for node in graph.nodes if node.id == ALPHA)
-    assert alpha is not None
-    assert (alpha.bibliography, alpha.verified_by) == ("current", "agent")
-    assert graph.labels.classification_unchecked == "Einordnung ungeprüft"
-    items = {item.path: item for item in graph.evidence if item.owner == ALPHA and item.path in schema.BIBLIOGRAPHIC_PATHS}
-    assert sorted(items) == sorted(schema.BIBLIOGRAPHIC_PATHS)
-    assert {item.status for item in items.values()} == {"current"}  # the whole bibliography's status, whatever the locator says
-    byline = graph_data.LocatorView(page=1, place="Byline", quote="A. Alpha", status="unverified")
-    assert (items["metadata.authors"].text, items["metadata.authors"].locators) == ("Ann Alpha", (byline,))
+def test_every_item_takes_the_status_of_its_primary_locators(graph: graph_data.GraphData) -> None:
+    statuses = {item.id: item.status for item in graph.evidence}
+    assert statuses[f"{GAMMA}/claims.result"] == statuses["resource:demo-set/product.setup"] == "verified"
+    assert statuses["resource:demo-set/work_links[l1]"] == "unverified"  # a quote that needs review
+    assert statuses[f"{BETA}/relations[r1]"] == "missing"  # no quote
+    claim = next(item for item in graph.evidence if item.id == f"{GAMMA}/claims.result")
+    assert claim.locators == (graph_data.LocatorView(page=1, place="Sec. 1", quote="a quote", status="verified"),)
+    found = {node.id: node.work.bibliography_found for node in graph.nodes if node.work is not None}
+    assert (found[ALPHA], found[BETA]) == (True, False)  # identified from OpenAlex, not identified
 
 
 def test_relations_keep_direction_and_identity_and_memberships_share_an_edge(graph: graph_data.GraphData) -> None:
@@ -206,8 +151,8 @@ def _repeated(rows: list[schema.HierarchyChild], steps: list[schema.Assignment])
 def test_repeated_rows_keep_their_own_ids_on_the_shared_edge_in_any_order() -> None:
     rows = [schema.HierarchyChild(child="K2", detail=f"via {name}", evidence=[name]) for name in ("B1", "B2")]
     steps = [schema.Assignment(block="K1", task=task) for task in ("t", "u")]
-    graph = graph_data.project_graph(_repeated(rows, steps), BINDINGS)
-    assert graph_data.to_json(graph_data.project_graph(_repeated(rows[::-1], steps[::-1]), BINDINGS)) == graph_data.to_json(graph)
+    graph = graph_data.project_graph(_repeated(rows, steps))
+    assert graph_data.to_json(graph_data.project_graph(_repeated(rows[::-1], steps[::-1]))) == graph_data.to_json(graph)
     edges = {(edge.source, edge.target): edge.relations for edge in graph.edges}
     assert edges["block:K1", "block:K2"] == ("block:K1/hierarchy[K2]#1", "block:K1/hierarchy[K2]#2")
     assigned = f"{ALPHA}/implementations[B1].assignments[K1]"
@@ -236,7 +181,7 @@ def test_an_authored_cluster_key_stays_apart_from_the_unassigned_region() -> Non
     gamma = project.works[GAMMA]
     gamma = gamma.model_copy(update={"classification": gamma.classification.model_copy(update={"cluster": "_unassigned"})})
     taxonomy = dataclasses.replace(project.taxonomy, topic_clusters=clusters)
-    graph = graph_data.project_graph(dataclasses.replace(project, taxonomy=taxonomy, works=dict(project.works) | {GAMMA: gamma}), BINDINGS)
+    graph = graph_data.project_graph(dataclasses.replace(project, taxonomy=taxonomy, works=dict(project.works) | {GAMMA: gamma}))
     placed = {node.id: node.cluster for node in graph.nodes}
     assert (placed[GAMMA], placed[DELTA]) == ("_unassigned", None)
     assert [(cluster.key, cluster.size) for cluster in graph.clusters][-2:] == [("_unassigned", 1), (None, 2)]
@@ -252,13 +197,24 @@ def test_a_tie_of_summed_incidences_falls_to_the_taxonomy_order() -> None:
     groups = (schema.MethodGroup(id="G1", name="G", description="d", members=["Ka", "Kb", "Kc"]),)
     clusters = tuple(schema.TopicCluster(key=key, label=key, short=key) for key in ("c1", "c2"))
     taxonomy = store.Taxonomy((), clusters, groups, blocks, (), (), ())
-    graph = graph_data.project_graph(store.Project(settings, taxonomy, {work.key: work for work in (one, two)}, {}), {})
+    graph = graph_data.project_graph(store.Project(settings, taxonomy, {work.key: work for work in (one, two)}, {}))
     placed = {node.id: node.cluster for node in graph.nodes}
     assert (placed["block:Ka"], placed["block:Kb"], placed["group:G1"]) == ("c1", "c2", "c1")
 
 
+def test_an_excluded_work_leaves_the_projection_with_every_relation_that_touches_it() -> None:
+    project = _project()
+    graph = graph_data.project_graph(dataclasses.replace(project, settings=project.settings.model_copy(update={"exclusions": [ALPHA]})))
+    assert ALPHA not in {node.id for node in graph.nodes}
+    assert not [relation.id for relation in graph.relations if ALPHA in (relation.source, relation.target)]  # Beta's r1 and link l1 gone
+    assert not [edge for edge in graph.edges if ALPHA in (edge.source, edge.target)]
+    assert not [item.id for item in graph.evidence if item.id.startswith(f"{ALPHA}/") or item.id == "resource:demo-set/work_links[l1]"]
+    assert next(relation for relation in graph.relations if relation.id == "block:K1/hierarchy[K2]").evidence == ()  # Alpha's B1 gone
+    assert (graph.diagnostics.invalid_references, graph.chronology, graph.implementations) == ((), (BETA, GAMMA, DELTA), ())
+
+
 def test_shuffled_inputs_give_byte_identical_json_and_node_ids_round_trip(graph: graph_data.GraphData) -> None:
-    shuffled = graph_data.project_graph(_project(shuffled=True), dict(reversed(BINDINGS.items())))
+    shuffled = graph_data.project_graph(_project(shuffled=True))
     assert graph_data.to_json(shuffled) == graph_data.to_json(graph)
     for node in graph.nodes:
         assert graph_data.split_node_id(node.id) == (node.kind, node.key)

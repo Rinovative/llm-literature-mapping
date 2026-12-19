@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Exercise the small-graph branches: an empty projection (no solver call), a singleton and a disconnected graph
+  - Size a work's label for the block of title, citation and keywords that the page draws, each line with its role
   - On one graph with an oversized cluster: no node, label or label-on-disc overlap, captions clear of nodes, labels,
     other captions and other regions, one band per unordered cluster pair with its directed members and type counts
   - Refuse a drawn pair without a route; give byte-identical JSON for shuffled inputs and a hash that covers captions
@@ -55,7 +56,7 @@ def _graph(
     return graph_data.GraphData(
         title="T",
         language="en",
-        labels=graph_data.Labels(unassigned="Unassigned", classification_unchecked="Classification unchecked"),
+        labels=graph_data.Labels(unassigned="Unassigned"),
         edge_type_weights=WEIGHTS,
         clusters=tuple(graph_data.Cluster(key=key, label=f"Cluster {key} of the test map", short=key, size=0) for key in clusters),
         nodes=tuple(
@@ -157,8 +158,30 @@ def test_a_singleton_gets_its_region_and_a_clear_caption() -> None:
     graph = _graph([("w0", "c1")], [])
     geometry = graph_layout.compute_overview(graph)
     assert [region.cluster for region in geometry.regions] == ["c1"]  # empty clusters get no geometry
-    assert geometry.nodes["w0"].lines == ("Label w0 with several", "words in it")
+    assert (geometry.nodes["w0"].lines, geometry.nodes["w0"].roles) == (("Label w0 with several words", "in it"), ("title", "title"))
     _assert_clear(geometry)
+
+
+def test_a_work_label_is_the_block_of_title_citation_and_keywords() -> None:
+    graph = _graph([("w0", "c1")], [], ("c1",))
+    terms = ("Constraint Projection", "Learned Constraints", "Iterative Correction")
+    empty: dict[str, Any] = dict.fromkeys(("authors", "method_tags", "also_clusters", "specific_terms", "code", "weights", "access"), ())
+    empty |= dict.fromkeys(("year", "date", "doi", "url", "pdf", "tier", "area", "contribution", "method", "method_short", "links_note"))
+    citation = "Rubanova, Sanchez-Gonzalez et al. (2022)"
+    facts = graph_data.WorkFacts(
+        title="Title", citation_label=citation, bibliography_found=True, core=False, keywords=(*terms, "Graphs"), display_keywords=terms, **empty
+    )
+    node = dataclasses.replace(graph.nodes[0], label="Constraint-based Graph Network Simulator", work=facts)
+    published = graph_layout.compute_overview(dataclasses.replace(graph, nodes=(node,))).nodes["w0"]
+    assert list(zip(published.roles, published.lines, strict=True)) == [  # as the accepted page breaks it
+        ("title", "Constraint-based Graph"),
+        ("title", "Network Simulator"),
+        ("citation", "Rubanova, Sanchez-Gonzalez et al."),
+        ("citation", "(2022)"),
+        ("keywords", "Constraint Projection"),
+        ("keywords", "Learned Constraints"),
+        ("keywords", "Iterative Correction +1"),
+    ]
 
 
 def test_a_disconnected_graph_gets_straight_paths_and_no_band() -> None:
@@ -253,20 +276,21 @@ def test_a_caption_without_a_clear_preferred_slot_falls_back_to_a_clear_exterior
 
 def test_every_line_fits_the_width_budget_of_its_published_box_and_a_cut_ends_in_the_ellipsis() -> None:
     graph = _graph([("w0", "c1")], [], ("c1",))
-    node = dataclasses.replace(graph.nodes[0], label="W" * 30 + " Wide" * 30)
+    node = dataclasses.replace(graph.nodes[0], label="W" * 40 + " Wide" * 30)
     cluster = dataclasses.replace(graph.clusters[0], label="Mmmm " * 20)
     document = _document(graph_layout.compute_overview(dataclasses.replace(graph, nodes=(node,), clusters=(cluster,))))
     (region,) = document["regions"]
     label = document["nodes"]["w0"]
-    assert label["lines"][0] == "W" * 24  # a longer word is broken
-    for block, metrics in ((label, document["label_metrics"]), (region, document["caption_metrics"])):
+    title = document["label_metrics"]["title"]
+    assert label["lines"][0] == "W" * title["max_chars"]  # a longer word is broken
+    for block, metrics in ((label, [title] * len(label["lines"])), (region, [document["caption_metrics"]] * len(region["lines"]))):
         x0, y0, x1, y1 = block["box"]
-        budget = x1 - x0 - 2 * metrics["halo"]  # the width budget of every line of the block (paint contract)
-        assert len(block["lines"]) == metrics["max_lines"]
+        budget = x1 - x0 - 2 * metrics[0]["halo"]  # the width budget of every line of the block (paint contract)
+        assert len(block["lines"]) == metrics[0]["max_lines"]
         assert block["lines"][-1].endswith(graph_layout.ELLIPSIS)  # the cut text ends in the ellipsis ...
-        assert all(len(line) <= metrics["max_chars"] for line in block["lines"])  # ... which counts within its line
-        assert all(len(line) * metrics["char_width"] <= budget + _TOLERANCE for line in block["lines"])
-        assert len(block["lines"]) * metrics["line_height"] <= y1 - y0 - 2 * metrics["halo"] + _TOLERANCE
+        assert all(len(line) <= item["max_chars"] for line, item in zip(block["lines"], metrics, strict=True))  # ... which counts within its line
+        assert all(len(line) * item["char_width"] <= budget + _TOLERANCE for line, item in zip(block["lines"], metrics, strict=True))
+        assert sum(item["line_height"] for item in metrics) <= y1 - y0 - 2 * metrics[0]["halo"] + _TOLERANCE
 
 
 def test_shuffled_inputs_give_the_same_bytes_and_the_hash_covers_captions(spread: tuple[graph_data.GraphData, graph_layout.OverviewGeometry]) -> None:

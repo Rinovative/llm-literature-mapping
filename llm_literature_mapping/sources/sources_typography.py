@@ -1,7 +1,7 @@
 """Typographic cleaning of the titles and author names a bibliographic source reports.
 
 Responsibilities:
-  - Clean a title: HTML entities and recognised HTML/JATS/MathML tags, Unicode NFC, whitespace, hyphen and dash spacing,
+  - Clean a title: HTML entities and recognised JATS/MathML tags, Unicode NFC, whitespace, hyphen and dash spacing,
     curly quotes
   - Clean an author name: HTML entities, Unicode NFC, whitespace, hyphens, curly quotes
   - Fold the accents of a text for a comparison (`fold_accents`, by the canonical decomposition NFD): the one folding of
@@ -15,7 +15,7 @@ Design principles:
     is decoded fully and cleaning a cleaned text returns it unchanged
   - Only typography changes; words, letters and their order stay, so a cleaned title still names the same work: a
     recognised tag goes only in the forms of the Notes, any other `<…>` (the inequalities in `x<y and z>0` and
-    `x<b and y>0`) stays text; the one text dropped is a MathML annotation, a second copy of its formula
+    `x<mi and y>0`) stays text; the one text dropped is a MathML annotation, a second copy of its formula
   - Folding is for comparison only, never stored: it drops letters' accents, keeps the case, and removes whitespace only
     in the two forms of the Notes where it splits a word at an accent, so a space between two words stays a word
     boundary; its result holds no accent, so folding a folded text returns it unchanged
@@ -31,16 +31,15 @@ Notes:
     both sides stays; curly and low double quotes become `"`, curly and low single quotes `'`. A name pass applies the
     entity, NFC, whitespace, U+2010 and U+2011 and quote rules, so a byline cleaned alike names the stored family.
   Recognised tags (any letter case; every attribute is `name=value`, a value quoted with `"` or `'` may hold `>`, and a
-  bare word makes no tag, so `<b and y>` stays text even inside `<b>…</b>`):
-    the HTML inline elements b, br, em, i, inf (Elsevier's subscript), p, scp, small, span, strong, sub, sup and u; the
-    MathML elements math, mi, mo, mn, mrow, msub, msup, msubsup, mfrac, msqrt, mroot, mtext, mover, munder,
+  bare word makes no tag, so `<mi and y>` stays text even inside `<mi>…</mi>`), the structured markup alone, since no
+  HTML inline element occurred in the 1,142 raw titles of the API cache (2026-12-18):
+    the MathML elements math, mi, mo, mn, mrow, msub, msup, msubsup, mfrac, msqrt, mroot, mtext, mover, munder,
     munderover, mstyle, mspace, semantics, annotation and annotation-xml; and every element with the prefix `jats:`
-    (JATS, as Crossref writes it) or `mml:` (MathML).
+    (JATS, as Crossref writes it) or `mml:` (MathML). An HTML element (`<i>`, `<sub>`) stays text.
   Tag removal:
     an opening tag goes only together with the nearest closing tag of its element after it, the text between kept
-    (`<i>`, `<sub>`, `<mml:mi>`), except that of an annotation or annotation-xml element (MathML repeats the formula
-    there, as TeX source); a self-closing tag (`<br/>`, `<mml:mspace/>`) and a bare `<br>` go alone; a tag without its
-    pair stays text.
+    (`<jats:italic>`, `<mml:mi>`), except that of an annotation or annotation-xml element (MathML repeats the formula
+    there, as TeX source); a self-closing tag (`<mml:mspace/>`) goes alone; a tag without its pair stays text.
   Repetition ends:
     after the first pass, a pass changes the text only by decoding an entity or dropping a tag, and both shorten it.
   Accent folding:
@@ -68,7 +67,7 @@ Notes:
     print as a mark, and a lone letter further on is none (a footnote's "y" beside "a" and "b", "g" in "g Graduate
     Institute" without "a" to "f"). A line that starts with the article "a" before a capitalised word still counts (the
     residual), so the letter "a" is weak evidence; a caller combines it with other evidence (the PDF identity check
-    needs the title).
+    needs the title) or takes the explicit glued form alone (`spaced` false, the review gate's identity evidence).
 
 """
 
@@ -81,14 +80,14 @@ from collections.abc import Callable
 
 _ATTRIBUTE = r"""\s+[^\s"'<>/=]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+)"""  # name=value only: a bare word makes no tag
 _NAMES = (
-    r"(?:jats|mml):[a-z][\w.-]*|annotation|annotation-xml|b|br|em|i|inf|math|mfrac|mi|mn|mo|mover|mroot|mrow|mspace|msqrt|mstyle|msub"
-    r"|msubsup|msup|mtext|munder|munderover|p|scp|semantics|small|span|strong|sub|sup|u"
+    r"(?:jats|mml):[a-z][\w.-]*|annotation|annotation-xml|math|mfrac|mi|mn|mo|mover|mroot|mrow|mspace|msqrt|mstyle|msub"
+    r"|msubsup|msup|mtext|munder|munderover|semantics"
 )
 # an opening tag, the text up to the nearest closing tag of its element (no opening tag of the element between) and that tag
 _PAIR = re.compile(
     rf"<(?P<name>{_NAMES})(?:{_ATTRIBUTE})*\s*>(?P<text>(?:(?!<(?P=name)(?:{_ATTRIBUTE})*\s*/?>).)*?)</(?P=name)\s*>", re.IGNORECASE | re.DOTALL
 )
-_SINGLE = re.compile(rf"<(?:{_NAMES})(?:{_ATTRIBUTE})*\s*/>|<br\s*>", re.IGNORECASE)
+_SINGLE = re.compile(rf"<(?:{_NAMES})(?:{_ATTRIBUTE})*\s*/>", re.IGNORECASE)
 _ANNOTATIONS = frozenset({"annotation", "annotation-xml"})  # their text repeats the formula (TeX source), so it goes too
 _HYPHENS = str.maketrans({"\N{HYPHEN}": "-", "\N{NON-BREAKING HYPHEN}": "-"})
 _DOUBLE_QUOTES = (
@@ -167,15 +166,17 @@ def fold_accents(text: str) -> str:
     return "".join(char for char in unicodedata.normalize("NFD", "".join(parts)) if not _accent(char))  # also one NFD makes
 
 
-def affiliation_letters(text: str) -> frozenset[str]:
+def affiliation_letters(text: str, *, spaced: bool = True) -> frozenset[str]:
     """Return the lowercase letters the text prints as affiliation marks (module Notes, Affiliation letters).
 
     The text keeps its case and its line breaks: "aDepartment" and "; and bGoogle" (glued) and "a Mathematical
     Institute" at a line start give "a" and "b", while "A Mathematical", "and Google", "Cheng, Wei" and the article inside
     the line "John Sanda, a University researcher" give none. The marks run from "a" without a gap, so a footnote's "y"
-    beside "a" and "b" is none, and neither is "g" in "g Graduate Institute" without "a" to "f".
+    beside "a" and "b" is none, and neither is "g" in "g Graduate Institute" without "a" to "f". Without `spaced` only
+    the explicit glued form counts, never a letter alone at a line start, which an article can be ("a University
+    Research Group"): the review gate's identity evidence.
     """
-    found = itertools.chain(_GLUED_LETTER.finditer(text), _LINE_LETTER.finditer(text))
+    found = itertools.chain(_GLUED_LETTER.finditer(text), _LINE_LETTER.finditer(text) if spaced else ())
     printed = {match[1] for match in found if match[1].islower() and match[2].isupper()}
     return frozenset(itertools.takewhile(printed.__contains__, string.ascii_lowercase))
 

@@ -4,7 +4,7 @@ Responsibilities:
   - Build one small valid project folder once per session (two works with an implementation, a relation each way, a resource,
     a matrix with cells and a column label, and all taxonomy files) and copy it for every test that changes files
   - Check the load, the exact round trip of dump and load (strings YAML styles could alter included), the refusal of stray
-    files, of a write folder or search run folder that holds `project.yaml` (another project), repeated YAML keys (also
+    files, of a write folder that holds `project.yaml` (another project), repeated YAML keys (also
     beside a constructor error, and in a YAML text as in its file), constructor errors (a merge key included), a key that
     differs from its file name, two files with one key and a record that claims the key of a failed file, one violation
     per reference kind (a cell locator's column included), reference checks that still run
@@ -459,12 +459,12 @@ def test_stray_entries_in_record_and_taxonomy_folders_are_refused(project_dir: P
     ]
 
 
-def test_a_write_folder_or_search_run_folder_that_holds_a_project_file_is_refused(project_dir: Path) -> None:
-    for folder in ("reports", "candidates/runs/s1"):  # another project there, whose lock no writer of this one holds
+def test_a_write_folder_that_holds_a_project_file_is_refused(project_dir: Path) -> None:
+    for folder in ("reports", "candidates"):  # another project there, whose lock no writer of this one holds
         (project_dir / folder).mkdir(parents=True)
         (project_dir / folder / locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
     nested = "holds project.yaml, so it is another project's folder; a writer writes only into its own project"
-    assert violations(project_dir) == [f"candidates/runs/s1/: {nested}", f"reports/: {nested}"]
+    assert violations(project_dir) == [f"candidates/: {nested}", f"reports/: {nested}"]
 
 
 def test_a_key_that_differs_from_the_file_name_is_refused(project_dir: Path) -> None:

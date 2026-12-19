@@ -22,9 +22,9 @@ Design principles:
     order (authored keys sorted as strings, the Unassigned region after them), which is the layout's own sorted key
     order; the hash is taken from the exact canonical JSON that `to_json` publishes, so shuffled unordered inputs give
     the same bytes; the only random source is the layout's own seed
-  - Paint contract: the text metrics that size the boxes are published with the geometry and no font is pinned;
-    every published line has a width budget derived from its box, and the painter never paints a line wider than its
-    budget (`TextMetrics`); every text box includes the halo and is rounded outwards
+  - Paint contract: the text metrics that size the boxes are published with the geometry (per line role for labels)
+    and no font is pinned; every published line has a width budget derived from its box, and the painter never paints
+    a line wider than its budget (`TextMetrics`); every text box includes the halo and is rounded outwards
   - An empty projection gives the empty geometry without invoking the solver
 
 This module does NOT:
@@ -36,7 +36,11 @@ Notes:
   line height lower; a node label starts at x0 + halo, a caption is centred on (x0 + x1) / 2. A label's first line is
   centred on its node. Lines hold at most `max_chars` characters (a longer word is broken), a block at most `max_lines`
   lines, the last one ending in an ellipsis when text was cut; the ellipsis is one character of that line. Every line
-  of a block has the width budget x1 - x0 - 2 * halo, at least its character count times `char_width`.
+  of a block has the width budget x1 - x0 - 2 * halo, at least its character count times the `char_width` of its role.
+  Labels: a work's label is the block the page draws, its title, its citation and its keyword lines (the display
+  keywords joined by ` · ` while a line fits, the count of further keywords after the last), each part wrapped and cut
+  with the metrics of its role; every other node's label is its name with the metrics of its kind. All roles share the
+  line height and the halo, so the one label offset of the layout centres every first line on its node.
   Captions: the font size grows with the larger side of the map so that a caption stays readable at fit; slots lie
   outside the region ellipse at fixed angles and distances, sorted by a preference for the side facing away from the
   map centre and upwards, and the first clear slot wins. When none is clear, a fallback tries the same angles at every
@@ -105,18 +109,31 @@ class TextMetrics:
     max_lines: int
 
 
-LABEL_METRICS = TextMetrics(font_size=11.0, line_height=13.0, char_width=6.6, halo=4.5, max_chars=24, max_lines=4)
+LABEL_LINE, LABEL_HALO = 18.8, 5.0  # line height and halo of every label role (module notes)
+KEYWORD_JOIN = " · "
+# Label metrics per line role, sized for the page's fonts: the title, citation and keyword lines of a work label, the name
+# of every other node by its kind; a semibold character is budgeted 0.6 of its font size, any other 0.55.
+LABEL_METRICS: Mapping[str, TextMetrics] = {
+    "title": TextMetrics(16.0, LABEL_LINE, 9.6, LABEL_HALO, 27, 4),
+    "citation": TextMetrics(14.0, LABEL_LINE, 7.7, LABEL_HALO, 34, 2),
+    "keywords": TextMetrics(13.5, LABEL_LINE, 7.425, LABEL_HALO, 35, 3),
+    "question": TextMetrics(17.0, LABEL_LINE, 10.2, LABEL_HALO, 25, 4),
+    "group": TextMetrics(15.0, LABEL_LINE, 8.25, LABEL_HALO, 27, 4),
+    "block": TextMetrics(15.0, LABEL_LINE, 8.25, LABEL_HALO, 24, 4),
+    "resource": TextMetrics(15.0, LABEL_LINE, 8.25, LABEL_HALO, 26, 4),
+}
 
 
 @dataclass(frozen=True, slots=True)
 class NodeGeometry:
-    """Centre, disc and hit radius of a node with its label lines and box (None without label text)."""
+    """Centre, disc and hit radius of a node with its label lines, the role of each line and the label box (None without label text)."""
 
     x: float
     y: float
     radius: float
     hit_radius: float
     lines: tuple[str, ...]
+    roles: tuple[str, ...]
     box: Box | None
 
 
@@ -152,7 +169,7 @@ class OverviewGeometry:
     canonical cluster order (module design principles).
     """
 
-    label_metrics: TextMetrics
+    label_metrics: Mapping[str, TextMetrics]
     caption_metrics: TextMetrics
     bounds: Box | None
     nodes: Mapping[str, NodeGeometry]
@@ -166,32 +183,62 @@ class OverviewGeometry:
         return _digest(dataclasses.asdict(self))
 
 
-def _wrap(text: str, metrics: TextMetrics) -> tuple[str, ...]:
-    """Break the text into lines of whole words (a longer word in pieces) and cut it after `max_lines` lines.
+def _wrap(*paragraphs: str, metrics: TextMetrics) -> tuple[str, ...]:
+    """Break each paragraph into lines of whole words (a longer word in pieces) and cut the block after `max_lines` lines.
 
-    A cut ends the last line in the ellipsis, which replaces the last character of a full line: the ellipsis counts as
-    one of the line's at most `max_chars` characters and so within the line's width budget.
+    Every paragraph starts a line. A cut ends the last line in the ellipsis, which replaces the last character of a full
+    line: the ellipsis counts as one of the line's at most `max_chars` characters and so within the line's width budget.
     """
     lines: list[str] = []
-    for word in text.split():
-        for start in range(0, len(word), metrics.max_chars):
-            piece = word[start : start + metrics.max_chars]
-            if lines and len(lines[-1]) + 1 + len(piece) <= metrics.max_chars:
-                lines[-1] += f" {piece}"
-            else:
-                lines.append(piece)
+    for paragraph in paragraphs:
+        first = len(lines)
+        for word in paragraph.split():
+            for start in range(0, len(word), metrics.max_chars):
+                piece = word[start : start + metrics.max_chars]
+                if len(lines) > first and len(lines[-1]) + 1 + len(piece) <= metrics.max_chars:
+                    lines[-1] += f" {piece}"
+                else:
+                    lines.append(piece)
     if len(lines) > metrics.max_lines:
         lines = lines[: metrics.max_lines]
         lines[-1] = lines[-1][: metrics.max_chars - 1] + ELLIPSIS
     return tuple(lines)
 
 
-def _size(lines: tuple[str, ...], metrics: TextMetrics) -> tuple[float, float]:
-    """Width and height of the text block including the halo; (0, 0) without lines."""
+def _keywords(work: graph_data.WorkFacts) -> tuple[str, ...]:
+    """Return the keyword paragraphs of a work label as the page composes them (module notes)."""
+    lines: list[str] = []
+    for term in work.display_keywords:
+        if lines and len(lines[-1] + KEYWORD_JOIN + term) <= LABEL_METRICS["keywords"].max_chars:
+            lines[-1] += KEYWORD_JOIN + term
+        else:
+            lines.append(term)
+    if lines and (extra := len(work.keywords) - len(work.display_keywords)) > 0:
+        lines[-1] += f" +{extra}"
+    return tuple(lines)
+
+
+def _label(node: graph_data.GraphNode) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return the label lines of a node and the role of each (module notes)."""
+    parts: list[tuple[str, tuple[str, ...]]] = [("title" if node.kind == "work" else node.kind, (node.label,))]
+    if node.work is not None:
+        parts += [("citation", (node.work.citation_label,)), ("keywords", _keywords(node.work))]
+    lines: list[str] = []
+    roles: list[str] = []
+    for role, paragraphs in parts:
+        found = _wrap(*paragraphs, metrics=LABEL_METRICS[role])
+        lines += found
+        roles += [role] * len(found)
+    return tuple(lines), tuple(roles)
+
+
+def _size(lines: tuple[str, ...], metrics: tuple[TextMetrics, ...]) -> tuple[float, float]:
+    """Width and height of a text block whose line i has metrics i, including the halo; (0, 0) without lines."""
     if not lines:
         return 0.0, 0.0
-    halo = 2 * metrics.halo
-    return max(map(len, lines)) * metrics.char_width + halo, len(lines) * metrics.line_height + halo
+    halo = 2 * metrics[0].halo
+    width = max(len(line) * item.char_width for line, item in zip(lines, metrics, strict=True))
+    return width + halo, sum(item.line_height for item in metrics) + halo
 
 
 def _outward(box: np.ndarray) -> Box:
@@ -297,7 +344,7 @@ def _digest(document: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical(document).encode()).hexdigest()
 
 
-def _unassigned_key(graph: graph_data.GraphData) -> str:
+def unassigned_key(graph: graph_data.GraphData) -> str:
     """Return the layout key of the Unassigned region: the largest string cluster key of the projection with the suffix.
 
     As a proper extension it is greater than that key and so than every string key, listed or on a node: it sorts after
@@ -320,7 +367,7 @@ def get_layout_graph(graph: graph_data.GraphData) -> layout.graph.LayoutGraph:
         projection does not list, an edge type without weight).
 
     """
-    unassigned = _unassigned_key(graph)
+    unassigned = unassigned_key(graph)
 
     def layout_key(key: str | None) -> str:
         return unassigned if key is None else key
@@ -329,7 +376,8 @@ def get_layout_graph(graph: graph_data.GraphData) -> layout.graph.LayoutGraph:
     nodes = []
     for node in graph.nodes:
         radius, hit_radius = NODE_RADII[node.kind]
-        width, height = _size(_wrap(node.label, LABEL_METRICS), LABEL_METRICS)
+        lines, roles = _label(node)
+        width, height = _size(lines, tuple(LABEL_METRICS[role] for role in roles))
         sizes = {"radius": radius, "hit_radius": hit_radius, "label_width": width, "label_height": height}
         nodes.append({"id": node.id, "cluster": layout_key(node.cluster), "hierarchy": node.hierarchy} | sizes)
     used = sorted({layout_key(node.cluster) for node in graph.nodes} & set(labels))
@@ -337,7 +385,7 @@ def get_layout_graph(graph: graph_data.GraphData) -> layout.graph.LayoutGraph:
         {
             "clusters": {key: {"label": labels[key]} for key in used},
             "edge_type_weights": dict(graph.edge_type_weights),
-            "label_offset": {"dx": LABEL_GAP, "dy": -(LABEL_METRICS.halo + LABEL_METRICS.line_height / 2)},
+            "label_offset": {"dx": LABEL_GAP, "dy": -(LABEL_HALO + LABEL_LINE / 2)},
             "nodes": nodes,
             "edges": [{"source": edge.source, "target": edge.target, "type": edge.type} for edge in graph.edges],
         }
@@ -370,7 +418,7 @@ def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
     """
     if not graph.nodes:
         return OverviewGeometry(LABEL_METRICS, _caption_metrics(0.0), None, {}, (), {}, ())
-    lgraph, unassigned = get_layout_graph(graph), _unassigned_key(graph)
+    lgraph, unassigned = get_layout_graph(graph), unassigned_key(graph)
     mapped = layout.result.compute_map_layout(lgraph)
     keys = [f"{source}{SEPARATOR}{target}" for source, target in layout.graph.get_drawn_pairs(lgraph)]
     missing = [key for key in keys if len(mapped.paths.get(key, ())) < _ROUTE_POINTS]
@@ -388,10 +436,10 @@ def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
     published = {key: None if key == unassigned else key for key in mapped.regions}  # the Unassigned region back to None
     regions: list[Region] = []
     for index, key in enumerate(mapped.regions):  # sorted layout keys: the canonical order and the row order of the ellipses
-        region, lines = mapped.regions[key], _wrap(lgraph.clusters[key], metrics)
+        region, lines = mapped.regions[key], _wrap(lgraph.clusters[key], metrics=metrics)
         box = None
         if lines:
-            found = _caption(index, ellipses, _size(lines, metrics), CAPTION_GAP * metrics.font_size, blocked)
+            found = _caption(index, ellipses, _size(lines, (metrics,) * len(lines)), CAPTION_GAP * metrics.font_size, blocked)
             if found is None:
                 msg = f"no caption slot of region {published[key]!r} is clear of nodes, labels, captions and other regions"
                 raise RuntimeError(msg)
@@ -399,9 +447,11 @@ def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
             extent = np.vstack([extent, found])
             box = _outward(found)
         regions.append(Region(published[key], region.x, region.y, region.rx, region.ry, lines, box))
-    texts = {node.id: _wrap(node.label, LABEL_METRICS) for node in graph.nodes}
+    texts = {node.id: _label(node) for node in graph.nodes}
     nodes = {
-        node.id: NodeGeometry(*mapped.positions[node.id], node.radius, node.hit_radius, texts[node.id], _outward(label) if texts[node.id] else None)
+        node.id: NodeGeometry(
+            *mapped.positions[node.id], node.radius, node.hit_radius, *texts[node.id], _outward(label) if texts[node.id][0] else None
+        )
         for node, label in zip(lgraph.nodes, labels, strict=True)
     }
     bounds = _outward(np.concatenate([extent[:, :2].min(0), extent[:, 2:].max(0)]))
