@@ -35,13 +35,13 @@ from typing import Any
 import pytest
 from test_outputs_legacy_dataset import _COLUMNS, _KEYS, _SIDECAR, _project, _project_payloads, _template, _with_checks
 
-from src.migration import migration_records as records
-from src.migration import migration_run as run
-from src.outputs import outputs_legacy_dataset as dataset
-from src.outputs import outputs_legacy_page as page
-from src.project import project_store as store
+from llm_literature_mapping.migration import migration_records as records
+from llm_literature_mapping.migration import migration_run as run
+from llm_literature_mapping.outputs import outputs_legacy_dataset as dataset
+from llm_literature_mapping.outputs import outputs_legacy_page as page
+from llm_literature_mapping.project import project_store as store
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_legacy_graph.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migration" / "build_legacy_graph.py"
 _OLD_PDF = "PDFs/old/first.pdf"  # the template's PDF URL before the migration; the rule `pdf_target` explains the new one
 
 

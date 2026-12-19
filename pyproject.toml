@@ -22,6 +22,9 @@ dependencies = [
   "rapidocr",  # text recovery of PDF pages without a text layer; ships its models
 ]
 
+[project.scripts]
+llm-literature-mapping = "llm_literature_mapping.cli:main"
+
 [dependency-groups]
 dev = [
   "basedpyright",
@@ -36,12 +39,12 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src", "src.*"]
+include = ["llm_literature_mapping", "llm_literature_mapping.*"]
 namespaces = false
 
 # The page scripts that the legacy-page embedders insert are read next to their modules.
 [tool.setuptools.package-data]
-"src.outputs" = ["*.js"]
+"llm_literature_mapping.outputs" = ["*.js"]
 
 # One project-wide lint policy; the formatter owns whitespace and trailing commas.
 [tool.ruff]
@@ -69,7 +72,8 @@ fixable = ["ALL"]
 # Test assertions and descriptive test names are the pytest interface.
 "tests/**/*.py" = ["S101", "D103", "PLR2004", "INP001", "SLF001"]
 # Executable helpers are scripts, not importable namespace packages.
-"scripts/*.py" = ["INP001"]
+"scripts/**/*.py" = ["INP001"]
+"ice/*.py" = ["INP001"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 20
@@ -80,10 +84,13 @@ max-statements = 100
 max-returns = 10
 
 [tool.basedpyright]
-include = ["src"]
+include = ["llm_literature_mapping"]
 extraPaths = ["."]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]  # the checkout's package, not an installed one
 
 [tool.mypy]
 python_version = "3.12"

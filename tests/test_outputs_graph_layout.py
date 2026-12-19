@@ -30,9 +30,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from src import layout
-from src.outputs import outputs_graph_data as graph_data
-from src.outputs import outputs_graph_layout as graph_layout
+from llm_literature_mapping import layout
+from llm_literature_mapping.outputs import outputs_graph_data as graph_data
+from llm_literature_mapping.outputs import outputs_graph_layout as graph_layout
 
 WEIGHTS = (("cites", 1.0), ("extends", 3.0))
 _KINDS: dict[str, graph_data.NodeKind] = {"w": "work", "b": "block", "g": "group", "q": "question", "r": "resource"}

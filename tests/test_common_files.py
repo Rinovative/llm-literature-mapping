@@ -31,7 +31,7 @@ from typing import NoReturn
 
 import pytest
 
-from src import common
+from llm_literature_mapping import common
 
 _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 

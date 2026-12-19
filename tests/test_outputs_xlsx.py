@@ -39,11 +39,11 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pydantic import BaseModel
 
-from src.evidence import evidence_text as text
-from src.outputs import outputs_xlsx as xlsx
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.outputs import outputs_xlsx as xlsx
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 ALPHA, BETA = "2020_Alpha_Network", "2021_Beta_Method"
 SOURCE = {"artifact": "pdf", "ref": "p4"}

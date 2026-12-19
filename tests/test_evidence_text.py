@@ -68,9 +68,9 @@ from typing import Any, NoReturn
 
 import pytest
 
-from src.common import common_locks as locks
-from src.evidence import evidence_ocr as ocr
-from src.evidence import evidence_text as text
+from llm_literature_mapping.common import common_locks as locks
+from llm_literature_mapping.evidence import evidence_ocr as ocr
+from llm_literature_mapping.evidence import evidence_text as text
 
 RECOGNISED = "Recovered text"
 _Recognise = Callable[[Any], list[tuple[tuple[float, float, float, float], str]]]
@@ -80,8 +80,8 @@ _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _BLOCKING_RECOVERY = """
 import sys, time
 from pathlib import Path
-from src.common import common_locks as locks
-from src.evidence import evidence_ocr, evidence_text
+from llm_literature_mapping.common import common_locks as locks
+from llm_literature_mapping.evidence import evidence_ocr, evidence_text
 pdf, cache, started, gate = map(Path, sys.argv[1:5])
 def build(threads):
     def recognise(image):

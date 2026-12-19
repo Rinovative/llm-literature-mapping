@@ -44,8 +44,9 @@ Responsibilities:
     stages that decided, the export matching it, refused; a work changed since its review replayed from its chain alone
     as not replayed on it, as is one whose PDF was removed or cannot be read or whose page texts the cache refuses, the
     removed one then reported stale by the identification, which takes the work's usual route; a missing cache folder
-    refused), and that the script's three subcommands parse and delegate, `--items`, `--rescreen`,
-    `--rescreen-all` (the two refused together) and `--search-run` included, `--group-size` left to the pass's default
+    refused), and that `review run|apply|recover` parse and delegate, `--items`, `--rescreen`,
+    `--rescreen-all` (the two refused together) and `--search-run` included, `--group-size` left to the pass's default;
+    `review apply` applies a finished screening run, for which `screen` has no apply or recover
   - Check the metadata pass: a group without items finishes without a call, a work not identified gets its proposal
     while its metadata stays unresolved and a fresh run admits it once identified, an unchanged restart makes no call,
     another pass and a changed owner record are refused, and apply takes the pass from the plan
@@ -96,7 +97,6 @@ import concurrent.futures
 import dataclasses
 import errno
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -116,18 +116,19 @@ from test_common_locks import held
 from test_review_manifest import BETA, EPSILON, GAMMA, ZETA
 from test_review_stages import IDENTITY, WORKER, _retitle, _write_project
 
-from src.common import common_files, common_locks
-from src.evidence import evidence_ocr
-from src.project import project_candidates as candidates
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.review import review_apply, review_run
-from src.review import review_manifest as manifest
-from src.review import review_model as model
-from src.review import review_stages as stages
-from src.sources import sources_http
-from src.sources import sources_identify as identify
-from src.sources import sources_search as search
+from llm_literature_mapping import cli
+from llm_literature_mapping.common import common_files, common_locks
+from llm_literature_mapping.evidence import evidence_ocr
+from llm_literature_mapping.project import project_candidates as candidates
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_apply, review_run
+from llm_literature_mapping.review import review_manifest as manifest
+from llm_literature_mapping.review import review_model as model
+from llm_literature_mapping.review import review_stages as stages
+from llm_literature_mapping.sources import sources_http
+from llm_literature_mapping.sources import sources_identify as identify
+from llm_literature_mapping.sources import sources_search as search
 
 MODELS = {
     "worker": model.ModelConfig(model="claude-test-worker", effort="high"),
@@ -161,7 +162,8 @@ USAGE = {"input_tokens": 10, "cache_read_input_tokens": 5, "cache_creation_input
 CLAUDE_REPORT = {"total_cost_usd": 0.25, "usage": USAGE}  # what the fake claude reports besides its result
 CLAUDE = ["claude", "-p", "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob"]
 APPLY = (  # an apply in another process, with the test's mount table
-    "import sys; from pathlib import Path; from src.common import common_locks; from src.review import review_apply; "
+    "import sys; from pathlib import Path; from llm_literature_mapping.common import common_locks; "
+    "from llm_literature_mapping.review import review_apply; "
     "common_locks.MOUNTS = Path(sys.argv[1]); review_apply.apply(*map(Path, sys.argv[2:]))"
 )
 
@@ -2052,11 +2054,6 @@ def test_recover_refuses_a_screening_journal_target_or_payload_outside_the_candi
 
 # ---------------------------------------------------------------- the script
 def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    spec = importlib.util.spec_from_file_location("run_review", Path(__file__).parents[1] / "scripts" / "run_review.py")
-    assert spec is not None
-    assert spec.loader is not None
-    script = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(script)
     seen: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
     report = tmp_path / "report.md"
 
@@ -2071,15 +2068,15 @@ def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pyte
     monkeypatch.setattr(review_apply, "apply", record("apply", None))
     monkeypatch.setattr(review_apply, "recover", record("recover", None))
     places = ["--project", "P", "--run", "R"]
-    assert script.main(["run", *places, "--cache", "C", "--works", "a", "b", "--group-size", "3", "--checker", "gpt-x:low"]) == 0
-    assert script.main(["apply", *places, "--cache", "C"]) == 0
-    assert script.main(["recover", *places]) == 0
-    assert script.main(["run", *places, "--cache", "C", "--items", "metadata"]) == 0
-    assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen", "W2", "W1"]) == 0
-    assert script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--search-run", "q1"]) == 0
-    assert script.main(["run", *places, "--cache", "C", "--items", "statements", "--reclassify"]) == 0
+    assert cli.main(["review", "run", *places, "--cache", "C", "--works", "a", "b", "--group-size", "3", "--checker", "gpt-x:low"]) == 0
+    assert cli.main(["review", "apply", *places, "--cache", "C"]) == 0
+    assert cli.main(["review", "recover", *places]) == 0
+    assert cli.main(["review", "run", *places, "--cache", "C", "--items", "metadata"]) == 0
+    assert cli.main(["review", "run", *places, "--cache", "C", "--items", "screening", "--rescreen", "W2", "W1"]) == 0
+    assert cli.main(["review", "run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--search-run", "q1"]) == 0
+    assert cli.main(["review", "run", *places, "--cache", "C", "--items", "statements", "--reclassify"]) == 0
     with pytest.raises(SystemExit):  # the two selections exclude each other
-        script.main(["run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--rescreen", "W1"])
+        cli.main(["review", "run", *places, "--cache", "C", "--items", "screening", "--rescreen-all", "--rescreen", "W1"])
     paths = (Path("P"), Path("R"), Path("C"))
     models = {**review_run.DEFAULT_MODELS, "checker": model.ModelConfig(model="gpt-x", effort="low")}
     options = {"works": ["a", "b"], "group_size": 3, "parallel": 2, "attempts": 2, "timeout_min": 60, "models": models, "items": "statements"}
@@ -2090,3 +2087,14 @@ def test_the_script_parses_its_three_subcommands_and_delegates(monkeypatch: pyte
     calls = [("run", paths, options), ("apply", paths, {}), ("recover", paths[:2], {}), ("run", paths, metadata)]
     again = metadata | {"items": "statements", "reclassify": True}
     assert seen == [*calls, ("run", paths, named), ("run", paths, every), ("run", paths, again)]
+
+
+def test_review_apply_applies_a_screening_run_for_which_screen_has_no_apply(screened_at: Root, capsys: pytest.CaptureFixture[str]) -> None:
+    places = ["--project", str(screened_at.project), "--run", str(screened_at.run)]
+    for action in ("apply", "recover"):  # `review apply|recover` check the run's saved plan under its locks
+        with pytest.raises(SystemExit) as refused:
+            cli.main(["screen", action, *places])
+        assert (refused.value.code, "invalid choice" in capsys.readouterr().err) == (2, True)
+    assert cli.main(["review", "apply", *places, "--cache", str(screened_at.cache)]) == 0
+    assert capsys.readouterr().out == f"{screened_at.run / review_apply.REPORT}\n"
+    assert [decision.outcome for decision in _decisions(screened_at.project, "W2")] == ["exclude"]

@@ -34,8 +34,8 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 ALPHA, BETA = "2020_Alpha_Network", "2021_Beta_Method"
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "ideas/B023"}}

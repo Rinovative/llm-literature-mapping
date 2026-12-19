@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from src import layout
+from llm_literature_mapping import layout
 
 _SCREEN_ASPECT = 2.6
 _ROUNDING_SLACK = 0.15  # path points and positions are rounded to 0.1 independently

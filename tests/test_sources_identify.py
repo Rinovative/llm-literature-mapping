@@ -70,8 +70,6 @@ This module does NOT:
 import hashlib
 import json
 import re
-import runpy
-import sys
 import urllib.parse
 from pathlib import Path
 from typing import Any, Literal
@@ -79,15 +77,15 @@ from typing import Any, Literal
 import pytest
 from test_common_locks import held
 
-from src import common, review
-from src.evidence import evidence_text as text
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.sources import sources_crossref as crossref
-from src.sources import sources_http as http
-from src.sources import sources_identify as identify
-from src.sources import sources_openalex as openalex
+from llm_literature_mapping import cli, common, review
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.sources import sources_crossref as crossref
+from llm_literature_mapping.sources import sources_http as http
+from llm_literature_mapping.sources import sources_identify as identify
+from llm_literature_mapping.sources import sources_openalex as openalex
 
 ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Network", "2021_Beta_Method", "2019_Gamma_Model", "2022_Delta_Net"
 OPENALEX = "https://api.openalex.org/works"
@@ -610,7 +608,7 @@ def test_a_found_work_is_applied_only_with_identity_evidence(
     if route == "no_text":  # no request for the work at all (only Alpha's, and its Crossref date), the OCR instruction, the rendered head count
         assert api.calls == [f"{OPENALEX}/doi:10.1000/alpha", f"{CROSSREF}/10.1000/alpha"]
         assert "OCR" in reason
-        assert "scripts/recover_texts.py" in reason
+        assert "review recover-texts" in reason
         assert "| no_text: unresolved | 1 |" in text
 
 
@@ -1047,8 +1045,7 @@ def test_the_script_passes_the_replayed_proposals_of_a_review_run(project: Path,
 
     monkeypatch.setattr(identify, "identify_works", record_options)
     cache, path = project.parent / "cache", project.parent / "identification_proposals.yaml"
-    monkeypatch.setattr(sys, "argv", ["identify_works.py", "--project", str(project), "--cache", str(cache), "--proposals", str(path)])
-    runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "identify_works.py"), run_name="__main__")
+    assert cli.main(["review", "identify", "--project", str(project), "--cache", str(cache), "--proposals", str(path)]) == 0
     assert (seen["proposals"], seen["replayed"]) == ({BETA: "replayed"}, (path.name, project, cache / "pages"))
 
 
@@ -1072,9 +1069,9 @@ def test_the_script_reports_a_held_project_lock_in_one_line(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv(http.KEY_VARIABLE, "test-key")  # no key warning on stderr
-    monkeypatch.setattr(sys, "argv", ["identify_works.py", "--project", str(project), "--cache", str(project.parent / "cache")])
+    argv = ["review", "identify", "--project", str(project), "--cache", str(project.parent / "cache")]
     with held(project / ".review.lock"), pytest.raises(SystemExit) as caught:  # a RuntimeError would reach the interpreter as a traceback
-        runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "identify_works.py"), run_name="__main__")
+        cli.main(argv)
     lines = capsys.readouterr().err.splitlines()
     assert caught.value.code == 1
     assert len(lines) == 1

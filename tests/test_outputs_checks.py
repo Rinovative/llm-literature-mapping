@@ -23,11 +23,11 @@ from typing import Any
 
 import pytest
 
-from src.evidence import evidence_text as text
-from src.outputs import outputs_checks as rule
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.outputs import outputs_checks as rule
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 ALPHA, BETA, GAMMA, DELTA, EPSILON = "2020_Alpha_Network", "2021_Beta_Method", "2022_Gamma_Model", "2023_Delta_Test", "2024_Epsilon_Case"
 BINDINGS = {

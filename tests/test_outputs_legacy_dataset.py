@@ -34,13 +34,13 @@ from typing import Any
 
 import pytest
 
-from src.evidence import evidence_quotes as quotes
-from src.migration import migration_page
-from src.outputs import outputs_legacy_dataset as dataset
-from src.outputs import outputs_legacy_page as page
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.evidence import evidence_quotes as quotes
+from llm_literature_mapping.migration import migration_page
+from llm_literature_mapping.outputs import outputs_legacy_dataset as dataset
+from llm_literature_mapping.outputs import outputs_legacy_page as page
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 _KEYS = ("2020_Alpha_First", "2021_Beta_Second")
 _BINDINGS = {

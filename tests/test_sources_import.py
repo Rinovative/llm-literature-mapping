@@ -91,7 +91,6 @@ import hashlib
 import json
 import os
 import re
-import runpy
 import shutil
 import subprocess
 import sys
@@ -107,23 +106,22 @@ from test_project_rekey import LEE, _lee, _on_images
 from test_review_run import CLAUDE_REPORT, FAKE
 from test_sources_identify import OPENALEX, SETTINGS, TAXONOMY, FakeApi, _pdf, _set_metadata, _work, oa_work
 
-from src import common
-from src.evidence import evidence_ocr as ocr
-from src.evidence import evidence_text as text
-from src.project import project_checks as checks
-from src.project import project_keys as keys
-from src.project import project_rekey as rekey
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.review import review_apply, review_run
-from src.sources import sources_http as http
-from src.sources import sources_import as importer
+from llm_literature_mapping import cli, common
+from llm_literature_mapping.evidence import evidence_ocr as ocr
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_keys as keys
+from llm_literature_mapping.project import project_rekey as rekey
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_apply, review_run
+from llm_literature_mapping.sources import sources_http as http
+from llm_literature_mapping.sources import sources_import as importer
 
 ALPHA, BETA, GAMMA = "2020_Alpha_Network", "2021_Beta_Method", "2019_Gamma_Model"
 NEW_KEY = "2023_Lin_Su_etal_Neural_Operators"
 NEW_PDF = f"{NEW_KEY}_for_Fluid_Flow.pdf"
 HEADER = "key\tpdf_name\tlegacy_path\tsha256\n"
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "import_pdfs.py"
 BOTH = ("inbox", "elsewhere/new.pdf")  # the inbox folder, then the new work's PDF
 INBOX = {  # file in the inbox folder: page texts; sorted, so the run takes them in this order
     "a_filed.pdf": ["Alpha Network by A. Smith."],
@@ -587,8 +585,8 @@ def test_a_scanned_pdf_waits_for_its_text_recovery_then_a_rerun_without_paths_na
     folder, cache, original = _candidate(project, "elsewhere/scan.pdf"), project.parent / "cache", project.parent / "elsewhere" / "scan.pdf"
     staged = folder / "project" / "pdfs" / f"nd_intake_{result.sha256}.pdf"
     rendered = (project / "reports" / "import.md").read_text(encoding="utf-8")
-    assert f"python scripts/recover_texts.py --cache {cache / 'pages'} {staged}\n" in rendered
-    assert f"python scripts/import_pdfs.py --project {project} --cache {cache}\n" in rendered  # names no PDF
+    assert f"llm-literature-mapping review recover-texts --cache {cache / 'pages'} {staged}\n" in rendered
+    assert f"llm-literature-mapping import --project {project} --cache {cache}\n" in rendered  # names no PDF
     assert staged.read_bytes() == original.read_bytes()  # the snapshot; the input stays
     other = _run(project, "inbox/f_attach.pdf")  # another PDF only: the scanned one is not advanced, its text recovery still listed
     attached, waiting = other.pdfs
@@ -658,7 +656,8 @@ def test_a_garbled_text_layer_waits_for_its_text_recovery_and_its_doi_is_never_r
     assert (result.outcome, result.reason) == ("pending", "OCR pending")
     staged = _candidate(project, "elsewhere/garbled.pdf") / "project" / "pdfs" / f"nd_intake_{result.sha256}.pdf"
     cache = project.parent / "cache"
-    assert f"python scripts/recover_texts.py --cache {cache / 'pages'} {staged}\n" in (project / "reports" / "import.md").read_text(encoding="utf-8")
+    rendered = (project / "reports" / "import.md").read_text(encoding="utf-8")
+    assert f"llm-literature-mapping review recover-texts --cache {cache / 'pages'} {staged}\n" in rendered
     assert f"{OPENALEX}/doi:10.1000/beta" not in spy.calls
 
 
@@ -1426,13 +1425,11 @@ def test_the_report_keeps_repeated_spaces_of_an_original_path(project: Path, pdf
     assert f"| `'{folder}/two\\x20\\x20spaces.pdf'` | pending |" in report.path.read_text(encoding="utf-8")
 
 
-def test_the_script_reports_a_pdf_that_pdfium_cannot_read_with_its_path(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_the_script_reports_a_pdf_that_pdfium_cannot_read_with_its_path(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = project.parent / "elsewhere" / "broken.pdf"
     broken.write_bytes(b"%PDF-1.4\nnot a document\n")
-    monkeypatch.setattr(sys, "argv", ["import_pdfs.py", "--project", str(project), "--cache", str(project.parent / "cache"), str(broken)])
-    runpy.run_path(str(SCRIPT), run_name="__main__")  # status 0: the PDF waits and the import goes on, before any request
+    argv = ["import", "--project", str(project), "--cache", str(project.parent / "cache"), str(broken)]
+    assert cli.main(argv) == 0  # status 0: the PDF waits and the import goes on, before any request
     assert capsys.readouterr().out.splitlines()[0] == "pending: 1"
     assert f"| `'{broken}'` | pending |  |  | PDF {broken} cannot be read: " in (project / "reports" / "import.md").read_text(encoding="utf-8")
     assert not _candidate(project, "elsewhere/broken.pdf").exists()  # never staged
@@ -1464,9 +1461,9 @@ def test_the_script_without_a_path_reports_a_held_project_lock_in_one_line(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv(http.KEY_VARIABLE, "test-key")  # no key warning on stderr
-    monkeypatch.setattr(sys, "argv", ["import_pdfs.py", "--project", str(project), "--cache", str(project.parent / "cache")])  # a retry
+    argv = ["import", "--project", str(project), "--cache", str(project.parent / "cache")]  # a retry
     with held(project / ".review.lock"), pytest.raises(SystemExit) as caught:  # a RuntimeError would reach the interpreter as a traceback
-        runpy.run_path(str(SCRIPT), run_name="__main__")
+        cli.main(argv)
     lines = capsys.readouterr().err.splitlines()
     assert caught.value.code == 1
     assert len(lines) == 1

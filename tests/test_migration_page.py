@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from src.migration import migration_page
+from llm_literature_mapping.migration import migration_page
 
 _DATASET = '<script id="dataset" type="application/json">\n{"papers": [{"id": "P1", "cite": "Alpha (2020)"}]}\n</script>'
 _SWAPPED = "<script type='application/json' id=dataset>{\"papers\": []}</script>"  # other attribute order and quoting

@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from src.common import common_locks as locks
+from llm_literature_mapping.common import common_locks as locks
 
 _HOLD = (
     "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); "
@@ -114,7 +114,7 @@ def test_hold_project_refuses_a_crash_marker_of_any_kind_and_releases_the_lock(t
     marker = tmp_path / f"{locks.PENDING}run1"
     {"file": marker.touch, "folder": marker.mkdir, "link": lambda: marker.symlink_to(tmp_path / "missing")}[kind]()
     (tmp_path / f"{locks.PENDING}run0").touch()
-    with pytest.raises(locks.LockError, match=r"run0, \.review\.pending\.run1.*run_review\.py recover"), locks.hold_project(tmp_path, "a test"):
+    with pytest.raises(locks.LockError, match=r"run0, \.review\.pending\.run1.*review recover"), locks.hold_project(tmp_path, "a test"):
         pytest.fail("the guard must refuse before the block")
     assert _lockable(tmp_path / locks.PROJECT_LOCK)
     (tmp_path / f"{locks.PENDING}run0").unlink()

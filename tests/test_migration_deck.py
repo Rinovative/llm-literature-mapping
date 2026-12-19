@@ -24,7 +24,7 @@ from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.shapes.shapetree import GroupShapes, SlideShapes
 from pptx.util import Cm
 
-from src.migration import migration_deck
+from llm_literature_mapping.migration import migration_deck
 
 _COLUMNS = ("Alpha", "Beta Gamma", ("Delta", "Epsilon"))
 _DASH = "\N{EN DASH}"

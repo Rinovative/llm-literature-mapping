@@ -73,16 +73,16 @@ from test_review_gate import OTHER, PREPRINT, PUBLISHED, correct
 from test_review_manifest import ALPHA, BETA, BINDING, GAMMA, GRAPH, KAPPA, MU, UNVERIFIED
 from test_review_stages import ADDITION, CONTACT, MODELS, PDF_TAMPERS, SEARCH, _write_project
 
-from src.common import common_files, common_locks
-from src.evidence import evidence_ocr as ocr
-from src.evidence import evidence_text as text
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.review import review_apply, review_gate
-from src.review import review_manifest as manifest
-from src.review import review_model as model
-from src.review import review_stages as stages
+from llm_literature_mapping.common import common_files, common_locks
+from llm_literature_mapping.evidence import evidence_ocr as ocr
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_apply, review_gate
+from llm_literature_mapping.review import review_manifest as manifest
+from llm_literature_mapping.review import review_model as model
+from llm_literature_mapping.review import review_stages as stages
 
 RUN = "run-1"
 SLOTS = [{"item": slot, "action": "keep"} for slot in manifest.SLOTS]

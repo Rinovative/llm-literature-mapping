@@ -39,13 +39,13 @@ from typing import Any
 
 import pytest
 
-from src.migration import migration_records as records
-from src.migration import migration_rules
-from src.outputs import outputs_legacy_dataset as dataset
-from src.outputs import outputs_legacy_roundtrip as roundtrip
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.migration import migration_records as records
+from llm_literature_mapping.migration import migration_rules
+from llm_literature_mapping.outputs import outputs_legacy_dataset as dataset
+from llm_literature_mapping.outputs import outputs_legacy_roundtrip as roundtrip
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 _KEY = "2020_Alpha_First"
 _LINK_A, _LINK_B = {"label": "A", "url": "https://a.example"}, {"label": "B", "url": "https://b.example"}

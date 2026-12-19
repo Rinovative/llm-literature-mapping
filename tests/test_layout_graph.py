@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from src import layout
+from llm_literature_mapping import layout
 
 _DELETE = object()
 

@@ -18,7 +18,7 @@ from collections.abc import Mapping
 
 import pytest
 
-from src.project import project_keys as keys
+from llm_literature_mapping.project import project_keys as keys
 
 _LONG = "Alpha" * 8  # 40 characters, a significant word
 _DOTLESS_I = "\N{LATIN SMALL LETTER DOTLESS I}"

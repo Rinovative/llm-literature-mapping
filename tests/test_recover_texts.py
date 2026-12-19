@@ -1,7 +1,9 @@
 """Tests of the recovery script: the refusal outside a Slurm job step, its force flag and the lock's removal when Slurm stops the job.
 
 Responsibilities:
-  - Check that the script exits with status 2 and writes nothing without `SLURMD_NODENAME`
+  - Check that the script exits with status 2 and writes nothing without `SLURMD_NODENAME`, and that it parses its
+    arguments first: outside a Slurm job step `--help` exits with status 0 and a missing argument with argparse's
+    error (status 2), not with the placement refusal
   - Check that the recovery is forced only under `--force`
   - Check that SIGTERM while the engine runs ends the script with status 143, removes the per-PDF lock and leaves the
     cache entry unchanged
@@ -25,15 +27,15 @@ from pathlib import Path
 import pypdfium2 as pdfium
 import pytest
 
-from src.evidence import evidence_text as text
+from llm_literature_mapping.evidence import evidence_text as text
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "recover_texts.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "ice" / "recover_texts.py"
 
 # Runs the script with the arguments argv[2:] under an engine that marks the file argv[1] and then never returns
 _SCRIPT_UNDER_BLOCKING_ENGINE = """
 import runpy, sys, time
 from pathlib import Path
-from src.evidence import evidence_ocr
+from llm_literature_mapping.evidence import evidence_ocr
 started = Path(sys.argv[1])
 def build(threads):
     def recognise(image):
@@ -85,6 +87,21 @@ def test_the_script_passes_force_only_for_its_flag(
     with pytest.raises(SystemExit) as stopped:
         runpy.run_path(str(SCRIPT), run_name="__main__")
     assert (stopped.value.code, seen, capsys.readouterr().out) == (0, [force], f"{blank_pdf}: done True\n")
+
+
+@pytest.mark.parametrize(("argv", "code", "shown"), [(["--help"], 0, "usage: recover_texts.py"), ([], 2, "the following arguments are required")])
+def test_the_script_parses_its_arguments_before_the_placement_check(
+    argv: list[str], code: int, shown: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.delenv("SLURMD_NODENAME", raising=False)  # outside Slurm
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), *argv])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    captured = capsys.readouterr()
+    assert stopped.value.code == code
+    assert shown in captured.out + captured.err
+    assert "inside a Slurm job step on a compute node" not in captured.err
 
 
 def test_sigterm_removes_the_lock_and_leaves_the_entry(blank_pdf: Path, tmp_path: Path) -> None:

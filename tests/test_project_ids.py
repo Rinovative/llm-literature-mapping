@@ -13,7 +13,7 @@ This module does NOT:
 
 import pytest
 
-from src.project import project_ids as ids
+from llm_literature_mapping.project import project_ids as ids
 
 
 def test_taken_ids_keep_the_ids_of_removed_items_that_a_check_or_audit_path_selects() -> None:

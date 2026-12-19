@@ -35,11 +35,11 @@ from typing import Any
 import pytest
 import yaml
 
-from src.migration import migration_merge as merge
-from src.migration import migration_run as run
-from src.project import project_store as store
+from llm_literature_mapping.migration import migration_merge as merge
+from llm_literature_mapping.migration import migration_run as run
+from llm_literature_mapping.project import project_store as store
 
-_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate_legacy_project.py"
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migration" / "migrate_legacy_project.py"
 _SETTINGS = {
     "schema_version": 2,
     "name": "synthetic",

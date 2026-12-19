@@ -27,7 +27,7 @@ This module does NOT:
 
 import pytest
 
-from src.sources import sources_typography as typography
+from llm_literature_mapping.sources import sources_typography as typography
 
 EN_DASH = "\N{EN DASH}"
 CASES = [

@@ -18,7 +18,7 @@ import pytest
 from openpyxl import Workbook
 from openpyxl.worksheet.hyperlink import Hyperlink
 
-from src.migration import migration_workbook
+from llm_literature_mapping.migration import migration_workbook
 
 _HEADER = ("Alpha", "Beta", "Gamma")
 _TARGET = "Folder/Alpha%20Beta.pdf"

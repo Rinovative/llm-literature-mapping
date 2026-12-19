@@ -21,8 +21,8 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from src.project import project_store as store
-from src.review import review_model as model
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_model as model
 
 QUOTE = {"page": 1, "place": "Abstract", "quote": "The model conserves the total mass of all particles exactly."}
 

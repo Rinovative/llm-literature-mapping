@@ -38,7 +38,7 @@ from typing import Any
 
 import pytest
 
-from src.outputs import outputs_legacy_lanes as module
+from llm_literature_mapping.outputs import outputs_legacy_lanes as module
 
 _NODE = Path("/usr/bin/node")
 _NS = "{http://www.w3.org/2000/svg}"

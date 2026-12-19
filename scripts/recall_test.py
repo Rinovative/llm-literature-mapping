@@ -7,11 +7,11 @@ Responsibilities:
     `recall.yaml` and `recall.md` as new files into the output folder (created when missing) and print the verdict line
 
 Design principles:
-  - Thin orchestration: the reference, the matching, the counts and the report text live in `src.sources.recall`
+  - Thin orchestration: the reference, the matching, the counts and the report text live in `llm_literature_mapping.sources.recall`
   - A refused input, an output inside the `--project` folder (both resolved) or an existing output entry, a dangling
     link included, and a held project lock or pending review apply exit with status 1 and the error on stderr before
     anything is written; a failed recall is a result (status 0, the verdict printed)
-  - `score` reads the search project under its lock (`src.sources.recall`, on a local file system), so it runs on the
+  - `score` reads the search project under its lock (`llm_literature_mapping.sources.recall`, on a local file system), so it runs on the
     login node; it writes nothing into the project it reads but the project's permanent lock file, which the search
     created already
 
@@ -35,7 +35,7 @@ from pathlib import Path
 
 import yaml
 
-from src import common, project, sources
+from llm_literature_mapping import common, project, sources
 
 
 def _arguments() -> argparse.Namespace:

@@ -22,11 +22,11 @@ from typing import Any
 
 import pytest
 
-from src.migration import migration_records as records
-from src.migration.migration_page import LegacyPage
-from src.project import project_keys as keys
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.migration import migration_records as records
+from llm_literature_mapping.migration.migration_page import LegacyPage
+from llm_literature_mapping.project import project_keys as keys
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 _COLUMNS = {"Masse": "mass", "Energie": "energy"}
 

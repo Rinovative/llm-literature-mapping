@@ -52,18 +52,18 @@ from test_review_apply import _crash
 from test_review_manifest import BETA, BINDING, GAMMA, PAGES, PROJECT, SHA, texts
 from test_review_stages import CONTACT, WORKER, _cache, _write_project
 
-from src.evidence import evidence_text as text
-from src.extraction import extraction_inputs as inputs
-from src.outputs import outputs_checks as output_checks
-from src.outputs import outputs_legacy_dataset as legacy_dataset
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.project import project_vocabulary as vocabulary
-from src.review import review_apply, review_gate
-from src.review import review_manifest as manifest
-from src.review import review_model as model
-from src.review import review_stages as stages
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.extraction import extraction_inputs as inputs
+from llm_literature_mapping.outputs import outputs_checks as output_checks
+from llm_literature_mapping.outputs import outputs_legacy_dataset as legacy_dataset
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.project import project_vocabulary as vocabulary
+from llm_literature_mapping.review import review_apply, review_gate
+from llm_literature_mapping.review import review_manifest as manifest
+from llm_literature_mapping.review import review_model as model
+from llm_literature_mapping.review import review_stages as stages
 
 ITEM = manifest.CLASSIFICATION
 MODELS = {role: model.ModelConfig(model=f"{role}-model", effort="high") for role in ("worker", "checker", "arbiter")}

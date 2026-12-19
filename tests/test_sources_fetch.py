@@ -17,8 +17,9 @@ Responsibilities:
     with its reason; the right title fetched) and the publication (file name and receipt with the sha256, a crash between
     file and receipt recovered by a rerun that keeps the file, another file of that name refused, an invalid receipt and
     an output folder that is a symbolic link or a file refused before any request)
-  - Check the report (manual line with the doi.org link and the inbox, retryable mark, import command with the fetched
-    paths) and the script's exit codes (refusal 1, three 503 answers 0 with the retryable mark)
+  - Check the report (manual line with the doi.org link and the inbox, retryable mark with a `fetch` command that
+    parses, also for a project path that needs quoting, import command with the fetched paths) and the script's exit
+    codes (refusal 1, three 503 answers 0 with the retryable mark)
 
 Design principles:
   - The network is a fake transport keyed by URL that fails the test on any other URL; time is a fake clock whose
@@ -33,8 +34,7 @@ import email.utils
 import hashlib
 import http.client
 import itertools
-import runpy
-import sys
+import shlex
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -42,13 +42,13 @@ from typing import Any
 import pytest
 import yaml
 
-from src import common
-from src.project import project_candidates as candidates
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.sources import sources_fetch as fetch
+from llm_literature_mapping import cli, common
+from llm_literature_mapping.cli import cli_main
+from llm_literature_mapping.project import project_candidates as candidates
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.sources import sources_fetch as fetch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "fetch_pdfs.py"
 TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")
 SETTINGS: dict[str, Any] = {
     "schema_version": 2,
@@ -585,7 +585,7 @@ def test_the_report_lists_the_import_command_and_the_manual_lines(project: Path)
     text = (project / "reports" / "fetch.md").read_text(encoding="utf-8")
     assert report.path == project / "reports" / "fetch.md"
     assert f"fetched/{name_of('W1')}" in text
-    assert f"python scripts/import_pdfs.py --project {project} --cache <cache> {project / 'fetched' / name_of('W1')}" in text
+    assert f"llm-literature-mapping import --project {project} --cache <cache> {project / 'fetched' / name_of('W1')}" in text
     (manual_doi,) = [line for line in text.splitlines() if "W2" in line]
     assert "https://doi.org/10.1000/manual" in manual_doi
     assert "keine Open-Access-PDF-Adresse" in manual_doi
@@ -596,17 +596,26 @@ def test_the_report_lists_the_import_command_and_the_manual_lines(project: Path)
     assert f"{project / 'inbox'}" in text
 
 
+def test_the_retry_hint_is_a_fetch_command_for_the_project(tmp_path: Path) -> None:
+    project = make_project(tmp_path / "my project")  # a folder name the command must quote
+    add_candidate(project, "W1", [location("https://a.org/1.pdf")])
+    loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [status(500)] * 3})
+    fetch.run_fetch(project, loader)
+    (line,) = [line for line in (project / "reports" / "fetch.md").read_text(encoding="utf-8").splitlines() if line.startswith("- W1 ")]
+    program, *argv = shlex.split(line.split("erneut versuchbar: `")[1].split("`")[0])
+    args = cli_main.build_parser().parse_args(argv)
+    assert (program, args.command, args.project) == ("llm-literature-mapping", "fetch", project)
+
+
 def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["fetch_pdfs.py", "--project", str(project.parent / "missing")])
     with pytest.raises(SystemExit) as raised:
-        runpy.run_path(str(SCRIPT), run_name="__main__")
+        cli.main(["fetch", "--project", str(project.parent / "missing")])
     assert raised.value.code == 1
     assert "fetch failed" in capsys.readouterr().err
-    monkeypatch.setattr(sys, "argv", ["fetch_pdfs.py", "--project", str(project)])
     with common.locks.hold(project / common.locks.PROJECT_LOCK, "test"), pytest.raises(SystemExit) as held:
-        runpy.run_path(str(SCRIPT), run_name="__main__")
+        cli.main(["fetch", "--project", str(project)])
     assert held.value.code == 1
     assert "is held" in capsys.readouterr().err
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
@@ -614,7 +623,7 @@ def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
     net = Net(clock, {"https://a.org/1.pdf": [status(503)] * 3})
     original = fetch.Downloader
     monkeypatch.setattr(fetch, "Downloader", lambda: original(transport=net, sleep=clock.sleep, clock=clock.time))
-    runpy.run_path(str(SCRIPT), run_name="__main__")  # returns without SystemExit: exit status 0
+    assert cli.main(["fetch", "--project", str(project)]) == 0
     out = capsys.readouterr().out
     assert "retryable: 1" in out
     assert str(project / "reports" / "fetch.md") in out

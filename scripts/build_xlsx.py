@@ -1,12 +1,12 @@
 """Build the workbook of a literature project folder.
 
 Responsibilities:
-  - Call `build_xlsx` of `src.outputs.outputs_xlsx` for one project folder, its page-text cache and a new output path
+  - Call `build_xlsx` of `llm_literature_mapping.outputs.outputs_xlsx` for one project folder, its page-text cache and a new output path
   - Print the rows per sheet, each work whose bibliography or classification is not checked with the reason, and the
     number of marked (not checked) cells
 
 Design principles:
-  - Thin orchestration: the sheets and their marking live in `src.outputs`; the file is published atomically and never replaces one
+  - Thin orchestration: the sheets and their marking live in `llm_literature_mapping.outputs`; the file is published atomically and never replaces one
 
 This module does NOT:
   - Change the project, create the output or cache folder or choose the output path
@@ -21,7 +21,7 @@ Notes:
 import argparse
 from pathlib import Path
 
-from src import outputs
+from llm_literature_mapping import outputs
 
 
 def _arguments() -> argparse.Namespace:

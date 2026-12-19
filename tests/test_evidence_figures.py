@@ -31,9 +31,9 @@ import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no
 import pytest
 from PIL import Image, features
 
-from src.evidence import evidence_figures as figures
-from src.evidence import evidence_ocr as ocr
-from src.evidence import evidence_text as text
+from llm_literature_mapping.evidence import evidence_figures as figures
+from llm_literature_mapping.evidence import evidence_ocr as ocr
+from llm_literature_mapping.evidence import evidence_text as text
 
 type _Run = tuple[str, float, float, float, str]  # font (F1 Helvetica, F2 Helvetica-Bold), size, x, y, text
 type _Page = tuple[list[_Run], str]  # the page's text runs and its other content (paths, the image)

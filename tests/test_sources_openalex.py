@@ -28,8 +28,8 @@ from typing import Any, NoReturn
 
 import pytest
 
-from src.sources import sources_http as http
-from src.sources import sources_openalex as openalex
+from llm_literature_mapping.sources import sources_http as http
+from llm_literature_mapping.sources import sources_openalex as openalex
 
 KEY = "Secret-Key-42"
 DOI_URL = "https://api.openalex.org/works/doi:10.1000/alpha"

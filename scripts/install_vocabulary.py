@@ -5,7 +5,7 @@ Responsibilities:
     entries of each vocabulary
 
 Design principles:
-  - Thin orchestration: reading, merging, validation, the lock and the writes live in `src.project`
+  - Thin orchestration: reading, merging, validation, the lock and the writes live in `llm_literature_mapping.project`
   - A refused input exits with status 1 and the error on stderr; nothing is written then
 
 This module does NOT:
@@ -22,7 +22,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from src import common, project
+from llm_literature_mapping import common, project
 
 
 def _arguments() -> argparse.Namespace:

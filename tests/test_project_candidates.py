@@ -30,9 +30,9 @@ from typing import Any, NoReturn
 import pytest
 from pydantic import ValidationError
 
-from src.project import project_candidates as candidates
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.project import project_candidates as candidates
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 SETTINGS: dict[str, Any] = {
     "schema_version": 2,

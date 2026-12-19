@@ -50,13 +50,13 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 
-from src.migration import migration_merge as merge
-from src.migration import migration_records as records
-from src.migration import migration_rules as rules
-from src.migration.migration_deck import DeckEntry
-from src.migration.migration_workbook import SheetCell, SheetRow
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.migration import migration_merge as merge
+from llm_literature_mapping.migration import migration_records as records
+from llm_literature_mapping.migration import migration_rules as rules
+from llm_literature_mapping.migration.migration_deck import DeckEntry
+from llm_literature_mapping.migration.migration_workbook import SheetCell, SheetRow
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 if TYPE_CHECKING:
     from pydantic import JsonValue

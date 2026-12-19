@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from src import layout
+from llm_literature_mapping import layout
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "layout"
 _SCREEN_ASPECT = 2.6

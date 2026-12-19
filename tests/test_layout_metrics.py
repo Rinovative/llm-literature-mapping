@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
-from src import layout
+from llm_literature_mapping import layout
 
 _Node = tuple[str, float, float]  # id, x, y
 

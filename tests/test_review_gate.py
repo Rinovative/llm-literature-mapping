@@ -154,14 +154,14 @@ from typing import Any
 import pytest
 from test_review_manifest import ALPHA, BETA, BINDING, EPSILON, GAMMA, GRAPH, KAPPA, MU, PAGES, PROJECT, SHA, UNVERIFIED, texts
 
-from src.evidence import evidence_layout as layout
-from src.evidence import evidence_text as text
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.review import review_gate as gate
-from src.review import review_manifest as manifest
-from src.review import review_model as model
+from llm_literature_mapping.evidence import evidence_layout as layout
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_gate as gate
+from llm_literature_mapping.review import review_manifest as manifest
+from llm_literature_mapping.review import review_model as model
 
 MASS = {"page": 1, "place": "Abstract", "quote": "The model conserves the total mass of all particles exactly."}
 UPDATE = {"page": 2, "place": "Section 2", "quote": "Momentum is conserved by the pairwise update in each step."}

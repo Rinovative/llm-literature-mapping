@@ -43,13 +43,13 @@ from typing import Any, Literal
 import pytest
 import yaml
 
-from src import common
-from src.project import project_candidates as candidates
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.sources import sources_http as http
-from src.sources import sources_recall as recall
-from src.sources import sources_search as search
+from llm_literature_mapping import common
+from llm_literature_mapping.project import project_candidates as candidates
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.sources import sources_http as http
+from llm_literature_mapping.sources import sources_recall as recall
+from llm_literature_mapping.sources import sources_search as search
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "recall_test.py"
 TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")

@@ -37,12 +37,12 @@ from typing import Any
 
 import pytest
 
-from src.evidence import evidence_text as text
-from src.project import project_candidates as candidates
-from src.project import project_checks as checks
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.review import review_manifest as manifest
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_candidates as candidates
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_manifest as manifest
 
 ALPHA, BETA, GAMMA = "2020_Alpha_Network", "2021_Beta_Contact", "2019_Gamma_Flow"
 DELTA, EPSILON, ZETA, ETA = "2018_Delta_Rig", "2017_Epsilon_Text", "2016_Zeta_Scan", "2015_Eta_Survey"

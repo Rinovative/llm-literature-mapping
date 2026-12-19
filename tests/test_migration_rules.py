@@ -27,15 +27,15 @@ import pytest
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 
-from src.evidence import evidence_text as text
-from src.migration import migration_merge as merge
-from src.migration import migration_records as records
-from src.migration import migration_rules as rules
-from src.migration.migration_deck import DeckEntry
-from src.migration.migration_workbook import SheetCell, SheetRow
-from src.project import project_schema as schema
-from src.project import project_store as store
-from src.review import review_manifest as manifest
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.migration import migration_merge as merge
+from llm_literature_mapping.migration import migration_records as records
+from llm_literature_mapping.migration import migration_rules as rules
+from llm_literature_mapping.migration.migration_deck import DeckEntry
+from llm_literature_mapping.migration.migration_workbook import SheetCell, SheetRow
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.review import review_manifest as manifest
 
 A, B, C = "2020_Alpha_Network", "2021_Beta_Model", "2020a_Alpha_Other"
 SHA = {A: "a" * 64, B: "b" * 64, C: "c" * 64}  # the sha256 of each work's filed PDF

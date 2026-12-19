@@ -33,9 +33,10 @@ from typing import Any
 
 import pytest
 
-from src.outputs import outputs_legacy_architecture as module
+from llm_literature_mapping.outputs import outputs_legacy_architecture as module
 
 _NODE = Path("/usr/bin/node")
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migration" / "revise_legacy_graph.py"
 # The legacy engine's anchor texts, pinned here independently of the module's constants.
 _ASSET_ANCHOR = "initArchStageControls();\nfor(const button of document.querySelectorAll('[data-map-layout]'))"
 _PARTS_ANCHOR = "const architectureParts="
@@ -245,7 +246,7 @@ def test_manual_figure_replaces_the_modules_drawing() -> None:
 
 def _script() -> ModuleType:
     """Load the revision script as a module."""
-    spec = importlib.util.spec_from_file_location("revise_legacy_graph", Path(__file__).resolve().parents[1] / "scripts" / "revise_legacy_graph.py")
+    spec = importlib.util.spec_from_file_location("revise_legacy_graph", _SCRIPT)
     assert spec is not None
     assert spec.loader is not None
     script = importlib.util.module_from_spec(spec)

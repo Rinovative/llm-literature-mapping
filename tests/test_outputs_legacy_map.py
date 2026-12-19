@@ -28,8 +28,8 @@ from typing import Any
 
 import pytest
 
-from src.outputs import legacy_map
-from src.outputs import outputs_legacy_map as module
+from llm_literature_mapping.outputs import legacy_map
+from llm_literature_mapping.outputs import outputs_legacy_map as module
 
 _NODE = Path("/usr/bin/node")
 # The legacy engine's anchor texts, pinned here independently of the module's constants.

@@ -24,11 +24,11 @@ from typing import Any
 
 import pytest
 
-from src.outputs import outputs_graph_data as graph_data
-from src.project import project_checks as checks
-from src.project import project_keys as keys
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.outputs import outputs_graph_data as graph_data
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_keys as keys
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Net", "2021_Beta_Model", "2022_Gamma_Case", "nd_Delta_Isolated"
 GHOST = "2099_Ghost_Work"

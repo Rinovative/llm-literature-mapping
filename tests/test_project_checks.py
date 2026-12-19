@@ -32,9 +32,9 @@ from typing import Any
 
 import pytest
 
-from src.evidence import evidence_text as text
-from src.project import project_checks as checks
-from src.project import project_schema as schema
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_schema as schema
 
 BINDING = schema.EvidenceBinding(pdf_sha256="a" * 64, pages_sha256="b" * 64, extractor="text-range/1 pypdfium2/1")
 PDF = "2020_Alpha_Network.pdf"  # the declared PDF of `_work()`, which the locators of its bibliography cite

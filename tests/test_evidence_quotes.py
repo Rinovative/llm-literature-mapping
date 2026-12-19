@@ -24,7 +24,7 @@ This module does NOT:
 
 import pytest
 
-from src.evidence import evidence_quotes as quotes
+from llm_literature_mapping.evidence import evidence_quotes as quotes
 
 PAGES = (
     "Neural operators map between function spaces and the solver learns the solution map",

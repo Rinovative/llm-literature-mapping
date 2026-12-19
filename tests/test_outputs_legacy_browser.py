@@ -34,8 +34,8 @@ from typing import Any
 
 import pytest
 
-from src import layout
-from src.outputs import legacy_browser, legacy_map
+from llm_literature_mapping import layout
+from llm_literature_mapping.outputs import legacy_browser, legacy_map
 
 _PLAYWRIGHT_BROWSERS = Path(__file__).resolve().parents[2] / "runtime" / "playwright"
 _WEIGHTS = {"task": 3}

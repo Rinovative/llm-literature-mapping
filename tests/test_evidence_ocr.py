@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from src.evidence import evidence_ocr as ocr
+from llm_literature_mapping.evidence import evidence_ocr as ocr
 
 SENTENCE = "Molecular dynamics of liquid argon"
 

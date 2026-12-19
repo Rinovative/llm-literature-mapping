@@ -17,11 +17,11 @@ This module does NOT:
 from dataclasses import replace
 from types import MappingProxyType
 
-from src.migration import migration_records as records
-from src.migration import migration_report as report
-from src.migration import migration_rules as rules
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping.migration import migration_records as records
+from llm_literature_mapping.migration import migration_report as report
+from llm_literature_mapping.migration import migration_rules as rules
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 
 def _alternative(field: str, value: object) -> schema.Alternative:

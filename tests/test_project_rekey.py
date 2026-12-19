@@ -49,12 +49,12 @@ import pytest
 from pydantic import BaseModel
 from test_outputs_xlsx import _pdf
 
-from src import common
-from src.evidence import evidence_text as text
-from src.project import project_checks as checks
-from src.project import project_rekey as rekey
-from src.project import project_schema as schema
-from src.project import project_store as store
+from llm_literature_mapping import common
+from llm_literature_mapping.evidence import evidence_text as text
+from llm_literature_mapping.project import project_checks as checks
+from llm_literature_mapping.project import project_rekey as rekey
+from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_store as store
 
 OLD, NEW = "2019_Smith_Alpha_network", "2020_Smith_Alpha_network"  # the checked data says 2020, the key 2019
 OLD_PDF, NEW_PDF = f"{OLD}_for_flows.pdf", f"{NEW}_for_flows.pdf"
