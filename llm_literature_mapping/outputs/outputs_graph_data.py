@@ -1,4 +1,4 @@
-"""Projection of a loaded project onto the graph and details model of the literature-network page (docs/PLAN.md sections 4.6, 4.7).
+"""Projection of a loaded project onto the graph and details model of the literature-network page (REFERENCE.md sections 7, 8).
 
 Responsibilities:
   - Project the shown works only (`outputs_checks.shown_project`): an excluded work has no node, relation or edge

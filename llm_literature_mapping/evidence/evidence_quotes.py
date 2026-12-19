@@ -1,4 +1,4 @@
-"""Verification of a quote against the page texts of a PDF (docs/PLAN.md section 4.5).
+"""Verification of a quote against the page texts of a PDF (REFERENCE.md section 6).
 
 Responsibilities:
   - Normalize text for comparison (Unicode NFC, ligatures, typographic quotes, dashes, soft hyphens, whitespace)

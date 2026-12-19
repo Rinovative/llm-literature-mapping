@@ -1,4 +1,4 @@
-"""Check report of a build: the short Markdown file the owner reads to spot-check the outputs (docs/PLAN.md D2).
+"""Check report of a build: the short Markdown file the owner reads to spot-check the outputs (REFERENCE.md D2).
 
 Responsibilities:
   - Render `reports/build-<stamp>.md` of a loaded project in its language (`render_report`): every count `status`

@@ -1,4 +1,4 @@
-"""Self-contained offline literature-network page of a projection and its overview geometry (docs/PLAN.md sections 4.6, 4.7).
+"""Self-contained offline literature-network page of a projection and its overview geometry (REFERENCE.md sections 7, 8).
 
 Responsibilities:
   - Fill the owned template with the owned CSS and renderer JS beside this module, which carry the interface of the page

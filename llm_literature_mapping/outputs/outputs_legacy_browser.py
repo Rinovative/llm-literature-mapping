@@ -23,7 +23,7 @@ This module does NOT:
   - Write the layout input or the report, choose paths, or judge the layout or the page's content
 
 Notes:
-  Edge-type weights are the plan's defaults (docs/PLAN.md section 4.4); hierarchy nodes are the node kinds
+  Edge-type weights are the project's defaults (REFERENCE.md section 5); hierarchy nodes are the node kinds
   topic, methodGroup and approach. A run of `check_page` is ok when it has no error and no failed selection
   and every stage has a preset match and no horizontal overflow. Its errors are the page errors and the
   check's own: a compact view that does not switch on, an architecture tab without an enabled stage option,

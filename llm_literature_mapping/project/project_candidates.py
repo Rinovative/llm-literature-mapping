@@ -1,4 +1,4 @@
-"""The candidate ledger of a literature project: works a search found, with their provenance, and the owner's exclusions (docs/PLAN.md 4.2, 4.4).
+"""The candidate ledger of a literature project: works a search found, with their provenance, and the owner's exclusions (REFERENCE.md sections 3, 5).
 
 Responsibilities:
   - Load and validate `<project>/candidates/` (`load`): one `<id>.yaml` per candidate and the owner's `exclusions.yaml`,

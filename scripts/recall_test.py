@@ -19,7 +19,7 @@ Design principles:
     created already
 
 This module does NOT:
-  - Run the search, query an API or set up the isolated search project (docs/PLAN.md section 4.10 names the procedure)
+  - Run the search, query an API or set up the isolated search project (REFERENCE.md section 9 names the procedure)
 
 Notes:
   Usage (from the checkout):

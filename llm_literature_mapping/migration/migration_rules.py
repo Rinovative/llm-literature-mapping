@@ -1,4 +1,4 @@
-"""Fixed migration rules for the readings no PDF review decides (docs/PLAN.md section 4.8).
+"""Fixed migration rules for the readings no PDF review decides (REFERENCE.md section 10).
 
 Responsibilities:
   - Resolve on every work and resource of a migrated project the alternatives that a rule of the closed list (module

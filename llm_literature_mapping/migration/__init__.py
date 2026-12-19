@@ -1,5 +1,5 @@
 """
-Migration of a legacy literature project into the project data model (docs/PLAN.md section 4.8).
+Migration of a legacy literature project into the project data model (REFERENCE.md section 10).
 
 Provides:
 - page: `read_legacy_page`, the dataset and script constants of a legacy graph page

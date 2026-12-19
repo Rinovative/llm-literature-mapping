@@ -1,4 +1,4 @@
-"""Loading, cross-file validation and writing of a literature project folder (docs/PLAN.md sections 4.2 and 4.4).
+"""Loading, cross-file validation and writing of a literature project folder (REFERENCE.md sections 3 and 5).
 
 Responsibilities:
   - Read `project.yaml`, the seven taxonomy files, the two optional classification vocabularies (`areas.yaml`,

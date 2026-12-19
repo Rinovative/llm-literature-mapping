@@ -1,4 +1,4 @@
-"""Projection of a migrated project onto the data payloads of its revised legacy graph page (docs/PLAN.md section 4.6).
+"""Projection of a migrated project onto the data payloads of its revised legacy graph page (REFERENCE.md section 10).
 
 Responsibilities:
   - Build the page's `dataset` object, the semantic parts of `clusterAtlas` (`of`, `also`, group `key`, `label`, `short`,

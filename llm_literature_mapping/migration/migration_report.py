@@ -1,4 +1,4 @@
-"""Contradiction report of a migrated legacy project (docs/PLAN.md section 4.8).
+"""Contradiction report of a migrated legacy project (REFERENCE.md section 10).
 
 Responsibilities:
   - Count the migrated works, implementations, relations, resources, alternatives and issues

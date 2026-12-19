@@ -1,5 +1,5 @@
 """
-Bibliographic sources of a literature project: OpenAlex and Crossref lookups, search, fetch and import of PDFs (docs/PLAN.md section 4.3).
+Bibliographic sources of a literature project: OpenAlex and Crossref lookups, search, fetch and import of PDFs (REFERENCE.md section 4).
 
 Provides:
 - http: cached, paced JSON GET client of `api.openalex.org` and `api.crossref.org` (`JsonClient`, `fetch`, `request_url`,

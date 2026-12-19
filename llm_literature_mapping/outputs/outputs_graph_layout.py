@@ -1,4 +1,4 @@
-"""Overview geometry of the literature-network page, computed at build time (docs/PLAN.md section 4.7).
+"""Overview geometry of the literature-network page, computed at build time (REFERENCE.md section 8).
 
 Responsibilities:
   - Turn the projection of a project into the layout input (`get_layout_graph`): disc radii by node kind, label boxes

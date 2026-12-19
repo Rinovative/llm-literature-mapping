@@ -1,4 +1,4 @@
-"""Fetch of open-access PDFs for the named candidates and works, checked and published for the import (docs/PLAN.md 4.3).
+"""Fetch of open-access PDFs for the named candidates and works, checked and published for the import (REFERENCE.md section 4).
 
 Responsibilities:
   - Choose the candidates to fetch (`targets`): the named ones, given by candidate id or by work key (the candidate the

@@ -1,4 +1,4 @@
-"""Optional architecture extension of a project: `architecture.json`, its lane diagram and its figures (docs/PLAN.md 4.4, 4.6).
+"""Optional architecture extension of a project: `architecture.json`, its lane diagram and its figures (REFERENCE.md sections 5, 7).
 
 Responsibilities:
   - Declare the shape of `architecture.json` the page's architecture tab reads (`Architecture`): modules with names,

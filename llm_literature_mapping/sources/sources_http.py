@@ -1,4 +1,4 @@
-"""Cached JSON GET requests to the two bibliographic APIs, OpenAlex and Crossref (docs/PLAN.md section 6, Literature APIs).
+"""Cached JSON GET requests to the two bibliographic APIs, OpenAlex and Crossref.
 
 Responsibilities:
   - Fetch one JSON object per request URL from `api.openalex.org` or `api.crossref.org` over https with a generic user

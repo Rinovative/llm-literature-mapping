@@ -1,5 +1,5 @@
 """
-Deterministic map layout of a literature graph (docs/PLAN.md section 4.7).
+Deterministic map layout of a literature graph (REFERENCE.md section 8).
 
 Provides:
 - graph: validated input contract (`parse_graph`, `LayoutGraph`) and the quantities derived from it

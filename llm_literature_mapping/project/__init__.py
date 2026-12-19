@@ -1,5 +1,5 @@
 """
-Data model and store of a literature project (docs/PLAN.md sections 4.2 and 4.4).
+Data model and store of a literature project (REFERENCE.md sections 3 and 5).
 
 Provides:
 - architecture: the optional extension `architecture.json` with its lane diagram and figures (`Architecture`, `load`)

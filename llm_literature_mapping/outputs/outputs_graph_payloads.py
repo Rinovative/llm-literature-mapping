@@ -1,4 +1,4 @@
-"""Adapter from the projection and the overview geometry onto the payloads the literature-network renderer reads (docs/PLAN.md 4.6, 4.7).
+"""Adapter from the projection and the overview geometry onto the payloads the literature-network renderer reads (REFERENCE.md sections 7, 8).
 
 Responsibilities:
   - Map a projection (`outputs_graph_data`) and its overview geometry (`outputs_graph_layout`) onto the payload shapes of

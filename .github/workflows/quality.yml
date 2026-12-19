@@ -21,7 +21,7 @@ jobs:
           paths="$(git log --all -m --name-only --format= -z | tr '\0' '\n' | sort -u)"
           forbidden="$(grep -E -i '\.(pdf|xlsx|pptx|env)$|(^|/)\.env\.[^/]*$|(^|/)secrets/' <<< "${paths}" || [ "$?" -eq 1 ])"
           if [ -n "${forbidden}" ]; then
-            printf 'These paths must never be versioned (see docs/PLAN.md, D8):\n%s\n' "${forbidden}"
+            printf 'These paths must never be versioned (see .claude/skills/literature-mapping/REFERENCE.md, D8):\n%s\n' "${forbidden}"
             exit 1
           fi
 

@@ -1,4 +1,4 @@
-"""Workbook output of a literature project: overview, implementations and three views of the method tree (docs/PLAN.md section 4.6).
+"""Workbook output of a literature project: overview, implementations and three views of the method tree (REFERENCE.md section 7).
 
 Responsibilities:
   - Project the records of the shown works (`outputs_checks.shown_project`, no excluded work) onto six sheets:

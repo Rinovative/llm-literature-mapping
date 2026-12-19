@@ -1,4 +1,4 @@
-"""Recall of a search project against the works of a reference project, the D1 recall test (docs/PLAN.md 4.10).
+"""Recall of a search project against the works of a reference project, the D1 recall test (REFERENCE.md section 9).
 
 Responsibilities:
   - Export the reference of a project (`export_reference`): per work its key, tier, normalised DOI, OpenAlex id, title
@@ -27,7 +27,7 @@ Notes:
     matches.
   Pass rule:
     `required` is the smallest integer at least 9/10 of the core total (exact fraction, 162 for 179); the search passes
-    when the core works found reach it. The isolated search project (docs/PLAN.md 4.10) holds the search to score only.
+    when the core works found reach it. The isolated search project (REFERENCE.md section 9) holds the search to score only.
 
 """
 

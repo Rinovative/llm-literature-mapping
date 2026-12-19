@@ -1,4 +1,4 @@
-"""D7 acceptance tests of the map layout on both literature projects (docs/PLAN.md section 4.7 and D7).
+"""D7 acceptance tests of the map layout on both literature projects (REFERENCE.md section 8 and D7).
 
 Responsibilities:
   - Lay out the committed, anonymised graph fixtures of both projects (tests/fixtures/layout/project_a.json

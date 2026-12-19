@@ -1,4 +1,4 @@
-"""Mapping of a legacy graph page into the records of the project data model (docs/PLAN.md section 4.8).
+"""Mapping of a legacy graph page into the records of the project data model (REFERENCE.md section 10).
 
 Responsibilities:
   - Build the taxonomy, the works and the resources of one literature project from a parsed legacy page, with work

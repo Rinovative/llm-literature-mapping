@@ -1,4 +1,4 @@
-"""Migration of one legacy literature project into a new project folder (docs/PLAN.md section 4.8).
+"""Migration of one legacy literature project into a new project folder (REFERENCE.md section 10).
 
 Responsibilities:
   - Validate the migration config: settings, legacy page, PDF root, graph columns and the optional workbook (with its

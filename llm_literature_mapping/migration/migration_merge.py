@@ -1,4 +1,4 @@
-"""Merge of the legacy workbook, deck and product catalogue into a project migrated from its legacy page (docs/PLAN.md 4.8).
+"""Merge of the legacy workbook, deck and product catalogue into a project migrated from its legacy page (REFERENCE.md section 10).
 
 Responsibilities:
   - Join implementation-sheet rows to implementations by citation, title and name (or to a work's only implementation)

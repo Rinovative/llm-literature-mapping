@@ -1,4 +1,4 @@
-"""Citation labels, work keys and PDF names of a literature project (plan decision D6).
+"""Citation labels, work keys and PDF names of a literature project (REFERENCE.md D6).
 
 Responsibilities:
   - Format the citation label `F1 (Y)`, `F1, F2 (Y)` or `F1, F2 et al. (Y)` from author families and the year, the one

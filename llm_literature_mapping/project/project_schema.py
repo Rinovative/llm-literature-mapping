@@ -1,7 +1,7 @@
 """Records of a literature project: shared types, project settings, taxonomy files, works and resources.
 
 Responsibilities:
-  - Declare one frozen pydantic model per record of the project folder (docs/PLAN.md sections 4.2 and 4.4)
+  - Declare one frozen pydantic model per record of the project folder (REFERENCE.md sections 3 and 5)
   - Validate each record on its own: closed vocabularies, key, implementation-id, list-item-id and OpenAlex-id patterns,
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
     check's field path against its own record, unique item ids and check paths, a check on page images only at the
@@ -109,7 +109,7 @@ CONTRIBUTION_LABELS: Mapping[str, Mapping[Contribution, str]] = MappingProxyType
     },
 )
 
-# Edge-type weight that draws an edge of the role (docs/PLAN.md section 4.4).
+# Edge-type weight that draws an edge of the role (REFERENCE.md section 5).
 RELATION_WEIGHT_KEY: Mapping[RelationRole, WeightKey] = MappingProxyType(
     {"cites": "cites", "compares": "compares", "uses": "uses", "extends": "extends", "adopts": "extends", "uses_block": "block"},
 )
@@ -867,7 +867,7 @@ class WorkMatrix(_Record):
 
     `labels` holds, by column key, the label the source writes for this work, only where it names a specific form that
     differs from the column's label in `project.yaml` (an energy column written as "Innere Energie" or "Kontaktwärme").
-    `locators` holds, by column key, the PDF evidence of a cell (docs/PLAN.md section 4.4: a verified cell has a PDF
+    `locators` holds, by column key, the PDF evidence of a cell (REFERENCE.md section 5: a verified cell has a PDF
     locator); a cell without an entry has none yet. `supporting` holds, by column key of a held cell, further quotes.
     """
 

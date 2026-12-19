@@ -1,4 +1,4 @@
-"""Quality metrics of a map layout, measured on its rounded positions (docs/PLAN.md D7).
+"""Quality metrics of a map layout, measured on its rounded positions (REFERENCE.md D7).
 
 Responsibilities:
   - Count disc overlaps, label-box overlaps and labels covering another node's disc

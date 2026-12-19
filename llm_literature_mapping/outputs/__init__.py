@@ -1,5 +1,5 @@
 """
-Rendered outputs of a literature project (docs/PLAN.md sections 4.6 and 4.11).
+Rendered outputs of a literature project (REFERENCE.md sections 7 and 10).
 
 Provides:
 - bib: `render` and `select`, the `.bib` of a project's shown works with its diagnostics, and the verbatim selection of

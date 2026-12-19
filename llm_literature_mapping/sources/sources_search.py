@@ -1,4 +1,4 @@
-"""Search of a project in OpenAlex as a tool: query pages, or the references and citations of given works (docs/PLAN.md 4.3).
+"""Search of a project in OpenAlex as a tool: query pages, or the references and citations of given works (REFERENCE.md section 4).
 
 Responsibilities:
   - Run a query search (`run_queries`) under the project lock (`common.locks.hold_project`): the pages of each query by

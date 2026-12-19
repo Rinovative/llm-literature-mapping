@@ -19,22 +19,36 @@ This project is a toolbox for an AI agent that works with the user in a chat: th
 
 with page, place and a supporting quote for every statement. The tool takes over the mechanical work wherever code does it cleanly: search in OpenAlex, open-access PDFs, page texts, metadata from OpenAlex and Crossref as these give it, quote pages, keys and outputs. One template renders every literature project into the same three views: an interactive literature network (HTML), a literature inventory (xlsx) and a literature overview (pptx).
 
-Agents carry the quality in one pass per work. The code checks only what it can check cheaply and unambiguously: a quote stands verbatim in the PDF text (and the page where it stands is recorded), a PDF's title stands on its first pages (`import` and `fetch` leave a PDF with another title unfiled; `store` files it and prints a warning, since it trusts the agent). What it cannot confirm is marked «ungeprüft» (unverified) in all three outputs (docs/PLAN.md section 4.6). The outputs are a first overview, not a citation basis: before works go into a paper, they are checked with external tools and by hand.
+Agents carry the quality in one pass per work. The code checks only what it can check cheaply and unambiguously: a quote stands verbatim in the PDF text (and the page where it stands is recorded), a PDF's title stands on its first pages (`import` and `fetch` leave a PDF with another title unfiled; `store` files it and prints a warning, since it trusts the agent). What it cannot confirm is marked «ungeprüft» (unverified) in all three outputs (REFERENCE.md section 7). The outputs are a first overview, not a citation basis: before works go into a paper, they are checked with external tools and by hand.
 
-The user decides order and scope in the chat; the tool is a toolbox, and no command enforces an order. The agent tells the user which tool step it uses and why, and how it splits the work across agents. The goal, the binding requirements, the agreed concept and the phases are in [docs/PLAN.md](docs/PLAN.md).
+The user decides order and scope in the chat; the tool is a toolbox, and no command enforces an order. The agent tells the user which tool step it uses and why, and how it splits the work across agents. The terms, the binding requirements (D1–D11) and the contracts of the project folders, commands, data model, outputs, map layout and recall test are in [REFERENCE.md](.claude/skills/literature-mapping/REFERENCE.md), beside the skill.
 
-**Status:** setup. Built: the commands below; the data model, work keys, the new-project template and the `store` update (`llm_literature_mapping/project/`); quote verification against PDF text (`llm_literature_mapping/evidence/`); the deterministic map layout (`llm_literature_mapping/layout/`); the one output template for network page, workbook and deck with the «ungeprüft» marking and the project status (`llm_literature_mapping/outputs/`); the migration of a legacy project into the data model with a contradiction report (`llm_literature_mapping/migration/`) and its one-time re-key; and the revision of a legacy literature-network page with its browser steps (`llm_literature_mapping/outputs/`, `scripts/migration/`).
+**Status:** built and in use on the two reference projects. Built: the commands below; the data model, work keys, the new-project template and the `store` update (`llm_literature_mapping/project/`); quote verification against PDF text (`llm_literature_mapping/evidence/`); the deterministic map layout (`llm_literature_mapping/layout/`); the one output template for network page, workbook and deck with the «ungeprüft» marking, the project status, the `.bib` of every build with its cut to a paper's citations, and the optional architecture tab of the page (`llm_literature_mapping/outputs/`, `llm_literature_mapping/project/project_architecture.py`); the migration of a legacy project into the data model with a contradiction report (`llm_literature_mapping/migration/`) and its one-time re-key; and the revision of a legacy literature-network page with its browser steps (`llm_literature_mapping/outputs/`, `scripts/migration/`).
 
 ## ⚙️ Setup
 
-The tool is one installation, separate from the literature projects it works on: each project is a folder of its own, which every command that works on a project takes as `--project`; `recover-texts` takes a page-text cache and PDFs instead (docs/PLAN.md section 4.2). Install the command `llm-literature-mapping` with Python 3.12 and uv from a checkout:
+The tool is one installation, separate from the literature projects it works on: each project is a folder of its own, which every command that works on a project takes as `--project`; `recover-texts` takes a page-text cache and PDFs instead (REFERENCE.md sections 3 and 4). Install the command `llm-literature-mapping` with Python 3.12 and uv from a checkout:
 
 ```bash
 uv tool install .
 llm-literature-mapping --help
 ```
 
+If the shell does not find the command, run `uv tool update-shell` once and open a new shell.
+
 An agent uses the tool through its subcommands, following `AGENTS.md` and the skill `.claude/skills/literature-mapping/SKILL.md`. The OpenAlex key (`OPENALEX_API_KEY`) comes from the environment or from `--env-file`.
+
+### Working with the agent
+
+You do not run the commands yourself. Open an agent session in the checkout (Claude Code finds the skill in `.claude/skills/`; ask the agent to read `AGENTS.md` and the skill first, as in the example below) and describe the project: its topic and language, the folder it goes into, and what you already have, an idea, an earlier conversation, a list of works or PDFs. The agent creates the project with `init`, talks the scope through with you in rounds, searches and files works, and builds the outputs; it names each tool step it uses and asks you at every open choice with a recommendation. A first message could read (the parts in angle brackets are yours to fill in):
+
+```text
+Start a new literature project on <topic>, in German, in the folder <projects>/<name>/.
+Read AGENTS.md and the skill first and work as «Starting a project» says.
+Continue from our earlier conversation in <conversation>.jsonl.
+```
+
+The outputs land in the project's `outputs/` and the check report of each build in `reports/`; `status` shows what is still open. On ICE, the agent reads `ice/AGENTS.md` first, which says where each command runs.
 
 | Command | Step |
 | --- | --- |
@@ -44,18 +58,18 @@ An agent uses the tool through its subcommands, following `AGENTS.md` and the sk
 | `search` | OpenAlex: `--query TEXT` pages or `--snowball [ID ...]` over references and citations; hits go to the candidate list `candidates/`, a report to `reports/` |
 | `fetch` | open-access PDFs of named candidates or of works without PDF into `fetched/` |
 | `store` | the agent's findings from YAML files: new works, classification, display, statements with quotes, implementations, relations, matrix, links and exclusions (excluded works leave all three outputs); a PDF can be filed with a new work or attached to an existing one without PDF; validated all or nothing, ids, keys and quote pages by code |
-| `build` | `--project P --cache C [--date YYYY-MM-DD]`: the outputs the project lists, from one template: the literature-network page (HTML), the workbook (xlsx) and the deck (pptx), each dark unless `light_outputs` in `project.yaml` names it, the deck on the project's slide template of its theme when `slide_templates` names one, as new files `outputs/<name>_<YYYY-MM-DD_HHMM>.html\|xlsx\|pptx` that never replace a file; on every build, whatever the project lists, the BibTeX file `outputs/<name>_<YYYY-MM-DD_HHMM>.bib` of every shown work under its work key (UTF-8, for biber, BibTeX, Citavi and Zotero), with the publication data as the databases gave it; and the short check report `reports/build-<YYYY-MM-DD_HHMM>.md` (counts, open items, 10 statements to check against the PDF, the works without publication data, on the `@misc` fallback or from OpenAlex alone, works new or changed since the previous report); every item the code could not confirm is marked «ungeprüft» (docs/PLAN.md section 4.6) |
+| `build` | `--project P --cache C [--date YYYY-MM-DD]`: the outputs the project lists, from one template: the literature-network page (HTML), the workbook (xlsx) and the deck (pptx), each dark unless `light_outputs` in `project.yaml` names it, the deck on the project's slide template of its theme when `slide_templates` names one, as new files `outputs/<name>_<YYYY-MM-DD_HHMM>.html\|xlsx\|pptx` that never replace a file; on every build, whatever the project lists, the BibTeX file `outputs/<name>_<YYYY-MM-DD_HHMM>.bib` of every shown work under its work key (UTF-8, for biber, BibTeX, Citavi and Zotero), with the publication data as the databases gave it; and the short check report `reports/build-<YYYY-MM-DD_HHMM>.md` (counts, open items, up to 10 statements to check against the PDF, the works without publication data, on the `@misc` fallback or from OpenAlex alone, works new or changed since the previous report); every item the code could not confirm is marked «ungeprüft» (REFERENCE.md section 7) |
 | `recover-texts` | repair or OCR (RapidOCR) of PDFs without a usable text layer into the page-text cache |
 | `bib-refresh` | `--project P --cache C [--env-file F]`: refreshes the publication data (container, volume, issue, pages, article number, publisher) of every work from Crossref and OpenAlex by its stored DOI or OpenAlex id, under the project lock |
 | `bib-subset` | `--project P FULL.bib PAPER.aux\|PAPER.tex\|KEYS.txt`: the entries of a built `.bib` that a paper cites (BibTeX or biblatex `.aux`, the `\cite` family of a `.tex` with its `\input` and `\include` files, or a list of keys), copied verbatim into the new file `outputs/<full-stem>-<input-stem>-cited_<YYYY-MM-DD_HHMM>.bib`; unknown keys are listed on stderr (exit 1, the known ones written), a wildcard (`\nocite{*}`) is refused |
 
-There is no separate project check: `status` reports an invalid project first. The repository utilities in `scripts/` are not part of the installed command: `scripts/install_vocabulary.py` installs an approved area and method list into a project, `scripts/recall_test.py` runs the recall test (docs/PLAN.md section 4.10) and `scripts/migration/` holds the utilities of the legacy cutover of projects A and B. Run them from the checkout in its locked environment and read their options with `--help`:
+There is no separate project check: `status` reports an invalid project first. The repository utilities in `scripts/` are not part of the installed command: `scripts/install_vocabulary.py` installs an approved area and method list into a project, `scripts/recall_test.py` runs the recall test (REFERENCE.md section 9) and `scripts/migration/` holds the utilities of the legacy cutover of projects A and B. Run them from the checkout in its locked environment and read their options with `--help`:
 
 ```bash
 uv run --locked python scripts/install_vocabulary.py --help
 ```
 
-The `store` file format (works by `key` or `new`, sections, statements with quotes, slide texts, exclusions) is in docs/PLAN.md section 4.4; the skill has an example.
+The `store` file format (works by `key` or `new`, sections, statements with quotes, slide texts, exclusions) is in REFERENCE.md section 5; the skill has an example.
 
 A literature project is a folder, created by `init`:
 
@@ -98,9 +112,10 @@ The browser steps use playwright 1.49.1 (development dependency) with its Chromi
 ```text
 .
 ├── .github/workflows/quality.yml   # CI: refuses PDF, xlsx, pptx, env and secrets paths in the history; lint, format, type checks, tests
-├── .claude/skills/literature-mapping/SKILL.md  # the agent's guide to the toolbox
+├── .claude/skills/literature-mapping/
+│   ├── SKILL.md                    # the agent's guide to the toolbox
+│   └── REFERENCE.md                # terms, binding requirements D1–D11, contracts of folders, commands, data model, outputs, layout, recall test, legacy cutover
 ├── AGENTS.md                       # project boundaries, authority and invariants for agents
-├── docs/PLAN.md                    # goal, binding requirements, agreed concept, phases, open points
 ├── ice/                            # ICE deployment: site rules, provisioning, Slurm-guarded OCR launcher
 │   ├── AGENTS.md                   # login-node and Slurm placement, environment, caches and secrets on ICE
 │   ├── provision_native.sh         # builds the locked environment inside Slurm
@@ -108,13 +123,13 @@ The browser steps use playwright 1.49.1 (development dependency) with its Chromi
 ├── llm_literature_mapping/         # importable package
 │   ├── cli/                        # the command `llm-literature-mapping` and its subcommands
 │   ├── common/                     # shared file infrastructure: atomic publication of new text and bytes files, project locks
-│   ├── evidence/                   # quote verification against the text layer of a PDF, OCR of pages without one, figure crops (PLAN 4.5)
-│   ├── extraction/                 # PDF page texts and the quote locator the commands share (PLAN 4.5)
-│   ├── layout/                     # deterministic map layout of a literature graph (PLAN 4.7)
-│   ├── migration/                  # legacy readers and migration into the data model with contradiction report (PLAN 4.8)
-│   ├── outputs/                    # the one template (network page, workbook, deck), the `.bib` and `bib-subset`, the «ungeprüft» rule, `status` and `build`; legacy-page revision and browser steps (PLAN 4.6, 4.11)
-│   ├── project/                    # data model, work keys, candidate list, new-project template, `store` update and re-key of a literature project (PLAN 4.2, 4.4)
-│   └── sources/                    # OpenAlex and Crossref lookups, search, fetch and import (PLAN 4.3)
+│   ├── evidence/                   # quote verification against the text layer of a PDF, OCR of pages without one, figure crops (REFERENCE.md section 6)
+│   ├── extraction/                 # PDF page texts and the quote locator the commands share (REFERENCE.md section 6)
+│   ├── layout/                     # deterministic map layout of a literature graph (REFERENCE.md section 8)
+│   ├── migration/                  # legacy readers and migration into the data model with contradiction report (REFERENCE.md section 10)
+│   ├── outputs/                    # the one template (network page, workbook, deck), the `.bib` and `bib-subset`, the «ungeprüft» rule, `status` and `build`; legacy-page revision and browser steps (REFERENCE.md sections 7, 10)
+│   ├── project/                    # data model, work keys, candidate list, new-project template, `store` update and re-key of a literature project (REFERENCE.md sections 3, 5)
+│   └── sources/                    # OpenAlex and Crossref lookups, search, fetch and import (REFERENCE.md section 4)
 ├── scripts/
 │   ├── install_vocabulary.py       # installs an approved area and method vocabulary into a project, under the project lock
 │   ├── recall_test.py              # exports the reference of project A and scores a search project against it (D1)
