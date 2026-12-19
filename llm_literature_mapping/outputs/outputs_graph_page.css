@@ -15,7 +15,7 @@ h1{font-size:clamp(25px,2.5vw,37px);line-height:1.08;letter-spacing:-.045em;font
 .intro p{font-size:13px;color:var(--mid);margin:4px 0 0}
 .count{font-size:13px;color:var(--mid);font-variant-numeric:tabular-nums}
 .panel{background:white;border:1px solid var(--line);border-radius:9px;overflow:hidden}
-.toolbar{display:flex;justify-content:space-between;align-items:center;gap:7px;padding:7px 10px;border-bottom:1px solid var(--line);background:#fff;position:relative;z-index:4}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:7px;padding:7px 10px;border-bottom:1px solid var(--line);background:#fff;position:relative;z-index:30}
 .toolbar button,.toolbar summary{font-size:12px}
 .tools,.legend,.buttons{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .drop{position:relative}
@@ -1254,3 +1254,254 @@ html[data-theme="dark"] #guideChoices [data-active]{background:var(--ui-active);
 .checkLocator{font-size:12px; opacity:.85;}
 .checkLocator q{font-style:italic;}
 .checkNote{font-size:12px; opacity:.85;}
+
+/* Architecture tab (accepted styles of A): hidden unless the panel shows the architecture (`#panel.archActive`). */
+:root{--arch-new:#005987;--arch-new-bg:#d7efff;--arch-new-ink:#0b3348;
+ --arch-signal-state:#176356;--arch-signal-heat:#a24718;--arch-signal-space:#6c4897;--arch-signal-time:#345993;--arch-signal-correction:#973e65;}
+html[data-theme="dark"]{--arch-new:#82d5ff;--arch-new-bg:#123e52;--arch-new-ink:#dcf4ff;
+ --arch-signal-state:#77d6bd;--arch-signal-heat:#ffa66d;--arch-signal-space:#d2aff7;--arch-signal-time:#9fc2ff;--arch-signal-correction:#f8a4c4;}
+.archRoleKey{display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;font:12px/1.25 "Segoe UI",Arial,sans-serif;color:#3d544b}
+.archRoleKey span{margin-right:10px;display:inline-flex;align-items:center;gap:5px}
+.archRoleKey i{margin-right:3px;width:15px;height:10px;border:1.5px solid #57806c;border-radius:2px;background:#e8f2eb;box-sizing:border-box}
+.archRoleKey i.opt{border-style:dashed;background:#f7faf6}
+.archRoleKey i.alt{border-color:#97733f;border-radius:7px;background:#fcf3e1}
+.archCanvas{display:block;width:100%;border-radius:7px;background:#fafcf9;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
+.archCanvas:focus-visible{outline:2px solid #49856c;outline-offset:1px}
+.archCanvas.panning,.archCanvas.panning *{cursor:grabbing}
+.archCanvas .flowLine,.archCanvas .innerArrow{fill:none;stroke:#49695c;stroke-width:1.8}
+.archCanvas .flowLine.extra{stroke:#77937f;stroke-dasharray:5 3;stroke-width:1.55}
+.archCanvas .innerArrow{stroke:#77937f;stroke-width:1}
+.archCanvas .flowLabel{fill:#4c6856;font:11.5px "Segoe UI",Arial,sans-serif;text-anchor:middle}
+.archCanvas .systemBox{fill:#ebf3ee;stroke:#729582;stroke-width:1.3}
+.archCanvas .systemGroup.extra>.systemBox{fill:#f4f8f3;stroke:#839b85;stroke-dasharray:6 4}
+.archCanvas .systemTitle{fill:#1d4934;font:650 16px "Segoe UI",Arial,sans-serif}
+.archCanvas .component,.archCanvas .variant,.archRelation{cursor:pointer;outline:none}
+.archCanvas .component rect{fill:#fff;stroke:#abc1b2;stroke-width:1}
+.archCanvas .component.extra rect{stroke:#92a797;stroke-dasharray:4 2;fill:#f7fbf6}
+.archCanvas .component text,.archCanvas .variant text{text-anchor:middle;fill:#233c2e;font:13px "Segoe UI",Arial,sans-serif;pointer-events:none}
+.archCanvas .variant rect{fill:#fcf3e1;stroke:#bea779}
+.archCanvas .variant text{fill:#664e2a;font:12px "Segoe UI",Arial,sans-serif}
+.archCanvas .component:hover rect,.archCanvas .variant:hover rect,.archCanvas .component:focus-visible rect,.archCanvas .variant:focus-visible rect{stroke:#315d47;stroke-width:2}
+.archCanvas [aria-pressed=true].component rect{fill:#d3e8db;stroke:#366546;stroke-width:2}
+.archCanvas [aria-pressed=true].variant rect{fill:#f2deae;stroke:#88601e;stroke-width:2}
+.archRelationStroke,.archRelationHit{fill:none}
+.archRelationStroke{stroke-width:1.5;opacity:.78;pointer-events:none}
+.archRelationHit{stroke:transparent;stroke-width:8;pointer-events:stroke}
+.archRelation.related .archRelationStroke,.archRelation[aria-pressed=true] .archRelationStroke,.archRelation:focus-visible .archRelationStroke{stroke-width:2.6;opacity:1}
+.archRelation.faded .archRelationStroke{opacity:.16}
+.archPublication{cursor:pointer;outline:none}
+.archPublication text{font:12px Arial,sans-serif;text-anchor:middle;pointer-events:none;fill:#2e4337;paint-order:stroke;stroke:#fafcf9;stroke-width:3px;stroke-linejoin:round}
+.archPublication .hitArea{fill:transparent}
+.archPublication:focus .paperDot,.archPublication[aria-pressed=true] .paperDot{stroke:#203a2b;stroke-width:3}
+.archPublication:hover text,.archPublication[aria-pressed=true] text{font-weight:bold}
+#archCards{padding:5px 0 9px;max-width:1150px;flex-basis:100%}
+#archCards h3{font-size:15px;margin:5px 0 9px}
+.resMethods{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.resMethods>div{background:#eff5f1;border-left:3px solid #538171;padding:8px;font-size:13px}
+.resMethods p,#archCards>p{margin:5px 0;font-size:12px;line-height:1.45}
+@media(max-width:660px){.resMethods{grid-template-columns:1fr}}
+@media(min-width:661px){#archCards .resMethods{grid-template-columns:repeat(var(--active-methods,3),minmax(0,1fr))}}
+#architectureView{position:absolute;inset:0;display:none;padding:0;color:#243d37}
+.archActive #architectureView{display:block}
+.archActive #network,.archActive #readout,.archActive #edgeTooltip,.archActive #noFacetMatches{display:none!important}
+#archPhases{position:absolute;inset:0;border:0;margin:0;padding:0;overflow:hidden}
+#architectureView [hidden],#panel #archRibbon [hidden],#archExtras [hidden]{display:none!important}
+#architectureView svg.archCanvas{width:100%;height:100%;aspect-ratio:auto;box-sizing:border-box;border-radius:0;box-shadow:none}
+.archActive .toolbar .localControls,.archActive #topicSelect,.archActive #clusterBar,.archActive #guidePicker{visibility:hidden;pointer-events:none}
+#panel.archActive #mapScroll{visibility:hidden}
+.archActive #neighborOrbitKey,.archActive #mapNavigator,.archActive #legendExplanations,.archActive~#clusterContext{display:none!important}
+.archActive .legendbar{display:block}
+.archActive #mapKeys{display:grid}
+.archActive #nodeLegend [data-legend-family=method],.archActive #nodeLegend [data-legend-family=resource],.archActive #nodeLegend .checkFilter{display:none}
+#archRibbon{display:none}
+#archExtras{display:none;border-top:1px solid #d7e2da;padding:3px 10px}
+.archActive #archExtras{display:flex;gap:5px 18px;align-items:center;flex-wrap:wrap}
+#panel.archActive #archExtras:has(#archCards[hidden]){display:none}
+.archNoResults{padding:8px}
+.archCanvas .edgeTier{font:bold 8.8px Arial,sans-serif;text-anchor:middle;stroke:none;fill:#163b35;pointer-events:none}
+.archCanvas .edgePaperName{font:12px Arial,sans-serif}
+.archCanvas .edgeRails{fill:none;stroke:#a2b8ae;stroke-width:.85;pointer-events:none}
+.archCanvas .edgeLeader{fill:none;stroke:#39765b;stroke-width:1.7;stroke-dasharray:5 3;pointer-events:none}
+.archCanvas .emptyPapers{font:13px Arial,sans-serif;fill:#435e50}
+.archCanvas [data-block][aria-pressed=true]>.systemBox{stroke:#286347;stroke-width:2.3;fill:#dcece2}
+.archCanvas .paperDot{stroke-width:1.25}
+.archCanvas .paperDot[data-light-glyph]+.edgeTier{fill:#fff}
+.archCanvas .basisRing{fill:none;stroke:#00768b;stroke-width:3;pointer-events:none}
+.archCanvas .archPublication .edgePaperYear{font:10px Arial,sans-serif;fill:#466156;stroke:none}
+#archCarry{position:absolute;left:8px;top:8px;z-index:2;max-width:calc(100% - 16px);border:1px solid #89a895;border-radius:4px;background:#f5fbf7;color:#214c39;padding:5px 9px;text-align:left;font:600 12px/1.3 "Segoe UI",Arial,sans-serif;cursor:pointer}
+#panel.archActive #lineLegend{display:block!important}
+#panel.archActive #lineLegend [data-legend-family=method],#panel.archActive #lineLegend [data-legend-family=resource]{display:none}
+#panel.archActive #lineLegend [data-legend-family=literature]>.legendFamilyToggle{display:none}
+#panel.archActive #lineLegend [data-legend-family=literature]{display:block}
+#panel.archActive #mapKeys .legendHelpButton{display:none}
+#archEdgeCount{display:none}
+#panel.archActive #archEdgeCount{display:inline;color:#50675a;font-size:11px}
+#archPaperRoles{display:none}
+#panel.archActive #archPaperRoles{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:2px}
+#archPaperRoles>strong{font-size:11px;color:#345544;font-weight:600}
+#archPaperRoles .roleDot{display:inline-block;width:11px;height:11px;border:1.25px solid #667b71;border-radius:50%;background:#fff;margin:0 2px}
+#archPaperRoles .roleDot.core{border:3px solid #00768b}
+#archPaperRoles button[aria-pressed=false] .roleDot{opacity:.4}
+#panel.archActive .archRoleKey{min-width:0;flex-wrap:wrap;align-content:center;gap:2px 16px}
+#panel.archActive .archRoleKey span{margin:0;white-space:nowrap}
+@media(max-width:839px){#panel.archActive:not(.immersive) #archPhases .archCanvas{touch-action:pan-y pinch-zoom}}
+:root[data-theme="dark"] .archCanvas{background:var(--graph-bg,#131c20);
+ --graph-section:#22332e;--graph-section-line:#789384;--graph-extra:#1d2a27;--graph-extra-line:#829a8c;
+ --graph-component:#2a4038;--graph-component-line:#9ab3a4;--graph-variant:#403626;--graph-variant-line:#bd9f6b;--graph-arch-focus:#b1f2cb;}
+:root[data-theme="dark"] .archCanvas:focus-visible{outline-color:var(--graph-arch-focus)}
+:root[data-theme="dark"] .archCanvas .flowLine{stroke:var(--graph-flow-main)}
+:root[data-theme="dark"] .archCanvas :is(.flowLine.extra,.innerArrow){stroke:var(--graph-flow-extra)}
+:root[data-theme="dark"] .archCanvas .flowLabel{fill:#bed6c7}
+:root[data-theme="dark"] .archCanvas .systemBox{fill:var(--graph-section);stroke:var(--graph-section-line)}
+:root[data-theme="dark"] .archCanvas .systemGroup.extra [data-block]>.systemBox{fill:var(--graph-extra);stroke:var(--graph-extra-line);stroke-dasharray:6 4}
+:root[data-theme="dark"] .archCanvas .systemTitle{fill:#e3f1e5}
+:root[data-theme="dark"] .archCanvas .component rect{fill:var(--graph-component);stroke:var(--graph-component-line)}
+:root[data-theme="dark"] .archCanvas .component.extra rect{fill:var(--graph-extra);stroke:var(--graph-extra-line)}
+:root[data-theme="dark"] .archCanvas .component text{fill:#e8f3eb}
+:root[data-theme="dark"] .archCanvas .variant rect{fill:var(--graph-variant);stroke:var(--graph-variant-line)}
+:root[data-theme="dark"] .archCanvas .variant text{fill:#f7deb3}
+:root[data-theme="dark"] .archCanvas :is(.component,.variant):is(:hover,:focus-visible) rect{stroke:var(--graph-selection)}
+:root[data-theme="dark"] .archCanvas .component[aria-pressed="true"] rect{fill:#3a5f4c;stroke:var(--graph-arch-focus)}
+:root[data-theme="dark"] .archCanvas .variant[aria-pressed="true"] rect{fill:#644e29;stroke:var(--graph-selection)}
+:root[data-theme="dark"] .archCanvas .systemGroup [data-block]:is(:hover,:focus-visible,[aria-pressed="true"])>.systemBox{fill:#304d3d;stroke:var(--graph-arch-focus)}
+:root[data-theme="dark"] .archCanvas .emptyPapers{fill:#b7ccc1}
+:root[data-theme="dark"] .archCanvas .edgeLeader{stroke:#9adfb7}
+:root[data-theme="dark"] .archCanvas .edgeRails{stroke:#8ca799}
+:root[data-theme="dark"] .archCanvas .archPublication text{fill:#dfece8;stroke:var(--graph-bg,#131c20)}
+:root[data-theme="dark"] .archCanvas .archPublication .edgePaperYear{fill:#b6ccc0;stroke:none}
+:root[data-theme="dark"] .archCanvas .archPublication .edgeTier{fill:#112c28;stroke:none}
+:root[data-theme="dark"] .archCanvas .paperDot[data-light-glyph]+.edgeTier{fill:#fff}
+:root[data-theme="dark"] .archCanvas .archPublication:is(:hover,:focus,[aria-pressed="true"]) .paperDot{stroke:var(--graph-selection)}
+:root[data-theme="dark"] .archCanvas .basisRing{stroke:#63d7ee}
+:root[data-theme="dark"] .archRoleKey i{background:#2a4038;border-color:#9ab3a4}
+:root[data-theme="dark"] .archRoleKey i.opt{background:#1d2a27;border-color:#829a8c}
+:root[data-theme="dark"] .archRoleKey i.alt{background:#403626;border-color:#bd9f6b}
+:root[data-theme="dark"] #archPaperRoles .roleDot{background:#29363a;border-color:#a9b7b2}
+:root[data-theme="dark"] #archPaperRoles .roleDot.core{border-color:#63d7ee}
+html[data-theme="dark"] #archExtras{background-color:var(--ui-surface);border-color:var(--line)}
+html[data-theme="dark"] #architectureView,html[data-theme="dark"] .archRoleKey,html[data-theme="dark"] #archPaperRoles>strong{color:var(--ink)}
+html[data-theme="dark"] #panel.archActive #archRibbon{color:var(--ink);background-color:var(--ui-surface);border-color:var(--line)}
+html[data-theme="dark"] #archCarry{color:var(--ink);background-color:var(--ui-raised);border-color:var(--ui-control-line);box-shadow:var(--ui-shadow)}
+html[data-theme="dark"] #panel.archActive #archEdgeCount{color:var(--mid)}
+html[data-theme="dark"] .resMethods>div{background-color:var(--ui-input);border-left-color:#7db199}
+#archStageControls{display:none;background:var(--light,#f8faf6);color:var(--ink,#1c3d40);border-bottom:1px solid var(--line,#ccd9d3);font-size:13px}
+#panel.archActive #archStageControls{display:block;position:relative;z-index:4}
+#archStageControls [hidden]{display:none!important}
+.archStageNavigator>label{font-weight:650;text-align:center;line-height:1.25}
+#archStageSelect,#archStagePrev,#archStageNext,#archModulesToggle{font:inherit;color:var(--ink);background:var(--light);border:1px solid var(--line);border-radius:5px;line-height:1.3;min-height:31px}
+#archStagePrev:disabled,#archStageNext:disabled{opacity:.45;cursor:default}
+#archStageControls button:enabled:hover,#archStageSelect:hover{border-color:var(--teal)}
+#archModulesToggle{display:inline-flex;align-items:center;gap:7px;font-weight:600;padding:4px 8px}
+#archModulesToggle::after{content:'';height:6px;width:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;position:absolute;right:8px;top:50%;transform:translateY(-70%) rotate(45deg)}
+#archModulesToggle[aria-expanded=true]::after{transform:translateY(-30%) rotate(225deg)}
+#archStageStatus{min-width:0;color:var(--mid);font-size:12px}
+#archModulesPanel{border-top:1px solid var(--line);padding:8px 12px 11px;max-height:min(42vh,26rem);overflow:auto;overscroll-behavior:contain}
+#archStageHint,#archStageDependency{margin:0 0 8px;color:var(--mid);font-size:12px}
+#archStageDependency{margin:8px 0 0}
+#archModuleGroups{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,226px),1fr));align-items:start;gap:8px 14px}
+.archStageGroup{min-width:0;border:0;border-top:1px solid var(--line);padding:3px 0;margin:0}
+.archStageGroup legend{max-width:100%;font-weight:650;color:var(--ink);padding:0 4px 0 0;line-height:1.25}
+.archStageModule,.archStageGroupToggle,.archStageChoice,.archFixedModule{display:flex;align-items:baseline;gap:5px;min-width:0;overflow-wrap:anywhere}
+.archStageModule,.archStageGroupToggle,.archStageChoice{cursor:pointer}
+.archStageModule,.archStageChoice,.archStageGroupToggle{align-items:center}
+#archStageControls input{margin:0;accent-color:var(--teal);flex:none}
+.archStageModuleRow{margin-top:4px}
+.archStageChoices{display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px;margin:3px 0 4px 18px}
+.archStageChoice{font-size:11.5px}
+.archStageChoice:has(input:disabled){cursor:default;color:var(--mid)}
+html[data-theme=dark] #archStageControls{--light:#192428;--ink:#e5eeeb;--mid:#b4c6bf;--line:#43585a;--teal:#80d6bd}
+html[data-theme=dark] #archStageSelect,html[data-theme=dark] #archStageControls button{background:#213034}
+#archStageControls .archStageNavigator{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;align-items:center;justify-items:stretch;min-width:0;width:100%;max-width:none}
+#archStageControls .archStageSteps{display:grid;grid-template-columns:32px minmax(0,1fr) 32px;gap:6px;align-items:center;min-width:0}
+#archStageControls :is(#archStagePrev,#archStageNext){display:grid;place-items:center;box-sizing:border-box;width:32px;height:32px;min-width:0;min-height:0;padding:0}
+#archStagePrev svg,#archStageNext svg{display:block;width:16px;height:16px;pointer-events:none}
+.archStageField{position:relative;display:grid;grid-template-columns:minmax(0,1fr);min-width:0;border:1px solid var(--line);border-radius:5px;background:var(--light);color:var(--ink)}
+.archStageField:focus-within{outline:2px solid var(--focus);outline-offset:2px}
+.archStageField:hover{border-color:var(--teal)}
+html[data-theme=dark] .archStageField{background:#213034}
+.archStageField::after{content:"";position:absolute;right:9px;top:50%;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-70%) rotate(45deg);pointer-events:none}
+#archStageControls .archStageField #archStageSelect{grid-area:1/1;z-index:1;align-self:stretch;justify-self:stretch;width:auto;max-width:100%;min-width:0;height:100%;min-height:30px;box-sizing:border-box;
+ padding:3px 18px;margin:0;border:0;opacity:0;cursor:pointer;text-align:center;text-align-last:center}
+#archStageSelect option{text-align:start}
+#archStageValue{grid-area:1/1;align-self:center;min-width:0;display:block;text-align:center;padding:3px 18px;line-height:1.3;overflow-wrap:anywhere;pointer-events:none}
+#archStageControls #archModulesToggle{position:relative;display:inline-grid;place-items:center;box-sizing:border-box;padding-inline:20px;text-align:center;min-height:32px}
+#archStageControls .archStageField .archStageSizer{grid-area:1/1;display:grid;min-width:0;visibility:hidden;pointer-events:none;padding:3px 18px;line-height:1.3;box-sizing:border-box;font:inherit}
+#archStageControls .archStageField .archStageSizer>span{grid-area:1/1;overflow-wrap:anywhere;line-height:1.3;text-align:center}
+#archFixedHeader .archStageBar{display:grid;grid-template-columns:minmax(220px,min(36vw,380px)) max-content minmax(0,1fr);align-items:end;column-gap:14px;row-gap:6px;padding:7px 12px}
+#archFixedHeader #archStageStatus{display:flex;align-items:center;overflow:auto;height:2.8em;line-height:1.35;overflow-wrap:anywhere}
+#panel.archActive #archModulesPanel:not([hidden]){position:absolute;inset-inline:0;top:100%;z-index:4;box-sizing:border-box;max-height:min(60vh,580px);overflow:auto;overscroll-behavior:contain;background:var(--paper,#fff);box-shadow:0 5px 12px rgb(20 42 32 / 18%)}
+html[data-theme=dark] #panel.archActive #archModulesPanel:not([hidden]){background:var(--ui-raised,#213034)}
+@media(max-width:760px){#archFixedHeader .archStageBar{grid-template-columns:minmax(0,1fr) max-content}#archFixedHeader #archStageStatus{grid-column:1/-1;height:2.7em}}
+@media(max-width:650px){#archFixedHeader .archStageBar{gap:6px 8px;padding:6px 8px}#archModulesPanel{padding:6px 8px 9px}#archModuleGroups{grid-template-columns:repeat(auto-fit,minmax(min(100%,184px),1fr))}}
+@media(max-width:475px){#archFixedHeader .archStageBar{grid-template-columns:minmax(0,1fr)}#archFixedHeader #archModulesToggle{justify-self:start}}
+#archPhases .archCanvas .component[data-stage-added]>rect,#archPhases .archCanvas .variant[data-stage-added]>rect,
+html[data-theme] #archPhases .archCanvas [data-stage-added]:not([aria-pressed=true])>rect{fill:var(--arch-new-bg);stroke:var(--arch-new);stroke-width:2.35;stroke-dasharray:none}
+#archPhases .archCanvas [data-stage-added]>text{fill:var(--arch-new-ink)}
+#archPhases .archCanvas .stageNewBadge{pointer-events:none}
+#archPhases .archCanvas [data-stage-added]>.stageNewBadge>rect{fill:var(--arch-new);stroke:none}
+#archPhases .archCanvas [data-stage-added]>.stageNewBadge>text{fill:white;stroke:none;letter-spacing:.16px;font:700 8px/1 "Segoe UI",Arial,sans-serif;text-anchor:middle}
+html[data-theme=dark] #archPhases .archCanvas [data-stage-added]>.stageNewBadge>text{fill:#102735}
+#archPhases .archCanvas [data-stage-added][aria-pressed=true]>rect:first-of-type{stroke-width:3.3;stroke:var(--arch-new)}
+@media(forced-colors:active){
+ #archPhases .archCanvas [data-stage-added]>rect:first-of-type{stroke:Highlight;stroke-width:3}
+ #archPhases .archCanvas [data-stage-added]>.stageNewBadge>rect{fill:Highlight}
+ #archPhases .archCanvas [data-stage-added]>.stageNewBadge>text{fill:HighlightText}
+ #archPhases .archCanvas path[data-signal-kind],#archPhases .archCanvas .archGroupSignal{stroke:CanvasText}
+}
+.archCanvas .systemGroup [data-block]>.systemBox{pointer-events:all;cursor:pointer}
+.archCanvas .systemGroup .innerArrow{pointer-events:none}
+[data-signal-family="state"]{--arch-path-color:var(--arch-signal-state)}
+[data-signal-family="heat"]{--arch-path-color:var(--arch-signal-heat)}
+[data-signal-family="space"]{--arch-path-color:var(--arch-signal-space)}
+[data-signal-family="time"]{--arch-path-color:var(--arch-signal-time)}
+[data-signal-family="correction"]{--arch-path-color:var(--arch-signal-correction)}
+#panel.archActive #clusterBar{display:none}
+#panel.archActive #archRibbon{position:static;inset:auto;display:grid;justify-content:stretch;align-content:start;gap:3px;padding:5px 9px;overflow:visible;min-width:0;background:#f7f8f6;color:#365346}
+#panel.archActive #archRoleKey,.archSignalKeyRow{display:flex;gap:3px 15px;align-items:center;flex-wrap:wrap;min-width:0;font:12px/1.35 "Segoe UI",Arial,sans-serif}
+#panel.archActive #archRoleKey>strong,.archSignalKeyRow>strong{min-width:83px;font-weight:650}
+#archSignalKey{display:grid;gap:3px;min-width:0}
+.archSignalKeyRow span{display:inline-flex;align-items:center;gap:5px}
+.archSignalLineSample{display:block;width:24px;height:12px;flex:none}
+#archRoleKey .archNewSample{position:relative;border-color:#15618a;background:transparent}
+#archRoleKey .archNewSample::after{content:"";position:absolute;top:1px;bottom:1px;left:2px;border-left:2px solid #15618a}
+html[data-theme=dark] #archRoleKey .archNewSample,html[data-theme=dark] #archRoleKey .archNewSample::after{border-color:#83cffa}
+#archPhases .archCanvas path:is(.flowLine,.innerArrow)[data-signal-kind]{stroke:var(--arch-path-color);stroke-dasharray:none}
+#archPhases .archCanvas path.innerArrow[data-signal-kind]{stroke-width:1.35}
+#archPhases .archCanvas path:is(.flowLine,.innerArrow)[data-signal-kind="control"]{stroke-dasharray:3.5 2.4}
+#archPhases .archCanvas .flowLabel[data-signal-family]{fill:var(--arch-path-color)}
+#archPhases .archCanvas .archGroupSignal{color:var(--arch-path-color);pointer-events:none}
+@media(max-width:650px){
+ #panel.archActive #archRibbon{padding:5px 7px;gap:4px}
+ #panel.archActive #archRoleKey,.archSignalKeyRow{gap:2px 10px;font-size:11.5px}
+ #panel.archActive #archRoleKey>strong,.archSignalKeyRow>strong{min-width:0}
+}
+#archStageDetails{display:none;margin:0;padding:15px clamp(10px,1.5vw,23px) 17px;overflow-wrap:anywhere;color:var(--ink);border-top:1px solid var(--line);background:var(--light)}
+#panel.archActive #archStageDetails{display:block}
+#archStageDetailsTitle{margin:0 0 9px;font-size:clamp(1.05rem,1.25vw,1.25rem);line-height:1.3}
+.archDetailRow{padding:3px 0}
+.archDetailRow+.archDetailRow{margin-top:8px}
+.archDetailRow p{margin:.5em 0 0;max-width:60em}
+.archStageQuestion{font-weight:650}
+.archStageImportant{border-left:3px solid var(--arch-new);padding-left:8px;color:var(--ink)}
+.archDetailChanges{display:flex;gap:8px;margin:2px 0 6px;font-size:.82rem;line-height:1.4}
+.archDetailChanges strong{white-space:nowrap}
+.archMoreFlows{margin-top:9px}
+.archMoreFlows>summary{font-size:.85rem;font-weight:600;color:var(--teal)}
+.archMoreFlows[open]>.archDetailRow:first-of-type{margin-top:5px}
+@media(max-width:520px){#archStageDetails{padding:12px 9px 14px}.archDetailChanges{display:block}.archDetailChanges strong{margin-right:7px}}
+.builtScroll{overflow-x:auto}
+.builtScroll svg{min-width:780px}
+.funcFigure svg{display:block;width:min(100%,780px);height:auto;margin:6px 0 4px;font-family:inherit}
+.builtScroll svg text,.funcFigure svg text{fill:currentColor}
+.builtScroll .node path,.funcFigure .node path{fill:var(--paper,transparent);stroke:currentColor}
+.builtScroll .edge path,.funcFigure .edge path{stroke:currentColor}
+.builtScroll .edge polygon,.funcFigure .edge polygon{fill:currentColor;stroke:currentColor}
+.builtScroll .fresh{color:var(--arch-new)}
+.builtScroll .fresh.node path{stroke-width:2.5;fill:var(--arch-new-bg)}
+html[data-theme=dark] :is(.builtScroll,.funcFigure) .node path{fill:#1e3034}
+.builtScroll svg.builtGrouped{width:100%;height:auto;display:block;margin:0 auto;font-family:inherit}
+.builtScroll .builtGrouped .node rect{fill:var(--light,#fff);stroke:currentColor;stroke-width:1.1}
+.builtScroll .builtGrouped .stateNode rect{fill:color-mix(in srgb,var(--arch-signal-state) 16%,var(--light,#fff));stroke:var(--arch-signal-state);stroke-width:1.6}
+.builtScroll .builtGrouped .fresh.node rect{stroke:var(--arch-new);stroke-width:2.6;fill:var(--arch-new-bg)}
+.builtScroll .builtGrouped .ghost{opacity:.2}
+.builtScroll .builtGrouped .ghost.node rect{stroke-dasharray:4 3}

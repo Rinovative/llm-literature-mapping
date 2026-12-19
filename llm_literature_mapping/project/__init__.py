@@ -2,6 +2,7 @@
 Data model and store of a literature project (docs/PLAN.md sections 4.2 and 4.4).
 
 Provides:
+- architecture: the optional extension `architecture.json` with its lane diagram and figures (`Architecture`, `load`)
 - bib_refresh: `refresh`, the `bib-refresh` command's update of every work's publication data from Crossref and OpenAlex
   under the project lock
 - candidates: the candidate ledger `candidates/` (`load`, `record`, `exclude`): the works a search found, with their
@@ -21,6 +22,7 @@ Provides:
   entries it no longer names
 """
 
+from . import project_architecture as architecture
 from . import project_bib_refresh as bib_refresh
 from . import project_candidates as candidates
 from . import project_checks as checks
@@ -33,4 +35,4 @@ from . import project_store as store
 from . import project_update as update
 from . import project_vocabulary as vocabulary
 
-__all__ = ["bib_refresh", "candidates", "checks", "ids", "init", "keys", "rekey", "schema", "store", "update", "vocabulary"]
+__all__ = ["architecture", "bib_refresh", "candidates", "checks", "ids", "init", "keys", "rekey", "schema", "store", "update", "vocabulary"]

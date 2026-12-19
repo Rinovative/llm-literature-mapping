@@ -70,7 +70,9 @@ A literature project is a folder, created by `init`:
 ├── fetched/       # open-access PDFs the fetch downloaded (never in Git)
 ├── pdfs/          # filed PDFs, flat, named by key (never in Git)
 ├── reports/       # reports of the commands
-└── outputs/       # built outputs <name>_<YYYY-MM-DD_HHMM>.html|xlsx|pptx|bib and bib-subset files (never in Git)
+├── outputs/       # built outputs <name>_<YYYY-MM-DD_HHMM>.html|xlsx|pptx|bib and bib-subset files (never in Git)
+├── architecture.json  # optional, never written by init: modules, sections, development stages and data flows; adds the tab «Architektur» to the page
+└── architecture/  # with it: lanes.svg (the lower lane diagram) and the stage figures architecture.json names
 ```
 
 The tool runs on Linux, and on Windows through WSL with the project folders inside the WSL file system (not tested there); macOS is not supported yet. The project lock needs a local Linux file system (the allowlist `LOCAL_TYPES` in `llm_literature_mapping/common/common_locks.py`): a writer on another node of a network file system is not excluded, and a project folder on a Windows drive under `/mnt/` is refused.

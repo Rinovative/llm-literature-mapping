@@ -4,10 +4,11 @@ Responsibilities:
   - Hold the project lock (`common.locks.hold_project`, on a local file system) from the one load of the project to the
     last publication, so every output shows one state of the project
   - Build the outputs `settings.outputs` names, each in memory: the page (`outputs_graph_data.project_graph`,
-    `outputs_graph_layout.compute_overview`, `outputs_graph_page.render_page` with the PDF base `../pdfs/`), the
-    workbook (`outputs_xlsx.build_xlsx`) and the deck (`outputs_slides.build_slides`), each dark unless
-    `settings.light_outputs` names it, the deck on the project's slide template of its theme when one is set; and on
-    every build, whatever `settings.outputs` lists, the `.bib` of the shown works (`outputs_bib.render`)
+    `outputs_graph_layout.compute_overview`, `outputs_graph_page.render_page` with the PDF base `../pdfs/` and the
+    project's architecture extension), the workbook (`outputs_xlsx.build_xlsx`) and the deck
+    (`outputs_slides.build_slides`), each dark unless `settings.light_outputs` names it, the deck on the project's
+    slide template of its theme when one is set; and on every build, whatever `settings.outputs` lists, the `.bib` of
+    the shown works (`outputs_bib.render`)
   - Render the check report (`outputs_report.render_report`) from the same load, with the `.bib` diagnostics
   - Publish each under the new name `<name>_<YYYY-MM-DD_HHMM>.<html|xlsx|pptx|bib>` in `outputs/` and the report as
     `reports/build-<YYYY-MM-DD_HHMM>.md` (both folders created when missing) through the project's write slot
@@ -139,7 +140,8 @@ def build_outputs(project: Path, cache: Path, *, now: dt.datetime, date: dt.date
         dark = {kind: kind not in settings.light_outputs for kind in _ORDER}
         if "html" in paths:
             graph = graph_data.project_graph(loaded)
-            rendered = graph_page.render_page(graph, graph_layout.compute_overview(graph), pdf_base=_PDF_BASE, dark=dark["html"])
+            geometry = graph_layout.compute_overview(graph)
+            rendered = graph_page.render_page(graph, geometry, pdf_base=_PDF_BASE, dark=dark["html"], architecture=loaded.architecture)
             built["html"], page = rendered.html.encode("utf-8"), rendered.diagnostics
         if "xlsx" in paths:
             built["xlsx"], workbook = xlsx.build_xlsx(loaded, dark=dark["xlsx"])

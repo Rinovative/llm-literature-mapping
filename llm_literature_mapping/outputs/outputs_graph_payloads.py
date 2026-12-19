@@ -7,6 +7,7 @@ Responsibilities:
   - Add what the renderer needs beyond those shapes: the build-time positions, regions, captions and routes of the
     geometry, the evidence status of every shown item with its locators (decision 3), the contribution of a work, the
     colouring the page starts with (`ui.paperColors`, year or tier) and the project's labels in its language
+  - Add the project's architecture extension as `architecture` when it has one (module notes)
 
 Design principles:
   - Pure and deterministic: the inputs stay unchanged, every mapping is ordered, the same inputs give the same payloads
@@ -53,16 +54,21 @@ Notes:
   work to its further clusters, `positions` every node to its centre, `labels` every labelled node to its label lines,
   their roles and its box (`labelMetrics`: the font size, line height and halo of every role); `paths` are the
   geometry's routes by `<source>|<target>`.
+  Architecture: the document of `project_architecture` with its aliases, without unset (null) optional values, its figure
+  paths and `manual_figures`; module, variant and basis work links keep only the works the projection shows, so the
+  exclusions apply; `figures` maps each stage and manual-only module to its SVG text and `lanes.svg` holds the lane
+  diagram, both inline, so they take the page's palette offline. The geometry never sees the extension.
 
 """
 
 import copy
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 from urllib.parse import quote
 
+from llm_literature_mapping.project import project_architecture as architecture_module
 from llm_literature_mapping.project import project_schema as schema
 
 from . import outputs_checks as checks
@@ -463,7 +469,29 @@ class _Adapter:
         }
 
 
-def page_payloads(graph: graph_data.GraphData, geometry: graph_layout.OverviewGeometry, *, pdf_base: str | None) -> dict[str, Any]:
+def _architecture(extension: architecture_module.Extension, shown: Collection[str]) -> dict[str, Any]:
+    """Return the architecture document with only the shown works linked, the figures and the lane diagram inline (module notes)."""
+    data = extension.document.model_dump(mode="json", by_alias=True, exclude_none=True)
+    for module in data["modules"].values():
+        module["works"] = [key for key in module["works"] if key in shown]
+    data["variants"] = {
+        key: [[short, detail, [work for work in works if work in shown]] for short, detail, works in entries]
+        for key, entries in data["variants"].items()
+    }
+    data["basis"] = {scope: {key: reason for key, reason in reasons.items() if key in shown} for scope, reasons in data["basis"].items()}
+    for stage in data["stages"]:
+        del stage["figure"]
+    del data["manual_figures"]
+    return data | {"figures": dict(extension.figures), "lanes": data["lanes"] | {"svg": extension.lanes}}
+
+
+def page_payloads(
+    graph: graph_data.GraphData,
+    geometry: graph_layout.OverviewGeometry,
+    *,
+    pdf_base: str | None,
+    architecture: architecture_module.Extension | None = None,
+) -> dict[str, Any]:
     """Map a projection and its overview geometry onto the renderer's payloads.
 
     Parameters
@@ -474,18 +502,20 @@ def page_payloads(graph: graph_data.GraphData, geometry: graph_layout.OverviewGe
         Its overview geometry (`outputs_graph_layout.compute_overview`), holding exactly the projection's nodes.
     pdf_base : str | None
         Prefix of a filed PDF's percent-encoded name, relative to the page; None writes no PDF links.
+    architecture : project_architecture.Extension | None
+        The project's architecture extension; None writes no `architecture` member.
 
     Returns
     -------
     dict[str, Any]
-        `dataset`, `atlas`, `paths`, `webAccess`, `ui` and `base` (the extent of the overview), in the shapes of the
-        module notes.
+        `dataset`, `atlas`, `paths`, `webAccess`, `ui`, `base` (the extent of the overview) and, with an extension,
+        `architecture`, in the shapes of the module notes.
 
     """
     adapter = _Adapter(graph, pdf_base)
     bounds = geometry.bounds or (0.0, 0.0, 0.0, 0.0)
     web_access = {node.id: [_link(link) for link in node.work.access] for node in graph.nodes if node.work is not None and node.work.access}
-    return {
+    payloads = {
         "dataset": adapter.dataset(),
         "atlas": adapter.atlas(geometry),
         "paths": {key: {"points": [list(point) for point in points]} for key, points in sorted(geometry.paths.items())},
@@ -493,3 +523,6 @@ def page_payloads(graph: graph_data.GraphData, geometry: graph_layout.OverviewGe
         "ui": adapter.ui(),
         "base": {"width": bounds[2], "height": bounds[3]},
     }
+    if architecture is not None:
+        payloads["architecture"] = _architecture(architecture, set(adapter.works))
+    return payloads

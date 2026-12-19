@@ -12,9 +12,12 @@ Responsibilities:
     «Erhaltungsgrössen» filter offering single codes only and finding a combined cell by each of them; a tier key
     kept inside its attribute; links only to http(s) or relative targets; the status, locators and text of every
     evidence item with exact counts; the four «Prüfstand» choices, also under a legend preview; a hostile title shown
-    as text; no Architektur tab without an extension; the dark start of a dark build under a light system setting and
-    the toggle to light, the light start of a light build under a dark system setting and a stored choice winning over
-    it; an English project without German interface words and with the German page's «Datensatz» link
+    as text; no Architektur tab without an extension; with one (the test-owned architecture on an English project at
+    1440 px) the tab drawing every module, a stage fading in the lane diagram what it lacks and marking what it adds, a
+    selected module showing its work, the dark theme repainting the diagram and its key ribbon, English control labels
+    and badges, and a toolbar menu opening over the stage controls; the dark start
+    of a dark build under a light system setting and the toggle to light, the light start of a light build under a dark
+    system setting and a stored choice winning over it; an English project without German interface words and with the German page's «Datensatz» link
   - Every browser test asserts on close that the page raised no error and requested nothing but itself
 
 Design principles:
@@ -37,10 +40,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 import test_outputs_legacy_dataset as legacy
+import test_project_architecture as architecture
 
 from llm_literature_mapping.outputs import outputs_graph_data as graph_data
 from llm_literature_mapping.outputs import outputs_graph_layout as graph_layout
 from llm_literature_mapping.outputs import outputs_graph_page as graph_page
+from llm_literature_mapping.project import project_architecture
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
@@ -454,6 +459,57 @@ def test_a_light_build_starts_light_under_a_dark_system_setting_and_a_stored_cho
         again.wait_for_timeout(100)
     assert again.evaluate("document.documentElement.dataset.theme") == "dark"
     opened.close()
+
+
+_ARCHITECTURE = """() => ({
+  components: [...document.querySelectorAll('#archPhases .component')].map(c => c.dataset.block),
+  added: [...document.querySelectorAll('#archPhases [data-stage-added]')].map(c => c.dataset.block || c.dataset.choice),
+  ghosts: [...document.querySelectorAll('#builtDiagram .ghost')].map(g => g.dataset.parts),
+  canvas: getComputedStyle(document.querySelector('#archPhases .archCanvas')).backgroundColor,
+  ribbon: Math.max(...getComputedStyle(document.querySelector('#archRibbon')).backgroundColor.match(/\\d+/g).slice(0, 3).map(Number)),
+  badges: [...document.querySelectorAll('#archPhases .stageNewBadge text')].map(t => t.textContent),
+  works: document.querySelectorAll('#archBoard .archPublication').length,
+  controls: document.querySelector('#archStageControls').innerText})"""
+# Whether the open «Erhaltungsgrössen» menu covers the stage controls where both lie (the toolbar stacks above them).
+_MENU_OVER_STAGES = """() => {
+  const menu = document.querySelector('#conserveDrop .facetMenu').getBoundingClientRect();
+  const bar = document.querySelector('#archStageControls').getBoundingClientRect();
+  const top = Math.max(menu.top, bar.top), bottom = Math.min(menu.bottom, bar.bottom);
+  return bottom > top && !!document.elementFromPoint((menu.left + menu.right) / 2, (top + bottom) / 2).closest('#conserveDrop'); }"""
+
+
+def test_the_architecture_tab_draws_switches_stages_and_themes_with_english_controls(browser: "Browser", tmp_path: Path) -> None:
+    project = legacy._project("en")
+    architecture.write(tmp_path / "project", legacy._KEYS)
+    errors: list[str] = []
+    extension = project_architecture.load(tmp_path / "project", set(project.works), errors)
+    graph = graph_data.project_graph(project)
+    page = graph_page.render_page(graph, graph_layout.compute_overview(graph), pdf_base="pdfs/", dark=False, architecture=extension)
+    (tmp_path / "graph.html").write_text(page.html, encoding="utf-8")
+    opened = _Tab(browser, tmp_path / "graph.html")
+    tab = opened.page
+    tab.click('[data-map-layout="architecture"]')  # the first visit opens the first stage
+    first = tab.evaluate(_ARCHITECTURE)
+    tab.click("#archStageNext")
+    tab.click('#archPhases [data-block="M1"]')
+    second = tab.evaluate(_ARCHITECTURE)
+    tab.click("#themeToggle")
+    dark = tab.evaluate(_ARCHITECTURE)
+    tab.click("#conserveTitle")
+    menu_over_stages = tab.evaluate(_MENU_OVER_STAGES)
+    opened.close()
+    assert errors == []
+    assert (first["components"], second["components"]) == (["M1", "M2"], ["M1", "M2", "M3"])
+    assert (first["added"], second["added"]) == (["section0"], ["M2-1", "section1"])  # a wholly new section carries one mark
+    assert first["badges"] == ["NEW"]
+    assert (first["ghosts"], second["ghosts"]) == (["M1 M3", "M3"], [])  # the lane diagram fades what the stage lacks
+    assert (first["works"], second["works"]) == (0, 1)  # the selected module shows its work
+    assert second["canvas"] != dark["canvas"]
+    assert (second["ribbon"] > 200, dark["ribbon"] < 80) == (True, True)  # the key ribbon follows the theme
+    assert menu_over_stages
+    assert "Adjust blocks" in dark["controls"]
+    assert "3 of 3 blocks shown" in dark["controls"]
+    assert [word for word in _GERMAN if word in dark["controls"]] == []
 
 
 def test_an_english_project_shows_no_german_interface_word(browser: "Browser", tmp_path: Path) -> None:

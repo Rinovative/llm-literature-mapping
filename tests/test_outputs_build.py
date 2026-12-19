@@ -13,20 +13,26 @@ Responsibilities:
     template whose real path leaves the project refuses the build
   - Check that a second build in the same minute refuses and leaves the first files and report unchanged, and that a lock
     another process holds refuses the build before anything is written
+  - Check the architecture extension end to end: a project with one embeds it in the page's payload with its current
+    work keys, its figures and its lane diagram; a project without has no payload member; a broken work reference
+    refuses the build with its field before anything is written
 
 Design principles:
   - The project is the two-work project of test_outputs_xlsx listing all three outputs; the mount table is the test's,
     so the local file system check does not depend on the machine
+  - The architecture is test_project_architecture's test-owned one
 
 This module does NOT:
   - Test the content of the outputs or of the report (their own tests)
 """
 
 import datetime as dt
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+import test_project_architecture as architecture
 from test_common_locks import held
 from test_outputs_xlsx import ALPHA, BETA, SETTINGS, _write_project
 
@@ -53,6 +59,13 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _build(folder: Path) -> build.BuildResult:
     return build.build_outputs(folder, folder.parent / "cache", now=NOW, date=NOW.date())
+
+
+def _payload(page: Path) -> dict[str, Any]:
+    """Return the JSON payload a built page embeds."""
+    text = page.read_text(encoding="utf-8")
+    start = text.index('id="graph-data">') + len('id="graph-data">')
+    return json.loads(text[start : text.index("</script>", start)])
 
 
 def _probe(folder: Path) -> None:
@@ -87,7 +100,27 @@ def test_a_build_writes_the_dated_outputs_under_the_lock_through_the_slot(projec
     assert result.report == project.resolve() / "reports" / "build-2026-12-19_1405.md"
     assert result.report.read_text(encoding="utf-8").startswith("# Build check report 2026-12-19_1405\n")
     assert "../pdfs/" in result.files[0].read_text(encoding="utf-8")
+    assert "architecture" not in _payload(result.files[0])  # no extension, no tab
     assert None not in (result.page, result.xlsx, result.slides)
+
+
+def test_a_project_with_an_architecture_embeds_it_with_its_current_work_keys(project: Path) -> None:
+    architecture.write(project, [ALPHA, BETA])
+    embedded = _payload(_build(project).files[0])["architecture"]
+    assert embedded["modules"]["M2"]["works"] == [ALPHA, BETA]
+    assert embedded["variants"]["M2"][1] == ["B", "Variante B", [BETA]]
+    assert embedded["basis"] == {"M1": {ALPHA: "Vorlage des Kerns."}}
+    assert embedded["figures"] == {"S1": architecture.FIGURE, "S2": architecture.FIGURE}
+    assert embedded["lanes"]["svg"] == architecture.LANES
+    assert "figure" not in embedded["stages"][0]  # the figure travels inline, not as a path
+
+
+def test_a_broken_work_reference_refuses_the_build_with_its_field_before_anything_is_written(project: Path) -> None:
+    architecture.write(project, [ALPHA, "2099_Nobody_Missing"])
+    with pytest.raises(ValueError, match=r"architecture\.json: modules\.M2\.works: '2099_Nobody_Missing' is not a work key"):
+        _build(project)
+    assert not (project / "outputs").exists()
+    assert not (project / "reports").exists()
 
 
 @pytest.mark.parametrize("light", ["html", "xlsx", "pptx"])

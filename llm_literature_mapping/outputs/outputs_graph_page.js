@@ -734,6 +734,11 @@ function paintFacetControls(){
  empty.hidden=Boolean(facetOutsideId)||!(facetEnabled()&&!result.length);
 }
 function updatePaperFacets(removing=false,methodsChanged=false){
+ if($('#panel').classList.contains('archActive')){
+  retainedArchPaper=removing?openPublication:null;
+  if(methodsChanged)renderTags();else paintFacetControls();
+  renderArchitecture();return;
+ }
  retainedFacetFocus=removing?S.sel:null;
  makeScene();
  if(!facetOutsideId)retainedFacetFocus=null;
@@ -1176,7 +1181,7 @@ function initDepthInput(){
 }
 
 function releaseToNetwork(event){
- if(!clusterScope&&!S.localMode&&!S.sel&&!S.edge&&!S.hover&&!S.hoverEdge)return;
+ if(!networkCarry&&!clusterScope&&!S.localMode&&!S.sel&&!S.edge&&!S.hover&&!S.hoverEdge)return;
  const previous=S.sel;
  clusterScope='';clearSelection();
  dismissedNode=previous;
@@ -1605,10 +1610,15 @@ function appendNodeDegree(container,id,pair=nodeDegrees(id)){
 function updateDetail(){
  syncClusterContext();
  syncLocalControls();
- const id=S.sel,g=groups.get(id);
- const edge=S.edge&&scene.edges.find(e=>e.id===S.edge);
+ const architecture=$('#panel').classList.contains('archActive');
+ const id=architecture?(openPublication||archCarryNode):S.sel,g=groups.get(id);
+ syncSelectionBadge(architecture);
+ const edge=architecture?archEvidence.get(openArchEdge):S.edge&&scene.edges.find(e=>e.id===S.edge);
  const el=$('#info');rememberBranches(el);syncGuideMenus();
- el.hidden=false;
+ const context=architecture&&architectureBlock?{key:architectureBlock,choice:activeVariant}:!architecture?networkCarry:null;
+ if(context&&!id&&!edge){el.hidden=false;el.innerHTML=blockCard(context.key,context.choice,architecture);return}
+ el.hidden=architecture&&!id&&!edge;
+ if(el.hidden){el.textContent='';return}
  if(edge){
   el.innerHTML='<section class="infobox"><div>'+familyMark(edge.t)+'</div><h2>'+evidenceHeading(edge)+'</h2>'+evidenceFor(edge)+'</section>';
   return;
@@ -1630,8 +1640,16 @@ function updateDetail(){
    directionSection(outgoing,id,'out','Ausgehend · Pfeil beginnt hier',false)+
    directionSection(incoming,id,'in','Eingehend · Pfeil endet hier',false)+'</section>';
   el.innerHTML=card+evidence;
-  if(id===facetOutsideId)el.querySelector('.infobox h2').insertAdjacentHTML('afterend','<p class="facetNote" data-filter-exception="true">Die Auswahl liegt ausserhalb der aktiven Filter und zählt nicht als Treffer.</p>');
-  appendNodeDegree(el,id);
+  if(architecture&&openPublication&&shownCore.has(id)){
+   const reasons=shownCore.get(id);
+   el.querySelector('.paperSummary')?.insertAdjacentHTML('afterend','<p class="basisUse"><strong>Umsetzungsvorlage · '+esc(scopedBlock(architectureBlock,activeVariant).name)+'</strong><br>'+esc(reasons.join(' '))+'</p>');
+  }
+  if(architecture?id===retainedArchPaper:id===facetOutsideId)el.querySelector('.infobox h2').insertAdjacentHTML('afterend','<p class="facetNote" data-filter-exception="true">Die Auswahl liegt ausserhalb der aktiven Filter und zählt nicht als Treffer.</p>');
+  if(architecture&&openPublication){
+   const shown=Array.from(archEvidence.values());
+   const pair={visible:directDegreeIndex(shown).get(id)||emptyDegree,total:registerDegree.get(id)||emptyDegree};
+   appendNodeDegree(el,id,pair);
+  }else appendNodeDegree(el,id);
   return;
  }
  el.innerHTML='<details class="evidence globalEvidence"'+branchAttributes('all',false)+'><summary>Verbindungen im sichtbaren Netz <span class="branchCount">'+scene.edges.length+'</span></summary><div class="groupsBody"></div></details>';
@@ -2382,6 +2400,7 @@ function highlight(){
  $('#readout').innerHTML=esc(note)+(chosen&&chosen===facetOutsideId&&!direct?' · ausserhalb der Filter':'')+(chosen&&!direct?nodeDegreeMarkup(chosen):'')+(go?' <button class="jumpDetail" data-show-detail>Details</button>':'');showLegendEmphasis();if(S.localMode&&S.localCompact)drawClusterRegions();
 }
 function paintNetwork(){
+ if($('#panel').classList.contains('archActive')){legendOnly();renderArchitecture();return}
  if(typeof edgeTooltip!=='undefined'&&tipEdge)cancelEdgeTip();
  makeScene();if(!S.fit)fitAll();scene.labelMap=labelPositions(scene.nodes);const changed=wireGeometry();if(changed)drawPaths();if(S.localCompact&&typeof showNeighborEllipse==='function')showNeighborEllipse(S.localAnchor,localPositions);
  $('#nodes').innerHTML=diagramNodes();
@@ -2534,7 +2553,7 @@ function showLegendEmphasis(){
 }
 function setLegendPeek(button){
  clearTimeout(legendPreviewTimer);legendPreviewTimer=0;
- if(button===legendMuted)button=null;
+ if(button===legendMuted||$('#panel').classList.contains('archActive'))button=null;
  if(button&&paperModeOf(button.dataset.legendNode)&&paperModeOf(button.dataset.legendNode)!==S.paperColorMode)button=null;
  const next=button?{dim:button.hasAttribute('data-legend-node')?'node':'rel',key:button.dataset.legendNode||button.dataset.legendRel}:null;
  if(legendPeek?.dim===next?.dim&&legendPeek?.key===next?.key)return;
@@ -2556,7 +2575,7 @@ function activeLegendButton(){
 }
 function initLegendPreview(){
  const keys=$('#mapKeys');
- const buttonFor=element=>element?.closest?.('[data-legend-node],[data-legend-rel]')||null;
+ const buttonFor=element=>$('#panel').classList.contains('archActive')?null:element?.closest?.('[data-legend-node],[data-legend-rel]')||null;
  const isInside=el=>el&&keys.contains(el);
  keys.addEventListener('pointerover',e=>{
   if(e.pointerType==='touch')return;
@@ -2611,11 +2630,13 @@ function legendMarkup(dimension){
  const help=isNode?'Knoten und Farben lesen':'Verbindungen lesen';
  const commands='<span class="legendActions"><button type="button" data-legend-all="'+dimension+'" aria-label="Alle '+title+'typen einblenden">Alle</button><button type="button" data-legend-none="'+dimension+'" aria-label="Alle '+title+'typen ausblenden">Keine</button></span>';
  const rings=tierDefinitions.slice(0,2).map(t=>'<span><i class="tierRing'+t.index+'"></i>'+esc(t.code)+'</span>').join('');
- return '<div class="legendHead"><strong>'+title+'</strong>'+commands+'<span class="legendActiveCount" data-legend-count aria-label="Aktive Typen"></span></div>'+rows+(isNode?(rings?'<p class="yearTierNote"><span>Rand bei Jahresfärbung</span>'+rings+'</p>':'')+checkMarkup():'')+
+ return '<div class="legendHead"><strong>'+title+'</strong>'+commands+'<span class="legendActiveCount" data-legend-count aria-label="Aktive Typen"></span>'+(isNode||!ARCH?'':'<span id="archEdgeCount" aria-live="polite"></span>')+'</div>'+rows+(isNode?(rings?'<p class="yearTierNote"><span>Rand bei Jahresfärbung</span>'+rings+'</p>':'')+checkMarkup()+(ARCH?architectureRoleMarkup():''):'')+
   '<button class="legendHelpButton" type="button" data-legend-help="'+dimension+'" id="'+dimension+'LegendHelp" aria-expanded="false" aria-controls="'+dimension+'LegendGuide">'+help+'</button>';
 }
 function legendScope(isNode){
- return {keys:isNode?currentLegendNodeKinds():Object.keys(kind),active:isNode?S.nodeKinds:S.types};
+ const arch=$('#panel').classList.contains('archActive');
+ const keys=isNode?(arch?paperModeKeys[S.paperColorMode]:currentLegendNodeKinds()):(arch?archRelations:Object.keys(kind));
+ return {arch,keys,active:isNode?S.nodeKinds:arch?archEdgeSelection:S.types};
 }
 function batchLegend(keys,active,show){
  for(const key of keys){if(show)active.add(key);else active.delete(key)}
@@ -2628,20 +2649,27 @@ function checkMarkup(){
 function legendOnly(){
  for(const [element,dimension] of [[$('#nodeLegend'),'node'],[$('#lineLegend'),'rel']]){
   const isNode=dimension==='node';
-  const {keys,active}=legendScope(isNode);
+  const {arch,keys,active}=legendScope(isNode);
   if(!element.hasAttribute('data-built')){
    element.innerHTML=legendMarkup(dimension);
    element.setAttribute('data-built','1');element.setAttribute('role','group');
   }
-  const selected=keys.filter(k=>active.has(k)).length,total=keys.length;
+  const roleKeys=arch&&isNode?Object.keys(archRoleNames):[];
+  const selected=keys.filter(k=>active.has(k)).length+roleKeys.filter(k=>archPaperRoles.has(k)).length;
+  const total=keys.length+roleKeys.length;
   const count=element.querySelector('[data-legend-count]');
   count.textContent=selected+'/'+total;
   count.setAttribute('aria-label',selected+' von '+total+' Typen aktiv');
   element.querySelector('[data-legend-all]').disabled=selected===total;
   element.querySelector('[data-legend-none]').disabled=selected===0;
   for(const button of element.querySelectorAll('.legendToggle')){
+   const role=button.dataset.archRole;
    const key=isNode?button.dataset.legendNode:button.dataset.legendRel;
-   button.setAttribute('aria-pressed',String(active.has(key)));
+   button.setAttribute('aria-pressed',String(role?archPaperRoles.has(role):active.has(key)));
+   if(!isNode&&archRelations.includes(key)){
+    button.querySelector('span').textContent=arch?archTypes[key]:kind[key].v;
+    button.setAttribute('aria-label',arch?archTypes[key]:kind[key].v);
+   }
   }
   for(const button of element.querySelectorAll('[data-check]'))button.setAttribute('aria-pressed',String(S.check===button.dataset.check));
   for(const button of element.querySelectorAll('.legendFamilyToggle')){
@@ -2692,15 +2720,23 @@ function changeLegend(event){
  const btn=event.target.closest('button');if(!btn)return;
  legendMuted=(legendPointerOn===btn||legendFocusOn===btn)?btn:null;setLegendPeek(null);
  const dimension=event.currentTarget.id==='nodeLegend'?'node':'rel',isNode=dimension==='node';
- const {active,keys}=legendScope(isNode);
+ const {arch,active,keys}=legendScope(isNode);
  if(btn.hasAttribute('data-legend-help')){
   setLegendHelp(dimension,btn.getAttribute('aria-expanded')!=='true');return;
  }
  if(btn.dataset.check){S.check=btn.dataset.check;legendOnly();highlight();updateDetail();return}
+ const role=btn.dataset.archRole;
  const targetFamily=legendFamilies.find(f=>f.id===btn.dataset.legendGroup);
  const nextMode=isNode&&(targetFamily?.paperMode||paperModeOf(btn.dataset.legendNode));
  if(btn.hasAttribute('data-legend-all')||btn.hasAttribute('data-legend-none')){
-  batchLegend(keys,active,btn.hasAttribute('data-legend-all'));
+  const show=btn.hasAttribute('data-legend-all');
+  batchLegend(keys,active,show);
+  if(arch&&isNode)batchLegend(Object.keys(archRoleNames),archPaperRoles,show);
+ }else if(role&&arch){
+  const show=!archPaperRoles.has(role)||event.shiftKey;
+  if(event.shiftKey)archPaperRoles.clear();
+  if(show){archPaperRoles.add(role);if(!keys.some(k=>active.has(k)))batchLegend(keys,active,true)}
+  else archPaperRoles.delete(role);
  }else if(nextMode&&nextMode!==S.paperColorMode){
   switchPaperMode(nextMode,btn.dataset.legendNode,!!btn.dataset.legendNode&&event.shiftKey);
  }else if(targetFamily){
@@ -2711,9 +2747,14 @@ function changeLegend(event){
   if(!keys.includes(key))return;
   if(event.shiftKey){
    batchLegend(keys,active,false);active.add(key);
-   if(!isNode)ensureRelationEndpoints(key);
+   if(!arch&&!isNode)ensureRelationEndpoints(key);
   }else if(active.has(key))active.delete(key);else active.add(key);
  }else return;
+ if(arch){
+  if(isNode&&!role&&!btn.hasAttribute('data-legend-none')&&!archPaperRoles.size&&paperModeKeys[S.paperColorMode].some(k=>active.has(k)))batchLegend(Object.keys(archRoleNames),archPaperRoles,true);
+  if(isNode)retainedArchPaper=null;
+  legendOnly();renderArchitecture();return;
+ }
  makeScene();
  if(S.sel&&!scene.idSet.has(S.sel)){
   clearSelection();setHash(null,'');
@@ -2815,13 +2856,21 @@ mapBar.addEventListener('scroll',()=>{
  const x=Number(mapBar.dataset.left)+(offset+mapBar.clientWidth/2)/physicalScale();
  S.cam={x,y:S.cam.y};applyCamera();
 });
-let footerSpace=0;
+let footerWidth=-1,footerSpace=0;
 function sizeMapWindow(){
  const panel=$('#panel');
  const immersive=panel.classList.contains('immersive');
- footerSpace=document.querySelector('.legendbar').getBoundingClientRect().height+mapBar.offsetHeight+(immersive?0:48);
+ const arch=panel.classList.contains('archActive');
+ if(arch)measureFixedArchHeader();
+ if(!arch||footerWidth!==(immersive?-panel.clientWidth:panel.clientWidth)){ // the architecture keeps the map's footer space
+  if(arch)panel.classList.remove('archActive');
+  footerSpace=document.querySelector('.legendbar').getBoundingClientRect().height+mapBar.offsetHeight+(immersive?0:48);
+  footerWidth=immersive?-panel.clientWidth:panel.clientWidth;
+  if(arch)panel.classList.add('archActive');
+ }
  const y=visual.getBoundingClientRect().top+(immersive?0:window.scrollY),below=footerSpace;
- const h=Math.round(Math.max(window.innerWidth<=650?170:190,window.innerHeight-y-below));
+ const readingHeight=arch&&!immersive?stageArchReadingHeight():0;
+ const h=Math.round(Math.max(readingHeight,window.innerWidth<=650?170:190,window.innerHeight-y-below));
  const height=h+'px';
  if(visual.style.getPropertyValue('--map-window')!==height)visual.style.setProperty('--map-window',height);
 }
@@ -2987,7 +3036,7 @@ function chooseTopic(id,center=true){
 
 function closeSearch(){guidePicker.close();$('#matches').innerHTML='';$('#search').value='';$('#tagDrop').open=false}
 function setHash(key,value){const next=key?'#'+key+'='+encodeURIComponent(value):location.pathname+location.search;try{history.replaceState(null,'',next)}catch(error){}}
-function clearSelection(retainLocal=false,keepFacetFocus=false){if(!keepFacetFocus){retainedFacetFocus=null;facetOutsideId=null}if(!retainLocal)exitLocalView();S.sel=S.hover=S.edge=S.hoverEdge=S.hintVariant=null;S.expanded.clear();S.activeGroups.clear();S.compare.clear();S.allProof=false}
+function clearSelection(retainLocal=false,keepFacetFocus=false){networkCarry=null;if(!keepFacetFocus){retainedFacetFocus=null;facetOutsideId=null}if(!retainLocal)exitLocalView();S.sel=S.hover=S.edge=S.hoverEdge=S.hintVariant=null;S.expanded.clear();S.activeGroups.clear();S.compare.clear();S.allProof=false}
 function showAround(id){if(S.localMode&&S.localCompact){frameLocalNodes(1);return}const q=coordinates.get(id);if(q&&S.fit)cameraTo(S.localMode?S.zoom:nativeZoom(),q.x,q.y)}
 function selectPaper(id,opts={}){
  if(!papers[id])return;const same=S.sel===id;clearSelection(!same||opts.force,same&&opts.force);
@@ -3020,6 +3069,7 @@ function revealIfHidden(id){
 function search(){
  const qs=norm($('#search').value.trim()).split(/\s+/).filter(Boolean);
  if(!qs.length){$('#matches').innerHTML='';return}
+ if($('#panel').classList.contains('archActive')){searchArchitecture(qs);return}
  const match=t=>qs.every(q=>norm(t).includes(q)),opts=[];
  for(const r of D.resources){
   const words=[r.resource,r.provider,r.description,resourceTypes[r.kind].single,...paperTags(r.id)];
@@ -3034,6 +3084,7 @@ function search(){
  $('#matches').innerHTML=opts.length?opts.slice(0,18).map(([t,id,title,cap])=>'<button data-find="'+esc(id)+'" data-kind="'+t+'">'+esc(title)+'<small>'+esc(cap)+'</small></button>').join(''):'<div style="padding:8px">Keine Treffer</div>';
 }
 function clickItem(cmd,id,fromSearch=false){
+ if(['archBlock','archChoice','archPaper'].includes(cmd)){openArchResult(cmd,id);return}
  if(cmd==='resource')cmd='paper';
  if(cmd==='topic'){chooseTopic(id);return}
  if(['paper','approach','idea'].includes(cmd))revealIfHidden(id);
@@ -3053,6 +3104,7 @@ function onNode(id,event){
  if(papers[id])selectPaper(id,{center:true});else selectApproach(id,{center:true});
 }
 function readRoute(){const qs=new URLSearchParams(location.hash.slice(1));
+ if($('#panel').classList.contains('archActive')&&['resource','topic','method','idea','approach','paper','workideas'].some(k=>qs.has(k)))setMapLayout('clusters');
  const rid=qs.get('resource');if(resourceById[rid]){revealIfHidden(rid);selectPaper(rid,{force:true,center:true});return}const old=legacyQuestions.get(qs.get('topic'));if(old){home(true);$('#search').value=old;search();return}
  if(topics.has(qs.get('topic'))){chooseTopic(qs.get('topic'));return}const id=qs.get('method')||qs.get('idea')||qs.get('approach')||qs.get('paper')||qs.get('workideas');if(id)revealIfHidden(id);
  if(methodGroups.has(qs.get('method')))selectApproach(qs.get('method'),{force:true,center:true});
@@ -3148,13 +3200,33 @@ function hoverAtPointer(e){
 }
 
 function ctrlZoom(factor){
+ if($('#panel').classList.contains('archActive')){zoomArch('map',factor);return}
  scaleAt(factor,S.cam.x,S.cam.y);
 }
 $('#more').onclick=()=>ctrlZoom(1.45);$('#less').onclick=()=>ctrlZoom(1/1.45);
-$('#home').onclick=()=>home();
-$('#panel').addEventListener('click',e=>{if(e.target.closest('[data-fit-arch]'))fitAll()});
+$('#home').onclick=()=>{
+ if($('#panel').classList.contains('archActive')){resetArchCamera('map');revealArchBlock(null);return}
+ home();
+};
+$('#panel').addEventListener('click',e=>{
+ if(!$('#panel').classList.contains('archActive')){if(e.target.closest('[data-fit-arch]'))fitAll();return}
+ const choice=e.target.closest('[data-block],[data-choice]'),paper=e.target.closest('[data-arch-paper]'),edge=e.target.closest('[data-relation]');
+ if(e.target.closest('[data-fit-arch]')){resetArchCamera('map');resizeArchitecture();return}
+ if(paper)toggleArchPaper(paper);
+ else if(edge)toggleArchRelation(edge);
+ else if(choice)selectArch(choice);
+ else if(e.target.closest('[data-surface]')){
+  const section=e.target.closest('[data-section]')?.querySelector('[data-block^="section"]');
+  if(section)selectArch(section);
+  else if(e.target.matches('[data-surface],[data-arch-background]'))clearDiagramSelection();
+ }
+});
 $('#full').onclick=()=>{
  guidePicker.close();
+ if($('#panel').classList.contains('archActive')){
+  const on=$('#panel').classList.toggle('immersive');$('#full').textContent=on?'Vollbild schliessen':'Vollbild';
+  requestAnimationFrame(()=>{sizeMapWindow();resizeArchitecture()});return;
+ }
  const oldScale=physicalScale(),pt=S.cam,wasFit=Math.abs(S.zoom-1)<.02;const on=$('#panel').classList.toggle('immersive');$('#full').textContent=on?'Vollbild schliessen':'Vollbild';requestAnimationFrame(()=>{sizeMapWindow();fitBounds();if(wasFit)fitAll();else cameraTo(nativeZoom()*oldScale,pt.x,pt.y);paintNetwork()})};
 function changeMethodFilter(method,selected){
  if(!Object.prototype.hasOwnProperty.call(methodNames,method))return;
@@ -3184,6 +3256,14 @@ $('#tags').onclick=e=>{
 };
 $('#search').oninput=search;$('#search').onkeydown=e=>{if(e.key==='Escape'){e.stopPropagation();closeSearch();$('#search').blur()}if(e.key==='Enter'){const first=$('#matches button');if(first)first.click()}};
 document.addEventListener('click',ev=>{const t=ev.target,find=t.closest('[data-find]'),call=t.closest('[data-cmd]');
+ if(t.closest('[data-carry-back]')){setMapLayout('architecture');return}
+ if(call&&t.closest('#info')&&$('#panel').classList.contains('archActive')){
+  const target=call.dataset.val,cmd=call.dataset.cmd;
+  if(cmd==='paper'&&originalWorks[target]&&stageKeysForPaper(target).length){openArchResult('archPaper',target);return}
+  if(['paper','resource','approach','idea','topic'].includes(cmd)){
+   setMapLayout('clusters');clickItem(cmd,target,true);focusPaperDetail();return;
+  }
+ }
  if(t.closest('[data-show-detail]')){if($('#panel').classList.contains('immersive'))$('#full').click();$('#info').scrollIntoView({block:'start'});$('#info').focus({preventScroll:true});return}
  if(!t.closest('#tagDrop'))$('#tagDrop').open=false;
  if(find){clickItem(find.dataset.kind,find.dataset.find,true);return}if(call){clickItem(call.dataset.cmd,call.dataset.val);return}if(!t.closest('.searchWrap'))$('#matches').innerHTML='';
@@ -3222,6 +3302,7 @@ window.addEventListener('hashchange',readRoute);
 // centre and CSS pixels per world unit independent of the current subset.
 let compactResizeFrame=0;
 function refreshMapFrame(){
+ if($('#panel').classList.contains('archActive'))return;
  if(!S.fit||!S.cam)return;
  if(S.localMode&&S.localCompact&&localPositions){
   const previous=neighborEllipseMaps.get(localPositions)?.aspect,v=viewport();
@@ -3241,7 +3322,7 @@ if(typeof ResizeObserver!=='undefined'){
  const mapFrameObserver=new ResizeObserver(()=>requestAnimationFrame(refreshMapFrame));
  mapFrameObserver.observe(svg);
 }
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('#panel').classList.contains('immersive'))$('#full').click();else if(document.activeElement?.closest('input,details.drop')){closeSearch()}else{releaseToNetwork();closeSearch()}}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('#panel').classList.contains('immersive'))$('#full').click();else if(document.activeElement?.closest('input,details.drop')){closeSearch()}else if($('#panel').classList.contains('archActive')){revealArchBlock(null);closeSearch()}else{releaseToNetwork();closeSearch()}}});
 
 // Each node keeps its real graph identity. Only its spatial position changes.
 let radialCache=null;
@@ -3390,6 +3471,1121 @@ function radialBackground(){
  }
  layer.innerHTML=out.join('');
 }
+/* Architecture tab, ported from the accepted page of A: the project's extension `GRAPH.architecture` (absent: no tab).
+   Both diagrams stand from the start; a stage fades what it lacks and marks what it adds. Module ids, variant choices
+   `<module>-<index>`, sections `section<i>`; a `when` holds when its modules show and its choices are chosen
+   (project_architecture). Project texts and the SVG labels stay as authored. */
+const ARCH=GRAPH.architecture;
+const archDoc=ARCH||{modules:{},core:[],requires:{},choice_requires:{},variants:{},sections:[],stages:[],manual_only:[],basis:{},project:{}};
+const archModules=archDoc.modules,archVariants=archDoc.variants,archSections=archDoc.sections;
+const archStageConfig={core:archDoc.core,requires:archDoc.requires,stages:archDoc.stages,manual_only:archDoc.manual_only,
+ groups:archSections.map(s=>({title:s.menu||s.title,ids:s.modules}))};
+const archDetailCopy={base:archDoc.base?.copy,...archDoc.manual_copy,...Object.fromEntries(archDoc.stages.map(s=>[s.id,s.copy]))};
+const archRoot=$('#architectureView');
+let architectureBlock=null,openPublication=null,retainedArchPaper=null;
+let archPaperFilters={year:new Set(periodKeys),tier:new Set(tierKeys.filter(k=>tierStatus[k]?.core))};
+let networkFilters=null;
+function readPaperFilters(){
+ const modes={year:new Set(savedPaperSelections.year),tier:new Set(savedPaperSelections.tier)};
+ modes[S.paperColorMode]=new Set(paperModeKeys[S.paperColorMode].filter(k=>S.nodeKinds.has(k)));
+ return modes;
+}
+function usePaperFilters(modes,mode){
+ for(const key of ['year','tier']){
+  savedPaperSelections[key]=new Set(modes[key]);
+  for(const type of paperModeKeys[key])S.nodeKinds.delete(type);
+ }
+ S.paperColorMode=mode;
+ for(const type of modes[mode])S.nodeKinds.add(type);
+}
+let activeVariant=null,openArchEdge=null;
+const archEdgeSelection=new Set();
+const archRelations=['extends','compares','cites'];
+const archStageCore=new Set(archStageConfig.core);
+const archStageIds=Object.keys(archModules);
+const archStageChoices=Object.entries(archVariants).flatMap(([key,vs])=>vs.map((v,i)=>key+'-'+i));
+const archStagePresets=[...archStageConfig.stages,{
+ id:'all',label:'Gesamtansicht',ids:archStageIds,visible_choices:archStageChoices,
+ added:archStageConfig.manual_only.slice(),added_choices:[],description:archDoc.all_description
+}];
+const archStageState={base:'all',modules:new Set(archStageIds),choices:new Set(archStageChoices)};
+
+function archWhen(w){
+ return !w||((w.has||[]).every(archStageHas)&&!(w.lacks||[]).some(archStageHas)&&(w.choices||[]).every(archStageChoiceHas)
+  &&!(w.no_choices||[]).some(archStageChoiceHas)&&(!w.any_choices?.length||w.any_choices.some(archStageChoiceHas)));
+}
+// The value of `field` of the first entry whose condition holds.
+function archPick(list,field){return (list||[]).find(e=>e[field]!==undefined&&archWhen(e.when))?.[field]}
+function archSemanticLabel(id,fallback){
+ return archModules[id]?.title||fallback||archModules[id]?.label||id;
+}
+function archSemanticDescription(id){
+ const text=archPick(archModules[id]?.overrides,'purpose');
+ if(text!==undefined)return text.replace('{choices}',stageScopesForBlock(id).map(key=>archVariants[id][Number(key.split('-')[1])][0]).join(', '));
+ return archModules[id]?.purpose||'';
+}
+function archSemanticSectionTitle(index){
+ const section=archSections[Number(String(index).replace(/^section/,''))];
+ return archPick(section?.titles,'text')||section?.title||'';
+}
+function archChoiceGate(choice){return (archDoc.choice_requires?.[choice]||[]).every(archStageHas)}
+function archSemanticChoiceAvailable(choice){
+ return archStageHas(choice.split('-')[0])&&archChoiceGate(choice);
+}
+function archSemanticGuidance(id){
+ return archPick(archModules[id]?.overrides,'guidance')||archModules[id]?.guidance;
+}
+function archSemanticProject(id,choice){
+ if(choice)return archDoc.project[choice];
+ return archPick(archModules[id]?.overrides,'project')??archDoc.project[id];
+}
+
+function archStageHas(key){
+ return archStageState.modules.has(key);
+}
+function archStageChoiceHas(choice){
+ return archSemanticChoiceAvailable(choice)&&archStageState.choices.has(choice);
+}
+function archStagePartHas(index){
+ return !!archSections[Number(String(index).replace(/^section/,''))]?.modules.some(archStageHas);
+}
+function archStagePresetLabel(preset){
+ return preset.id==='all'?preset.label:preset.id+' · '+preset.label;
+}
+function archStageCloseToPreset(preset){
+ return archStageState.modules.size===preset.ids.length&&preset.ids.every(archStageHas)
+  &&archStageChoices.every(c=>archStageChoiceHas(c)===preset.visible_choices.includes(c));
+}
+function archStageSetModule(id,on,altered){
+ const pending=[id],seen=new Set();
+ while(pending.length){
+  const key=pending.pop();
+  if(seen.has(key))continue;
+  seen.add(key);
+  if(on){
+   if(!archStageHas(key)){archStageState.modules.add(key);altered.add(key);}
+   pending.push(...(archStageConfig.requires[key]||[]));
+  }else{
+   if(archStageCore.has(key))continue;
+   if(archStageState.modules.delete(key))altered.add(key);
+   for(const [other,required] of Object.entries(archStageConfig.requires)){
+    if(required.includes(key))pending.push(other);
+   }
+  }
+ }
+}
+function archStageToggleMarkup(id){
+ const core=archStageCore.has(id);
+ const name=esc(archSemanticLabel(id)),desc=esc(archSemanticDescription(id));
+ const control=core
+  ?'<span class="archFixedModule" data-stage-core="'+esc(id)+'" title="'+desc+'"><span>'+name+'</span></span>'
+  :'<label class="archStageModule" title="'+desc+'"><input type="checkbox" data-stage-module="'+esc(id)+'"><span>'+name+'</span></label>';
+ const variants=(archVariants[id]||[]).map((v,i)=>{
+  const choice=id+'-'+i;
+  return '<label class="archStageChoice" title="'+esc(v[1])+'"><input type="checkbox" data-stage-choice="'+esc(choice)+'" aria-label="'+esc(archSemanticLabel(id)+' · '+v[1])+'"><span>'+esc(v[0])+'</span></label>';
+ }).join('');
+ return '<div class="archStageModuleRow">'+control+(variants?'<div class="archStageChoices" role="group" aria-label="Alternativen für '+name+'">'+variants+'</div>':'')+'</div>';
+}
+function archStageGroupOptions(group){
+ return group.ids.filter(id=>!archStageCore.has(id));
+}
+function archStageGroupChoices(group){
+ const modules=archStageGroupOptions(group);
+ return archStageChoices.filter(c=>modules.includes(c.split('-')[0])&&archChoiceGate(c));
+}
+function archStageDependencyHint(){
+ return (archDoc.hints||[]).filter(hint=>archWhen(hint.when)).map(hint=>hint.text).join(' ');
+}
+// Reserve the tallest real stage header at this width. Stage descriptions may
+// wrap differently, while the diagram below keeps the same screen origin.
+let archMeasuredHeaderWidth=0;
+function measureFixedArchHeader(){
+ const header=document.getElementById('archFixedHeader'),width=header?.clientWidth||0;
+ if(!width||width===archMeasuredHeaderWidth)return;
+ archMeasuredHeaderWidth=width;
+ // The permanent stage-detail panel lives below the map. The intrinsic
+ // chooser sizer in the fixed toolbar already accounts for every stage name.
+ header.style.minHeight='';
+ header.style.minHeight=Math.ceil(header.getBoundingClientRect().height)+'px';
+}
+
+const archSignalsByScope=Object.fromEntries(archStageConfig.manual_only.map(id=>[id,id]));
+for(const stage of archStageConfig.stages){
+ for(const key of [...stage.added,...stage.added_choices])archSignalsByScope[key]=stage.id;
+}
+function archDetailsScopeLabel(id){
+ const [block,index]=id.split('-');
+ if(index!==undefined)return archVariants[block]?.[Number(index)]?.[0]||id;
+ return archSemanticLabel(block,archModules[block]?.name||id);
+}
+function archDetailStageScopes(stage){
+ const blocks=stage.added||[];
+ return [...blocks,...(stage.added_choices||[]).filter(choice=>!blocks.includes(choice.split('-')[0]))];
+}
+function archDetailsDiff(preset){
+ const baseModules=new Set(preset.ids),baseChoices=new Set(preset.visible_choices),active=[],removed=[];
+ for(const module of archStageIds){
+  const enabled=archStageHas(module),was=baseModules.has(module);
+  if(enabled!==was)(enabled?active:removed).push(module);
+  if(!enabled)continue;
+  for(let i=0;i<(archVariants[module]||[]).length;i++){
+   const key=module+'-'+i,value=archStageChoiceHas(key);
+   if(!was){if(value)active.push(key);continue;}
+   if(value!==baseChoices.has(key))(value?active:removed).push(key);
+  }
+ }
+ return {active,removed};
+}
+// A flow's figure and copy; a stage's row opens with its question and closes with its «Wichtig, wenn …» line.
+function archDetailRow(id,stage){
+ const figure=ARCH.figures[id]||ARCH.figures[archStageConfig.stages[0].id];
+ return '<div class="archDetailRow" data-detail-flow="'+esc(id)+'">'+(stage?.question?'<p class="archStageQuestion">'+esc(stage.question)+'</p>':'')+
+  '<div class="funcFigure">'+figure+'</div><p>'+esc(archDetailCopy[id])+'</p>'+(stage?.important_when?'<p class="archStageImportant">'+esc(stage.important_when)+'</p>':'')+'</div>';
+}
+function archDetailActiveFlow(scope){
+ const [key,index]=scope.split('-');
+ const variants=archVariants[key]||[];
+ if(index===undefined&&variants.length){
+  const first=variants.findIndex((_,i)=>archStageChoiceHas(key+'-'+i));
+  if(first<0)return null;
+  scope=key+'-'+first;
+ }
+ return archSignalsByScope[scope];
+}
+function archDetailChangeList(kind,ids){
+ if(!ids.length)return '';
+ return '<div class="archDetailChanges"><strong>'+esc(kind)+'</strong><span>'+ids.map(key=>esc(archDetailsScopeLabel(key))).join(' · ')+'</span></div>';
+}
+// The lower lane diagram: a node's title as the selection names it, wrapped at its natural size.
+function archLaneTitle(text,label){
+ const sp=text.querySelectorAll('tspan');const at=label.lastIndexOf(' ',17),cut=at>0?at:label.indexOf(' ');
+ if(sp.length===2&&label.length>17&&cut>0){sp[0].textContent=label.slice(0,cut);sp[1].textContent=label.slice(cut+1);sp[0].setAttribute('dy','0');}
+ else if(sp.length===2){sp[0].textContent=label;sp[1].textContent='';sp[0].setAttribute('dy','7.5');}
+ else if(sp.length){sp[0].textContent=label;}
+}
+function renderArchStageSummary(preset,matching){
+ const root=document.getElementById('archStageDetails');
+ const all=preset.id==='all';
+ const diff=matching?{active:[],removed:[]}:archDetailsDiff(preset);
+ const sig=[preset.id,matching,...diff.active,'-',...diff.removed].join('|');
+ if(root.dataset.signature===sig)return;
+ root.dataset.signature=sig;
+ root.dataset.stage=matching?preset.id:'custom';
+ root.dataset.base=preset.id;
+ const title=document.getElementById('archStageDetailsTitle'),content=document.getElementById('archStageDetailsBody');
+ const baseName=all?'Gesamtansicht':preset.id+' · '+preset.label;
+ title.textContent=matching?baseName:'Eigene Auswahl · Basis '+baseName;
+ let overview=document.getElementById('builtDiagram');
+ if(!overview){
+  overview=document.createElement('div');overview.id='builtDiagram';root.insertBefore(overview,title);
+  overview.innerHTML='<h2>Architektur im Aufbau</h2><div class="builtScroll"></div>';overview.lastElementChild.innerHTML=ARCH.lanes.svg;
+ }
+ for(const [id,texts] of Object.entries(ARCH.lanes.titles)){
+  const label=archPick(texts,'text'),text=overview.querySelector('.node[data-parts="'+id+'"] text');
+  if(label!==undefined&&text)archLaneTitle(text,label);
+ }
+ for(const part of overview.querySelectorAll('[data-parts]')){
+  const ids=part.dataset.parts.split(' '),key=ids.join(' ');
+  const on=ids.every(archStageHas)&&!ARCH.lanes.hidden.some(rule=>rule.parts===key&&archWhen(rule.when));
+  part.classList.toggle('ghost',!on);part.style.visibility=(on||part.classList.contains('node'))?'visible':'hidden';
+  part.classList.toggle('fresh',matching&&ids.some(id=>(preset.added||[]).includes(id)||(ids.length===1&&(preset.added_choices||[]).some(v=>v.split('-')[0]===id))));
+ }
+ for(const c of overview.querySelectorAll('.cluster'))c.classList.toggle('ghost',!c.dataset.members.split(' ').some(archStageHas));
+ if(matching&&!all){
+  content.innerHTML=archDetailRow(preset.id,preset);
+  return;
+ }
+ if(matching){
+  content.innerHTML=archStageConfig.manual_only.map(id=>archDetailRow(id)).join('');
+  return;
+ }
+ const refsByFlow=new Map();
+ for(const scope of diff.active){
+  const id=archDetailActiveFlow(scope);
+  if(!id)continue;
+  if(!refsByFlow.has(id))refsByFlow.set(id,[]);
+  refsByFlow.get(id).push(scope);
+ }
+ if(!refsByFlow.size){
+  // An edited preset may remove the selected experiment entirely. The mechanical
+  // base remains available and supplies a true path for such subtractive edits.
+  const refs=archDetailStageScopes(preset).filter(scope=>scope.includes('-')?archStageChoiceHas(scope):archStageHas(scope));
+  if(!all&&refs.length&&refs.some(archDetailActiveFlow)&&!(preset.added||[]).some(scope=>!archStageHas(scope))){
+   const usable=refs.map(archDetailActiveFlow).filter(Boolean);
+   const id=usable.includes(preset.id)?preset.id:usable[0];
+   refsByFlow.set(id,refs);
+  }
+  else if(all&&refs.some(ref=>archStageConfig.manual_only.includes(ref)))for(const ref of refs.filter(r=>archStageConfig.manual_only.includes(r)))refsByFlow.set(ref,[ref]);
+  else refsByFlow.set('base',archDoc.base.scopes.filter(archStageHas));
+ }
+ const rows=[...refsByFlow.keys()].map(id=>archDetailRow(id));
+ let html=archDetailChangeList('Eingeblendet',diff.active)+archDetailChangeList('Ausgeblendet',diff.removed)+rows[0];
+ if(rows.length>1)html+='<details class="archMoreFlows"><summary>Weitere Signalwege ('+(rows.length-1)+')</summary>'+rows.slice(1).join('')+'</details>';
+ content.innerHTML=html;
+}
+
+function updateArchStageControls(note=''){
+ const panel=document.getElementById('archStageControls');
+ const i=archStagePresets.findIndex(p=>p.id===archStageState.base),preset=archStagePresets[i];
+ const matching=archStageCloseToPreset(preset);
+ renderArchStageSummary(preset,matching);
+ const picker=document.getElementById('archStageSelect');
+ const custom=picker.querySelector('option[value="custom"]');
+ custom.hidden=matching;
+ custom.textContent='Eigene Auswahl · '+(preset.id==='all'?preset.label:preset.id);
+ picker.value=matching?preset.id:'custom';
+ document.getElementById('archStageValue').textContent=picker.selectedOptions[0].text;
+ picker.title=matching?preset.description+(preset.important_when?'\n\n'+preset.important_when:''):'Angepasst auf Basis von '+archStagePresetLabel(preset);
+ const prev=document.getElementById('archStagePrev'),next=document.getElementById('archStageNext');
+ const previousStage=adjacentArchStage(i,-1),nextStage=adjacentArchStage(i,1);
+ prev.disabled=!previousStage;next.disabled=!nextStage;
+ prev.title=previousStage?'Zurück zu '+archStagePresetLabel(previousStage):'Erste Entwicklungsstufe';
+ next.title=nextStage?'Weiter zu '+archStagePresetLabel(nextStage):'Keine weitere Entwicklungsstufe';
+ prev.setAttribute('aria-label',prev.title);
+ next.setAttribute('aria-label',next.title);
+ panel.dataset.preset=matching?preset.id:'custom';
+ panel.dataset.base=preset.id;
+ for(const input of panel.querySelectorAll('[data-stage-module]')){
+  const id=input.dataset.stageModule;
+  input.checked=archStageHas(id);
+  input.parentElement.title=archSemanticDescription(id);
+  input.nextElementSibling.textContent=archSemanticLabel(id);
+ }
+ for(const input of panel.querySelectorAll('[data-stage-choice]')){
+  const choice=input.dataset.stageChoice;
+  input.disabled=!archSemanticChoiceAvailable(choice);input.checked=archStageChoiceHas(choice);
+ }
+ for(const input of panel.querySelectorAll('[data-stage-group]')){
+  const group=archStageConfig.groups[Number(input.dataset.stageGroup.replace('section',''))];
+  const ids=archStageGroupOptions(group),choices=archStageGroupChoices(group);
+  const count=ids.filter(archStageHas).length+choices.filter(archStageChoiceHas).length;
+  input.checked=count===ids.length+choices.length;
+  input.indeterminate=count>0&&!input.checked;
+ }
+ const dependency=document.getElementById('archStageDependency');
+ dependency.textContent=archStageDependencyHint();dependency.hidden=!dependency.textContent;
+ const status=archStageState.modules.size+' von '+archStageIds.length+' Bausteinen sichtbar';
+ document.getElementById('archStageStatus').textContent=note?status+' · '+note:status;
+}
+function applyArchStageChange(note=''){
+ const active=document.getElementById('panel').classList.contains('archActive');
+ const anchor=active?architectureBlock:null;
+ const old=anchor&&archView('map');
+ const before=old?{x:old.cx+old.c.x,y:old.cy+old.c.y,scale:old.scale*old.c.z}:null;
+ updateArchStageControls(note);
+ if(active)renderArchitecture();
+ if(before&&architectureBlock===anchor){
+  const now=archView('map');
+  if(now){Object.assign(now.c,{x:before.x-now.cx,y:before.y-now.cy,z:before.scale/now.scale});resizeArchitecture()}
+ }
+}
+function adjacentArchStage(index,offset){
+ if(index<0||index>=archStagePresets.length)return null;
+ return archStagePresets[index+offset]||null;
+}
+function selectArchStage(id){
+ const preset=archStagePresets.find(p=>p.id===id);if(!preset)return;
+ archStageState.base=id;archStageState.modules=new Set(preset.ids);
+ // Remember default-visible alternatives also for currently inactive modules.
+ archStageState.choices=new Set(archStageChoices.filter(c=>!archStageHas(c.split('-')[0])||preset.visible_choices.includes(c)));
+ applyArchStageChange();
+}
+function initArchStageControls(){
+ const panel=document.getElementById('archStageControls'),picker=document.getElementById('archStageSelect');
+ picker.innerHTML=archStagePresets.map(p=>'<option value="'+esc(p.id)+'">'+esc(archStagePresetLabel(p))+'</option>').join('')+
+  '<option value="custom" disabled hidden>Eigene Auswahl</option>';
+ const sizer=document.createElement('span');
+ sizer.className='archStageSizer';sizer.setAttribute('aria-hidden','true');
+ for(const label of [...archStagePresets.map(archStagePresetLabel),'Eigene Auswahl · Gesamtansicht']){
+  const span=document.createElement('span');span.textContent=label;sizer.append(span);
+ }
+ picker.parentElement.append(sizer);
+ $('#archSignalFamilies').insertAdjacentHTML('beforeend',Object.entries(ARCH.signals).map(([family,signal])=>'<span><svg class="archSignalLineSample" viewBox="0 0 28 12" aria-hidden="true" focusable="false"><path d="M1 6H21" fill="none" stroke="var(--arch-signal-'+family+')" stroke-width="2"/><path d="M20 2L27 6l-7 4Z" fill="var(--arch-signal-'+family+')"/></svg>'+esc(signal.name)+'</span>').join(''));
+ const groups=document.getElementById('archModuleGroups');
+ groups.innerHTML=archStageConfig.groups.map((group,i)=>{
+  const opt=archStageGroupOptions(group),title=esc(group.title);
+  const header=opt.length>1
+   ?'<label class="archStageGroupToggle"><input type="checkbox" data-stage-group="section'+i+'" aria-label="'+title+': alle Optionen"><span>'+title+'</span></label>'
+   :'<span>'+title+'</span>';
+  return '<fieldset class="archStageGroup"><legend>'+header+'</legend>'+group.ids.map(archStageToggleMarkup).join('')+'</fieldset>';
+ }).join('');
+ picker.addEventListener('change',()=>selectArchStage(picker.value));
+ for(const [button,offset] of [['archStagePrev',-1],['archStageNext',1]]){
+  document.getElementById(button).addEventListener('click',()=>{
+   const i=archStagePresets.findIndex(p=>p.id===archStageState.base);
+   const stage=adjacentArchStage(i,offset);
+   if(stage)selectArchStage(stage.id);
+  });
+ }
+ const toggle=document.getElementById('archModulesToggle'),editor=document.getElementById('archModulesPanel');
+ function openEditor(open){
+  toggle.setAttribute('aria-expanded',String(open));editor.hidden=!open;
+  requestAnimationFrame(()=>{sizeMapWindow();resizeArchitecture()});
+ }
+ toggle.addEventListener('click',()=>openEditor(editor.hidden));
+ panel.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!editor.hidden){
+   e.stopPropagation();e.preventDefault();openEditor(false);toggle.focus();
+  }
+ });
+ groups.addEventListener('change',e=>{
+  const t=e.target;if(!(t instanceof HTMLInputElement))return;
+  const altered=new Set(),requested=new Set();
+  if(t.hasAttribute('data-stage-group')){
+   const group=archStageConfig.groups[Number(t.dataset.stageGroup.replace('section',''))];
+   for(const id of archStageGroupOptions(group))requested.add(id);
+   for(const id of requested)archStageSetModule(id,t.checked,altered);
+   if(t.checked)for(const c of archStageGroupChoices(group))archStageState.choices.add(c);
+  }else if(t.hasAttribute('data-stage-module')){
+   requested.add(t.dataset.stageModule);archStageSetModule(t.dataset.stageModule,t.checked,altered);
+  }else if(t.hasAttribute('data-stage-choice')){
+   const choice=t.dataset.stageChoice;if(!archSemanticChoiceAvailable(choice))return;
+   if(t.checked)archStageState.choices.add(choice);else archStageState.choices.delete(choice);
+  }else return;
+  const other=[...altered].filter(id=>!requested.has(id));
+  const note=other.length?(t.checked?'Mit eingeblendet: ':'Mit ausgeblendet: ')+other.map(id=>archSemanticLabel(id)).join(', '):'';
+  applyArchStageChange(note);
+ });
+ updateArchStageControls();
+ if(typeof ResizeObserver!=='undefined'){
+  let frame=0;
+  new ResizeObserver(()=>{
+   cancelAnimationFrame(frame);
+   if(panel.offsetHeight)frame=requestAnimationFrame(()=>{sizeMapWindow();resizeArchitecture()});
+  }).observe(panel);
+ }
+}
+
+const architectureSections=Object.fromEntries(archSections.map((_,i)=>['section'+i,true]));
+const archRoleNames={core:'Umsetzungsvorlagen',other:'Weitere Literatur'};
+const archPaperRoles=new Set(Object.keys(archRoleNames));
+let shownCore=new Map();
+let networkCarry=null,archCarryNode=null;
+
+function architectureRoleMarkup(){
+ return '<div id="archPaperRoles" role="group" aria-label="Rolle im Baustein"><strong>Rolle im Baustein</strong><div class="legendOptions">'+
+ Object.entries(archRoleNames).map(([key,label])=>'<button type="button" class="legendToggle archRoleToggle" data-arch-role="'+key+'" aria-pressed="true"><i aria-hidden="true" class="roleDot '+key+'"></i><span>'+label+'</span></button>').join('')+'</div></div>';
+}
+function stageScopesForBlock(key){
+ const choices=archVariants[key]||[];
+ return choices.map((_,i)=>key+'-'+i).filter(archStageChoiceHas);
+}
+function stageBlockPapers(key){
+ const block=archModules[key];
+ if(!block||!archStageHas(key))return [];
+ const variants=archVariants[key]||[],active=stageScopesForBlock(key);
+ if(variants.length===active.length)return block.works;
+ const assigned=new Set(variants.flatMap(v=>v[2]));
+ const visible=new Set(active.flatMap(choice=>variants[Number(choice.split('-')[1])][2]));
+ return block.works.filter(id=>!assigned.has(id)||visible.has(id));
+}
+function stageScopeHas(key){
+ if(!key)return false;
+ return architectureSections[key]?archStagePartHas(key):!!archModules[key]&&archStageHas(key);
+}
+let stagePaperIndexSignature=null,stagePaperIndex=new Map();
+function stagePaperAssignments(){
+ const signature=stageDiagramKey();
+ if(stagePaperIndexSignature!==signature){
+  stagePaperIndex=new Map();
+  for(const key of archStageIds){
+   for(const id of stageBlockPapers(key)){
+    const keys=stagePaperIndex.get(id)||[];keys.push(key);stagePaperIndex.set(id,keys);
+   }
+  }
+  stagePaperIndexSignature=signature;
+ }
+ return stagePaperIndex;
+}
+function stageKeysForPaper(id){
+ return stagePaperAssignments().get(id)||[];
+}
+function scopedBlock(key,choice){
+ if(!stageScopeHas(key))return {name:'',purpose:'',papers:[]};
+ if(architectureSections[key]){
+  const part=archSections[Number(key.slice(7))];
+  return {name:archSemanticSectionTitle(key),purpose:'',papers:[...new Set(part.modules.flatMap(stageBlockPapers))]};
+ }
+ const block=archModules[key],papers=stageBlockPapers(key);
+ if(!choice)return {name:archSemanticLabel(key,block.name),purpose:archSemanticDescription(key),papers};
+ if(!archStageChoiceHas(choice))return {name:'',purpose:'',papers:[]};
+ const variant=archVariants[key][Number(choice.split('-')[1])],allowed=new Set(variant[2]);
+ return {name:variant[1],purpose:archDoc.project[choice]||archSemanticDescription(key),papers:papers.filter(id=>allowed.has(id))};
+}
+function basisForScope(key,choice){
+ const basis=new Map();
+ if(!stageScopeHas(key)||choice&&!archStageChoiceHas(choice))return basis;
+ const keys=architectureSections[key]?archSections[Number(key.slice(7))].modules.filter(archStageHas):[key];
+ for(const block of keys){
+  const allowed=new Set(scopedBlock(block,choice).papers);
+  const visible=stageScopesForBlock(block);
+  const changed=visible.length!==(archVariants[block]||[]).length;
+  const scopes=choice?[choice]:changed?[block,...visible]:[block];
+  for(const scope of scopes)for(const [id,reason] of Object.entries(archDoc.basis[scope]||{})){
+   if(!allowed.has(id))continue;
+   const reasons=basis.get(id)||[],description=keys.length>1?archSemanticLabel(block)+' · '+reason:reason;
+   if(!reasons.includes(description))reasons.push(description);
+   basis.set(id,reasons);
+  }
+ }
+ return basis;
+}
+function blockCard(key,choice,architecture){
+ const scope=scopedBlock(key,choice),basis=basisForScope(key,choice);
+ const project=archSemanticProject(key,choice);
+ const setup=archSemanticGuidance(key);
+ const settings=setup?'<dl class="moduleSetup"><dt>Rolle</dt><dd>'+esc(setup[0])+'</dd><dt>Eingang und Abhängigkeit</dt><dd>'+esc(setup[1])+'</dd><dt>Konfiguration und Prüfung</dt><dd>'+esc(setup[2])+'</dd></dl>':'';
+ const sections=architectureSections[key]?archSections[Number(key.slice(7))].modules.filter(archStageHas).map(id=>archSemanticLabel(id)).join(' · '):'';
+ const entries=[...basis].sort(([a],[b])=>orderPapers(a,b)).map(([id,reasons])=>'<li>'+nodeButton(id)+'<br>'+esc(reasons.join(' '))+'</li>');
+ return '<section class="infobox"><h2>'+esc(scope.name)+'</h2><p>'+esc(scope.purpose||sections)+'</p>'+
+  settings+(project&&project!==scope.purpose?'<p>'+esc(project)+'</p>':'')+(entries.length?'<h3>'+esc(archModules[key]?.basis_title||'Umsetzungsvorlagen')+'</h3><ul>'+entries.join('')+'</ul>':'')+
+  (architecture?'':'<button type="button" data-carry-back>In der Architektur anzeigen</button>')+'</section>';
+}
+function syncSelectionBadge(architecture){
+ const badge=$('#archCarry');
+ const text=architecture?archCarryNode?longName(archCarryNode):'':networkCarry?scopedBlock(networkCarry.key,networkCarry.choice).name:'';
+ badge.hidden=!text;
+ if(text)badge.textContent='Ausgewählt · '+text;
+}
+
+const archTypes={'extends':'Baut auf','compares':'Vergleicht mit','cites':'Verweist auf'};
+const archCameras={map:{x:0,y:0,z:1}};
+const archFrame=[0,0,1255,655];
+function archMarker(name,color){
+ return '<marker id="'+name+'" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8z" fill="'+color+'"/></marker>';
+}
+let stageDiagramParts=[];
+function stageDiagramPortrait(){return window.innerWidth<840}
+function stageArchReadingHeight(){
+ if(!stageDiagramPortrait())return Math.min(620,Math.max(420,window.innerHeight*.65));
+ const visual=document.getElementById('visual');
+ // In portrait, keep the map in the page's native vertical scroll. This fits
+ // the active diagram to its width instead of shrinking all chips into a square.
+ return Math.max(460,Math.min(1.25,(visual.clientWidth-5)/Math.max(1,archFrame[2]))*archFrame[3]+3);
+}
+function stageDiagramKey(){
+ return (stageDiagramPortrait()?'p':'w')+archSections.flatMap(g=>g.modules.map(id=>archStageHas(id)?[id,...stageScopesForBlock(id)].join('.'):'')).join('|');
+}
+function diagramBlock([key,label,x,y,w]){
+ return '<g class="component '+(archStageCore.has(key)?'':'extra')+'" transform="translate('+x+' '+y+')" data-block="'+esc(key)+'" role="button" tabindex="0" aria-label="'+esc(label+' · Literatur anzeigen')+'" aria-controls="archBoard"><title>'+esc(label+' · '+(archSemanticDescription(key)||archModules[key].purpose))+'</title><rect width="'+w+'" height="28" rx="5"/><text x="'+w/2+'" y="18.5">'+esc(label)+'</text></g>';
+}
+function stageFlowAttr(a,b){
+ return ' data-flow="'+esc(a+'-'+b)+'" data-flow-from="'+esc(a)+'" data-flow-to="'+esc(b)+'"';
+}
+// The arrows inside a section; a gutter arrow runs along the section's left edge, clear of the method choices.
+function stageInnerArrows(g){
+ return (g.arrows||[]).map(arrow=>{
+  const p=g.items.find(r=>r[0]===arrow.from),q=g.items.find(r=>r[0]===arrow.to);
+  if(!p||!q)return '';
+  const d=arrow.gutter?'M'+p[2]+' '+(p[3]+14)+'H5V'+(q[3]+14)+'H'+(q[2]-2)
+   :p[3]===q[3]?'M'+(p[2]+p[4]+1)+' '+(p[3]+14)+'H'+(q[2]-2):'M'+(p[2]+p[4])+' '+(p[3]+18)+'H'+(g.w-4)+'V'+(q[3]+10)+'H'+(q[2]+q[4]+1);
+  return '<path class="innerArrow"'+(arrow.label?' aria-label="'+esc(arrow.label)+'"':'')+stageFlowAttr(arrow.from,arrow.to)+' d="'+d+'" marker-end="url(#flowExtra)"><title>'+esc(arrow.title)+'</title></path>';
+ }).join('');
+}
+// The routes whose sections and modules show and whose condition holds, in the project's order.
+function stageRoutes(){
+ return archDoc.routes.filter(r=>stageDiagramParts[r.from]&&stageDiagramParts[r.to]&&archStageHas(r.source)&&archStageHas(r.target)&&archWhen(r.when)).map(r=>({...r,a:r.from,b:r.to}));
+}
+function stageClean(line){
+ const pts=[];
+ for(const p of line){
+  const q=pts[pts.length-1];if(q&&p[0]===q[0]&&p[1]===q[1])continue;
+  const r=pts[pts.length-2];
+  if(r&&((r[0]===q[0]&&q[0]===p[0])||(r[1]===q[1]&&q[1]===p[1])))pts.pop();
+  pts.push(p);
+ }
+ return pts;
+}
+function stageSegmentHit(p,q,r,pad=0){
+ const l=r.x-pad,h=r.x+r.w+pad,t=r.y-pad,b=r.y+r.h+pad;
+ if(p[0]===q[0])return p[0]>l&&p[0]<h&&Math.max(p[1],q[1])>t&&Math.min(p[1],q[1])<b;
+ return p[1]>t&&p[1]<b&&Math.max(p[0],q[0])>l&&Math.min(p[0],q[0])<h;
+}
+function stageOrthPath(pts){return pts.map((p,i)=>i?(p[0]===pts[i-1][0]?'V'+p[1]:'H'+p[0]):'M'+p[0]+' '+p[1]).join('')}
+function stageChannelPath(start,end,groups,xs,ys){
+ const axis=(a,base)=>[...new Set([...base,start[a],end[a]])].sort((x,y)=>x-y);
+ const xx=axis(0,xs),yy=axis(1,ys),nx=xx.length,ny=yy.length;
+ const key=(x,y)=>x+y*nx;
+ const src=key(xx.indexOf(start[0]),yy.indexOf(start[1])),dst=key(xx.indexOf(end[0]),yy.indexOf(end[1]));
+ const previous=new Int32Array(nx*ny).fill(-1),queue=[src];previous[src]=src;
+ for(let n=0;n<queue.length&&previous[dst]<0;n++){
+  const at=queue[n],x=at%nx,y=Math.floor(at/nx);
+  for(const [i,j] of [[x-1,y],[x+1,y],[x,y-1],[x,y+1]]){
+   if(i<0||j<0||i>=nx||j>=ny||previous[key(i,j)]!==-1)continue;
+   if(groups.some(g=>stageSegmentHit([xx[x],yy[y]],[xx[i],yy[j]],g,2)))continue;
+   previous[key(i,j)]=at;queue.push(key(i,j));
+  }
+ }
+ if(previous[dst]<0)return null;
+ const path=[];
+ for(let at=dst;;at=previous[at]){path.push([xx[at%nx],yy[Math.floor(at/nx)]]);if(at===src)break}
+ return stageClean(path.reverse());
+}
+// The two measured master drawings reserve every group, component, choice and
+// data channel. A stage selects elements from the master without moving them.
+function fixedArchChoice([id,x,y,width]){
+ if(!archStageChoiceHas(id))return '';
+ const [key,index]=id.split('-'),[name,detail]=archVariants[key][Number(index)];
+ return '<g class="variant" data-choice="'+esc(id)+'" role="button" tabindex="0" aria-controls="archBoard" aria-label="'+esc(detail+' · Literatur anzeigen')+'" transform="translate('+x+' '+y+')"><title>'+esc(detail)+'</title><rect width="'+width+'" height="23" rx="9"/><text x="'+width/2+'" y="15.5">'+esc(name)+'</text></g>';
+}
+function fixedArchSection(slot){
+ const section=archSections[slot.i];
+ const items=slot.items.filter(([id])=>archStageHas(id)).map(([id,x,y,w])=>[id,archSemanticLabel(id),x,y,w]);
+ if(!items.length)return null;
+ return {...section,...slot,items,title:archSemanticSectionTitle(slot.i)};
+}
+function fixedArchWirePath(edge,template){
+ const base=template.paths[edge.a+'-'+edge.b];
+ // For interchangeable signals between the same two sections, reserve a
+ // distinct port on the receiver's side and retain the same shared corridor.
+ const offset=edge.offset||0;
+ let pts=base;
+ if(offset){
+  const end=base.at(-1),before=base.at(-2),axis=end[0]===before[0]?1:0,across=1-axis;
+  const sign=Math.sign(end[axis]-before[axis]),len=Math.abs(end[axis]-before[axis]);
+  const stub=Math.min(4,len/2),near=end.slice(),shifted=end.slice();
+  near[axis]-=stub*sign;shifted[across]+=offset;
+  const corner=near.slice();corner[across]+=offset;
+  pts=[...base.slice(0,-1),near,corner,shifted];
+ }
+ if(!edge.underpass)return stageOrthPath(stageClean(pts));
+ // An underpass separates this route from an independent signal at the same
+ // crossing. Its fixed gap preserves the route in every custom selection.
+ const [cx,cy]=template.underpass;
+ let path='M'+pts[0][0]+' '+pts[0][1];
+ for(let i=1;i<pts.length;i++){
+  const a=pts[i-1],b=pts[i],axis=a[1]===b[1]?0:1,v=axis===0?cx:cy;
+  if((axis===0?a[1]===cy:a[0]===cx)&&v>Math.min(a[axis],b[axis])&&v<Math.max(a[axis],b[axis])){
+   const r=Math.min(4,Math.abs(b[axis]-a[axis])/3),sgn=Math.sign(b[axis]-a[axis]);
+   const l=v-r*sgn,h=v+r*sgn;
+   path+=axis===0?'H'+l+'M'+h+' '+cy:'V'+l+'M'+cx+' '+h;
+  }
+  path+=(axis===0?'H'+b[0]:'V'+b[1]);
+ }
+ return path;
+}
+function fixedArchWires(template){
+ const seen=[],labels=template.labels||{};
+ return stageRoutes().map(edge=>{
+  const id='section'+edge.a+'-section'+edge.b;
+  const position=labels[edge.a+'-'+edge.b];
+  if(edge.label&&position)seen.push('<text class="flowLabel" text-anchor="middle" pointer-events="none" data-label-for="'+id+'" x="'+position[0]+'" y="'+position[1]+'">'+esc(edge.label)+'</text>');
+  return '<path class="flowLine '+(edge.main?'':'extra')+'"'+stageFlowAttr('section'+edge.a,'section'+edge.b)+' data-source-module="'+esc(edge.source)+'" data-target-module="'+esc(edge.target)+'" aria-label="'+esc(edge.title)+'" d="'+fixedArchWirePath(edge,template)+'" marker-end="url(#'+(edge.main?'flowMain':'flowExtra')+')"><title>'+esc(edge.title)+'</title></path>';
+ }).join('')+seen.join('');
+}
+function architectureDiagram(){
+ const template=archDoc.masters[stageDiagramPortrait()?'portrait':'desktop'];
+ const marker=archMarker('flowMain','var(--graph-flow-main)')+archMarker('flowExtra','var(--graph-flow-extra)');
+ archFrame.splice(0,4,...template.frame);
+ stageDiagramParts=template.sections.map(fixedArchSection);
+ const wires=fixedArchWires(template);
+ const groups=stageDiagramParts.filter(Boolean).map(g=>'<g transform="translate('+g.x+' '+g.y+')" data-section="'+g.i+'" class="systemGroup '+(g.optional?'extra':'')+'"><g data-block="section'+g.i+'" role="button" tabindex="0" aria-label="'+esc(g.title+' · Literatur anzeigen')+'" aria-controls="archBoard"><rect class="systemBox" pointer-events="none" width="'+g.w+'" height="'+g.h+'" rx="9"/><text class="systemTitle" x="12" y="22">'+esc(g.title)+'</text></g>'+stageInnerArrows(g)+g.items.map(diagramBlock).join('')+g.variants.map(fixedArchChoice).join('')+'</g>').join('');
+ const empty=groups?'':'<text class="flowLabel" x="'+archFrame[2]/2+'" y="'+archFrame[3]/2+'">Keine Architekturbausteine eingeblendet.</text>';
+ return '<svg class="archCanvas" data-surface="map" data-bounds="'+archFrame.join(' ')+'" viewBox="'+archFrame.join(' ')+'" tabindex="0" role="group" aria-label="Zusammenarbeit der Architekturbausteine"><defs>'+marker+'</defs>'+wires+groups+empty+'</svg>';
+}
+
+// A work without a tier passes the tier colouring, which draws it in its year colour (drawEdgePapers).
+function architectureMatches(id){
+ return !!originalWorks[id]&&paperFits(id)&&(S.nodeKinds.has(paperStatus(id))||S.paperColorMode==='tier'&&!D.paperTiers[id]);
+}
+
+const archMeasure=document.createElement('canvas').getContext('2d');
+archMeasure.font='12px Arial';
+function archLines(text,maxWidth){
+ const lines=[];
+ let line='';
+ for(const word of text.split(/\s+/)){
+  if(line&&archMeasure.measureText(line+' '+word).width>maxWidth){lines.push(line);line=word}
+  else line=line?line+' '+word:word;
+ }
+ if(line)lines.push(line);
+ return lines;
+}
+function selectedArchGeometry(svg){
+ const key=activeVariant?'data-choice':'data-block';
+ const value=activeVariant||architectureBlock;
+ const active=[...svg.querySelectorAll('['+key+']')].find(el=>el.getAttribute(key)===value);
+ for(const el of svg.querySelectorAll('[data-block],[data-choice]')){
+  el.setAttribute('aria-pressed',String(el===active));
+ }
+ if(!active)return null;
+ const section=active.closest('.systemGroup'),group=stageDiagramParts[Number(section.dataset.section)];
+ const rect=active.querySelector('rect').getBBox(),matrix=active.transform.baseVal.consolidate()?.matrix;
+ const x=group.x+(matrix?.e||0)+rect.x,y=group.y+(matrix?.f||0)+rect.y;
+ const cx=x+rect.width/2,cy=y+rect.height/2;
+ const sectionY=group.y+group.h/2;
+ const side=sectionY<archFrame[3]*.32?'top':sectionY>archFrame[3]*.68?'bottom':cx<archFrame[2]/2?'left':'right';
+ return {side,cx,cy,group,x,y,w:rect.width,h:rect.height};
+}
+
+function edgePaperLayout(members,anchor,span,width,height){
+ const horizontal=anchor.side==='top'||anchor.side==='bottom';
+ const positive=anchor.side==='bottom'||anchor.side==='right';
+ const sign=positive?1:-1;
+ const edge=positive?(horizontal?height:width):0;
+ const center=horizontal?anchor.cx:anchor.cy;
+ const offset=((horizontal?width:height)-span)/2;
+ const nodes=[],rails=[];
+ let depth=20;
+ const lanesByTier=[true,false].flatMap(basis=>[...tierDefinitions,undefined].map(tier=>members.filter(n=>n.basis===basis&&n.tier===tier)));
+ for(const matches of lanesByTier){
+  if(!matches.length)continue;
+  const lanes=[];let lane=[],used=0;
+  for(const member of matches){
+   const node={...member};
+   const size=horizontal?node.w:node.h;
+   const gap=horizontal?13:5;
+   if(lane.length&&used+gap+size>span-34){lanes.push(lane);lane=[];used=0}
+   lane.push(node);used+=(lane.length>1?gap:0)+size;
+  }
+  if(lane.length)lanes.push(lane);
+  for(const lane of lanes){
+   const along=n=>horizontal?n.w:n.h,across=n=>horizontal?n.h:n.w;
+   const gap=horizontal?13:5;
+   const extent=lane.reduce((v,n)=>v+along(n),0)+(lane.length-1)*gap;
+   const thickness=Math.max(...lane.map(across));
+   let cursor=Math.max(offset+13,Math.min(offset+span-13-extent,center-extent/2));
+   const startRail=edge+sign*depth;
+   const points=[];
+   for(const n of lane){
+    if(horizontal){
+     n.left=cursor;n.top=positive?startRail+5:startRail-5-thickness;
+     n.x=n.left+10;n.y=n.top+thickness/2;
+     n.textX=n.x+16;n.align='start';
+     points.push([n.x,startRail,n.x,n.y-sign*10]);
+    }else{
+     n.top=cursor;n.y=n.top+n.h/2;n.x=startRail+sign*15;
+     n.left=positive?n.x-10:n.x+10-n.w;
+     n.textX=n.x+sign*16;n.align=positive?'start':'end';
+     points.push([startRail,n.y,n.x-sign*10,n.y]);
+    }
+    n.midY=n.y;n.radius=depth;
+    cursor+=along(n)+gap;nodes.push(n);
+   }
+   const first=points[0],last=points[points.length-1];
+   if(points.length>1)rails.push('M'+first[0]+' '+first[1]+'L'+last[0]+' '+last[1]);
+   for(const [x1,y1,x2,y2] of points)rails.push('M'+x1+' '+y1+'L'+x2+' '+y2);
+   depth+=thickness+10;
+  }
+  depth+=5;
+ }
+ return {nodes,rails,horizontal,sign,edge};
+}
+
+function fitPaperLanes(ids,anchor,viewport){
+ const horizontal=anchor.side==='top'||anchor.side==='bottom';
+ const scale=horizontal?1.55:1.22;
+ const width=archFrame[2]/scale,height=archFrame[3]/scale;
+ const start=horizontal?width:height;
+ const members=ids.slice().sort(orderPapers).map(id=>{
+  const lines=archLines(D.paperLabels[id].title,155);
+  const textWidth=Math.max(...lines.map(line=>archMeasure.measureText(line).width));
+  return {id,basis:shownCore.has(id),tier:tierDefinitions.find(t=>t.code===D.paperTiers[id]),lines,year:String(originalWorks[id].year||'o. J.'),w:Math.max(textWidth,24)+32,h:lines.length*14+17};
+ });
+ const point={...anchor,cx:anchor.cx/scale,cy:anchor.cy/scale};
+ let best,score=-1;
+ for(const ratio of [.75,1,1.22,1.5,1.85,2.25,2.8,3.4,4.2,5.2]){
+  const layout=edgePaperLayout(members,point,start*ratio,width,height);
+  let left=0,right=width,top=0,bottom=height;
+  for(const n of layout.nodes){
+   left=Math.min(left,n.left-12);right=Math.max(right,n.left+n.w+12);
+   top=Math.min(top,n.midY-n.h/2-12);bottom=Math.max(bottom,n.midY+n.h/2+12);
+  }
+  const fit=Math.min(viewport.width/(right-left),viewport.height/(bottom-top));
+  if(fit>score+.0001){score=fit;best=layout}
+ }
+ return {...best,scale};
+}
+
+function drawEdgePapers(svg,anchor,ids,edges){
+ let layer=svg.querySelector('#archBoard');
+ if(layer)layer.remove();
+ svg.dataset.bounds=archFrame.join(' ');
+ if(!anchor)return;
+ const {nodes,rails,horizontal,sign,edge,scale}=fitPaperLanes(ids,anchor,svg.getBoundingClientRect());
+ const {group,side}=anchor,cx=anchor.cx/scale,cy=anchor.cy/scale;
+ const exitX=horizontal?cx:(sign<0?group.x:group.x+group.w)/scale;
+ const exitY=horizontal?(sign<0?group.y:group.y+group.h)/scale:cy;
+ const start=[exitX*scale,exitY*scale],padding=8;
+ const movement=horizontal?[0,sign]:[sign,0],entry=[start[0]+movement[0]*padding,start[1]+movement[1]*padding];
+ const outside=(edge+sign*20)*scale,target=horizontal?[start[0],outside]:[outside,start[1]];
+ const sections=stageDiagramParts.filter(Boolean);
+ const obstacles=[...sections,...Array.from(svg.querySelectorAll('.flowLabel'),label=>{const b=label.getBBox();return {x:b.x,y:b.y,w:b.width,h:b.height}})];
+ const xs=sections.flatMap(g=>[g.x-9,g.x+g.w+9]),ys=sections.flatMap(g=>[g.y-9,g.y+g.h+9]);
+ const walk=stageChannelPath(entry,target,obstacles,xs,ys)||stageChannelPath(entry,target,sections,xs,ys);
+ let lead=stageOrthPath(stageClean([start,...(walk||[entry,target])]).map(p=>p.map(v=>v/scale)));
+ const nearest=nodes.filter(n=>n.radius===nodes[0]?.radius);
+ if(nearest.length){
+  const across=nearest.map(n=>horizontal?n.x:n.y);
+  const from=horizontal?cx:cy;
+  const target=Math.max(Math.min(...across),Math.min(from,Math.max(...across)));
+  lead+=(horizontal?'H':'V')+target;
+ }
+ const marks=nodes.map(n=>{
+  const label=D.paperLabels[n.id].title,code=n.tier?.code||'';
+  // A work without a defined tier keeps its year colour in the tier colouring.
+  const palette=S.paperColorMode==='tier'&&n.tier?n.tier:periodStatus[publicationYearKey(originalWorks[n.id].year)];
+  const yearTier=S.paperColorMode==='year'&&n.tier?.index<2; // the first two tiers keep their ring under the year colours
+  const line0=n.midY-(n.lines.length-1)*7-2;
+  const hitY=n.midY-n.h/2;
+  return '<g class="archPublication" role="button" tabindex="0" data-basis="'+n.basis+'" data-arch-paper="'+esc(n.id)+'" data-tier="'+esc(code)+'" data-radius="'+n.radius+'" aria-pressed="'+(openPublication===n.id)+'" aria-label="'+esc(label+' · '+n.year+' · '+code+(n.basis?' · Umsetzungsvorlage':''))+'"><title>'+esc(originalWorks[n.id].title+(n.basis?' · Umsetzungsvorlage: '+shownCore.get(n.id).join(' '):''))+'</title><rect class="hitArea" x="'+(n.left-1)+'" y="'+hitY+'" width="'+(n.w+2)+'" height="'+n.h+'"/>'+(n.basis?'<circle class="basisRing" cx="'+n.x+'" cy="'+n.y+'" r="11.5"/>':'')+'<circle class="paperDot" '+(['var(--graph-tier-0-fill)','var(--graph-year-4-fill)','var(--graph-year-5-fill)'].includes(palette.fill)?'data-light-glyph ':'')+'cx="'+n.x+'" cy="'+n.y+'" r="9" fill="'+palette.fill+'" stroke="'+(yearTier?n.tier.stroke:palette.stroke)+'"'+(yearTier&&n.tier.index===1?' stroke-dasharray="3 2"':'')+'/><text class="edgeTier" x="'+n.x+'" y="'+(n.y+3)+'">'+esc(code)+'</text><text class="edgePaperName" style="text-anchor:'+n.align+'">'+n.lines.map((s,j)=>'<tspan x="'+n.textX+'" y="'+(line0+j*14)+'">'+esc(s)+'</tspan>').join('')+'<tspan class="edgePaperYear" x="'+n.textX+'" y="'+(line0+(n.lines.length-1)*14+12)+'">'+esc(n.year)+'</tspan></text></g>';
+ }).join('');
+ const ns='http://www.w3.org/2000/svg';
+ layer=document.createElementNS(ns,'g');layer.id='archBoard';layer.dataset.side=side;layer.setAttribute('transform','scale('+scale+')');
+ layer.setAttribute('role','group');layer.setAttribute('aria-label','Zugeordnete Publikationen');layer.setAttribute('tabindex','-1');
+ const clipX=side==='right'?edge:Math.min(-1,...nodes.map(n=>n.left-100));
+ const clipY=side==='bottom'?edge:Math.min(-1,...nodes.map(n=>n.midY-n.h/2-100));
+ const clipRight=side==='left'?edge:Math.max(archFrame[2],...nodes.map(n=>n.left+n.w+100));
+ const clipBottom=side==='top'?edge:Math.max(archFrame[3],...nodes.map(n=>n.midY+n.h/2+100));
+ const clip='<clipPath id="archEdgeClip"><rect x="'+clipX+'" y="'+clipY+'" width="'+(clipRight-clipX)+'" height="'+(clipBottom-clipY)+'"/></clipPath>';
+ layer.innerHTML='<defs>'+clip+archRelations.map(t=>archMarker('arch-'+t,kind[t].c)).join('')+'</defs><path class="edgeLeader" d="'+lead+'"/><path class="edgeRails" d="'+rails.join(' ')+'"/><g clip-path="url(#archEdgeClip)">'+drawPaperRelations(nodes,edges)+'</g>'+marks;
+ if(!nodes.length){
+  const label=document.createElementNS(ns,'text');
+  label.setAttribute('x',horizontal?cx:edge+sign*25);
+  label.setAttribute('y',horizontal?edge+sign*36:cy+4);
+  label.setAttribute('text-anchor',horizontal?'middle':sign>0?'start':'end');
+  label.setAttribute('class','emptyPapers');
+  label.textContent='Keine Literatur für diese Filter';layer.append(label);
+ }
+ svg.append(layer);
+ const fitElements=nodes.length?Array.from(layer.querySelectorAll('.archPublication,.edgeLeader,.edgeRails')):Array.from(layer.querySelectorAll('.emptyPapers,.edgeLeader'));
+ const boxes=fitElements.map(el=>el.getBBox()),pad=12;
+ const xmin=Math.min(...boxes.map(b=>b.x)),ymin=Math.min(...boxes.map(b=>b.y));
+ const xmax=Math.max(...boxes.map(b=>b.x+b.width)),ymax=Math.max(...boxes.map(b=>b.y+b.height));
+ const b={x:xmin*scale,y:ymin*scale,width:(xmax-xmin)*scale,height:(ymax-ymin)*scale};
+ const x=Math.min(0,b.x-pad),y=Math.min(0,b.y-pad);
+ svg.dataset.bounds=[x,y,Math.max(archFrame[2],b.x+b.width+pad)-x,Math.max(archFrame[3],b.y+b.height+pad)-y].join(' ');
+}
+
+let archEvidence=new Map();
+function paperRelations(ids){
+ const active=new Set(ids),edges=[];
+ for(const pair of literaturePairs.values()){
+  const base=pair.base||pair.transfers[0];
+  if(!active.has(base.a)||!active.has(base.b))continue;
+  const e=visiblePaperRelation(pair,archEdgeSelection);if(e)edges.push(e);
+ }
+ return edges;
+}
+function drawPaperRelations(nodes,edges){
+ const byId=new Map(nodes.map(n=>[n.id,n]));
+ return edges.map(e=>{
+  const a=byId.get(e.a),b=byId.get(e.b);
+  const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+  if(!len)return '';
+  const nx=-dy/len,ny=dx/len,mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
+  let bend=Math.min(72,13+.14*len);
+  if(Math.hypot(mx,my)<90)bend+=70;
+  if(mx*nx+my*ny<0&&Math.hypot(mx,my)>1)bend=-bend;
+  // Opposite directions follow separate curves when both relationships are documented.
+  if(edges.some(other=>other.a===e.b&&other.b===e.a))bend=Math.abs(bend);
+  const cx=mx+nx*bend,cy=my+ny*bend,la=Math.hypot(cx-a.x,cy-a.y),lb=Math.hypot(cx-b.x,cy-b.y);
+  const path='M'+(a.x+7*(cx-a.x)/la)+' '+(a.y+7*(cy-a.y)/la)+' Q'+cx+' '+cy+' '+(b.x+9*(cx-b.x)/lb)+' '+(b.y+9*(cy-b.y)/lb);
+  const title=D.paperLabels[e.a].title+' '+edgePhrase(e)+' '+D.paperLabels[e.b].title;
+  return '<g class="archRelation" tabindex="0" role="button" data-relation="'+esc(e.id)+'" aria-label="'+esc(title)+'"><title>'+esc(title)+'</title><path class="archRelationStroke" d="'+path+'" stroke="'+kind[e.t].c+'" '+(kind[e.t].d?'stroke-dasharray="'+kind[e.t].d+'" ':'')+'marker-end="url(#arch-'+e.t+')"/><path class="archRelationHit" d="'+path+'"/></g>';
+ }).join('');
+}
+function updateArchInfo(){
+ updateDetail();
+ for(const el of archRoot.querySelectorAll('[data-arch-paper]'))el.setAttribute('aria-pressed',String(el.dataset.archPaper===openPublication));
+ for(const el of archRoot.querySelectorAll('[data-relation]')){
+  const e=archEvidence.get(el.dataset.relation);
+  el.setAttribute('aria-pressed',String(e.id===openArchEdge));
+  el.classList.toggle('related',!!openPublication&&(e.a===openPublication||e.b===openPublication));
+  el.classList.toggle('faded',!!openPublication&&e.a!==openPublication&&e.b!==openPublication);
+ }
+}
+
+function markStageAdditions(scene){
+ const presetId=document.getElementById('archStageControls').dataset.preset;
+ if(scene.dataset.markedStage===presetId)return;
+ scene.dataset.markedStage=presetId;
+ for(const item of scene.querySelectorAll('[data-stage-added]')){
+  item.removeAttribute('data-stage-added');
+  item.removeAttribute('aria-description');
+  item.querySelector('.stageNewBadge')?.remove();
+ }
+ const stage=archStagePresets.find(preset=>preset.id===presetId);
+ if(!stage)return;
+ const modules=new Set(stage.added||[]);
+ const variants=new Set((stage.added_choices||[]).filter(id=>!modules.has(id.split('-')[0])));
+ const last=archStageConfig.stages.at(-1).id;
+ for(const item of scene.querySelectorAll('.component[data-block],.variant[data-choice]')){
+  if(!modules.has(item.dataset.block)&&!variants.has(item.dataset.choice))continue;
+  item.setAttribute('data-stage-added','');
+  item.setAttribute('aria-description',stage.id==='all'?'Zusätzlich gegenüber '+last:'Neu in '+stage.id);
+  const width=item.querySelector('rect').width.baseVal.value;
+  const x=Math.max(1,width-28);
+  item.insertAdjacentHTML('beforeend','<g class="stageNewBadge" transform="translate('+x+' -4)" aria-hidden="true" pointer-events="none"><rect width="24" height="10" rx="3"/><text x="12" y="7.6">NEU</text></g>');
+ }
+ for(const group of scene.querySelectorAll('.systemGroup')){
+  const items=[...group.querySelectorAll('.component')];
+  if(!items.length||!items.every(item=>modules.has(item.dataset.block)))continue;
+  const badge=items[0].querySelector('.stageNewBadge');
+  if(!badge)continue;
+  const head=group.querySelector('[data-block^="section"]');
+  head.append(badge);badge.setAttribute('transform','translate('+(head.querySelector('rect').width.baseVal.value-35)+' -4)');
+  head.setAttribute('data-stage-added','');head.setAttribute('aria-description','Neu in dieser Stufe');
+  for(const item of group.querySelectorAll('.component,.variant')){
+   item.removeAttribute('data-stage-added');item.removeAttribute('aria-description');item.querySelector('.stageNewBadge')?.remove();
+  }
+ }
+}
+
+// The signal family and kind of a route or inner arrow by its modules `<source>-<target>`.
+const archSignalOf=new Map([...(archDoc.routes||[]).map(r=>[r.source+'-'+r.target,r]),...archSections.flatMap(s=>(s.arrows||[]).map(a=>[a.from+'-'+a.to,a]))]);
+function paintArchitectureSignals(svg){
+ const ns='http://www.w3.org/2000/svg',defs=svg.querySelector('defs');
+ const markers=document.createElementNS(ns,'g');
+ markers.innerHTML=Object.keys(ARCH.signals).map(family=>archMarker('archSignalHead-'+family,'var(--arch-signal-'+family+')')).join('');
+ defs.append(...markers.children);
+ const byRoute=new Map();
+ for(const path of svg.querySelectorAll('path.flowLine,path.innerArrow')){
+  const from=path.dataset.sourceModule||path.dataset.flowFrom,to=path.dataset.targetModule||path.dataset.flowTo;
+  const signal=archSignalOf.get(from+'-'+to),family=signal?.signal;
+  if(!family)continue;
+  const control=Boolean(signal.control);
+  path.dataset.signalFamily=family;path.dataset.signalKind=control?'control':'data';
+  path.setAttribute('marker-end','url(#archSignalHead-'+family+')');
+  let title=path.querySelector('title');
+  const original=path.getAttribute('aria-label')||title?.textContent||from+' → '+to;
+  const label=original+' · '+ARCH.signals[family].name+' · '+(control?'Steuersignal':'Datenpfad');
+  if(!title){title=document.createElementNS(ns,'title');path.prepend(title);}
+  title.textContent=label;path.setAttribute('aria-label',label);path.setAttribute('role','img');
+  if(path.dataset.flow)byRoute.set(path.dataset.flow,family);
+ }
+ for(const label of svg.querySelectorAll('.flowLabel[data-label-for]')){
+  const family=byRoute.get(label.dataset.labelFor);if(family)label.dataset.signalFamily=family;
+ }
+ for(const [i,section] of archSections.entries()){
+  const family=section.signal,glyphs=ARCH.signals[family]?.glyph;
+  const header=svg.querySelector('[data-block="section'+i+'"]'),rect=header?.querySelector('.systemBox');
+  if(!glyphs||!rect)continue;
+  const glyph=document.createElementNS(ns,'svg'),size=13;
+  glyph.setAttribute('x',Number(rect.getAttribute('width'))-size-6);glyph.setAttribute('y','10');
+  glyph.setAttribute('width',size);glyph.setAttribute('height',size);glyph.setAttribute('viewBox','0 0 16 16');
+  glyph.setAttribute('class','archGroupSignal');glyph.dataset.signalFamily=family;
+  glyph.setAttribute('fill','none');glyph.setAttribute('stroke','currentColor');glyph.setAttribute('stroke-width','1.8');
+  glyph.setAttribute('stroke-linecap','round');glyph.setAttribute('stroke-linejoin','round');
+  glyph.setAttribute('aria-hidden','true');glyph.innerHTML=glyphs;header.append(glyph);
+ }
+}
+
+function renderArchitecture(){
+ if(architectureBlock&&!stageScopeHas(architectureBlock)){
+  architectureBlock=null;activeVariant=null;openPublication=null;retainedArchPaper=null;openArchEdge=null;
+ }else if(activeVariant&&!archStageChoiceHas(activeVariant)){
+  activeVariant=null;openPublication=null;retainedArchPaper=null;openArchEdge=null;
+ }
+ const block=architectureBlock?scopedBlock(architectureBlock,activeVariant):null;
+ const allIds=block?.papers||[];
+ shownCore=basisForScope(architectureBlock,activeVariant);
+ const matched=allIds.filter(architectureMatches);
+ const ids=matched.filter(id=>archPaperRoles.has(shownCore.has(id)?'core':'other'));
+ if(retainedArchPaper&&retainedArchPaper===openPublication&&allIds.includes(openPublication)&&!ids.includes(openPublication))ids.push(openPublication);
+ if(block&&!ids.includes(openPublication))openPublication=null;
+ if(openPublication!==retainedArchPaper||architectureMatches(retainedArchPaper))retainedArchPaper=null;
+ const nav=$('#archPhases');
+ const signature=stageDiagramKey();
+ if(!nav.firstElementChild||nav.dataset.stageSignature!==signature){
+  nav.innerHTML=architectureDiagram();paintArchitectureSignals(nav.firstElementChild);nav.dataset.stageSignature=signature;if(stageDiagramPortrait())sizeMapWindow();
+  if($('#search').value.trim())search();
+ }
+ // The method cards of a module's chosen variants while the module is selected.
+ const cards=$('#archCards'),card=ARCH.cards[architectureBlock],chosen=card?stageScopesForBlock(architectureBlock):[];
+ cards.hidden=!chosen.length;
+ cards.innerHTML=chosen.length?'<h3>'+esc(card.title)+'</h3><div class="resMethods" style="--active-methods:'+chosen.length+'">'+
+  card.items.map(([name,text],i)=>'<div'+(chosen.includes(architectureBlock+'-'+i)?'':' hidden')+'><strong>'+esc(name)+'</strong><p>'+esc(text)+'</p></div>').join('')+'</div><p>'+esc(card.note)+'</p>':'';
+ const edges=block&&archEdgeSelection.size?paperRelations(ids):[];
+ archEvidence=new Map(edges.map(e=>[e.id,e]));
+ if(!archEvidence.has(openArchEdge))openArchEdge=null;
+ $('#archEdgeCount').textContent=block?edges.length+(edges.length===1?' sichtbare Verbindung':' sichtbare Verbindungen'):'';
+ const scene=nav.firstElementChild;
+ markStageAdditions(scene);
+ const anchor=selectedArchGeometry(scene);
+ drawEdgePapers(scene,anchor,ids,edges);
+ updateArchInfo();resizeArchitecture();
+}
+function revealArchBlock(key,choice=null,paper=null,otherNode=null){
+ if(key&&!stageScopeHas(key)){key=null;choice=null;paper=null}
+ if(choice&&!archStageChoiceHas(choice))choice=null;
+ if(paper&&(!key||!scopedBlock(key,choice).papers.includes(paper)))paper=null;
+ if(paper&&key){
+  const role=basisForScope(key,choice).has(paper)?'core':'other';
+  if(!archPaperRoles.has(role)){archPaperRoles.add(role);legendOnly()}
+ }
+ archCarryNode=otherNode;networkCarry=null;
+ architectureBlock=key;activeVariant=choice;openPublication=paper;openArchEdge=null;
+ retainedArchPaper=paper&&!architectureMatches(paper)?paper:null;
+ resetArchCamera('map');renderArchitecture();
+}
+function searchArchitecture(tokens){
+ const options=[],needle=tokens.join(' ');
+ function add(kind,id,title,caption,terms,rank){
+  const t=norm(title),haystack=norm([title,...terms].join(' '));
+  if(!tokens.every(q=>haystack.includes(q)))return;
+  const priority=t===needle?0:t.startsWith(needle)?1:t.includes(needle)?2:3;
+  options.push({kind,id,title,caption,priority,rank});
+ }
+ for(const [i,section] of archSections.entries()){
+  if(!archStagePartHas(i))continue;
+  const sectionName=archSemanticSectionTitle(i);
+  add('archBlock','section'+i,sectionName,'Hauptblock',[],0);
+  for(const key of section.modules){
+   if(!archStageHas(key))continue;
+   const block=archModules[key];
+   const moduleName=archSemanticLabel(key);
+   add('archBlock',key,moduleName,sectionName,[block.name,archSemanticDescription(key),sectionName,archSemanticProject(key)||'',...(archSemanticGuidance(key)||[])],0);
+   for(const [j,v] of (archVariants[key]||[]).entries())if(archStageChoiceHas(key+'-'+j))
+    add('archChoice',key+'-'+j,v[1],moduleName+' · Variante',[v[0],sectionName,archDoc.project[key+'-'+j]||''],1);
+  }
+ }
+ const visibleAssignments=stagePaperAssignments();
+ for(const p of D.papers){
+  const label=D.paperLabels[p.id],keys=visibleAssignments.get(p.id);
+  if(!keys?.length)continue;
+  add('archPaper',p.id,label.title,p.cite+' · '+keys.map(k=>archSemanticLabel(k)).join(' · '),[p.cite,p.title,p.shortMethod,p.method,...label.keywords,...label.specificTerms],2);
+ }
+ options.sort((a,b)=>a.priority-b.priority||a.rank-b.rank||(a.kind==='archPaper'&&b.kind==='archPaper'?orderPapers(a.id,b.id):a.title.localeCompare(b.title,'de')));
+ $('#matches').innerHTML=options.length?options.slice(0,35).map(o=>'<button type="button" data-kind="'+o.kind+'" data-find="'+esc(o.id)+'">'+esc(o.title)+'<small>'+esc(o.caption)+'</small></button>').join(''):'<div class="archNoResults">Keine Treffer</div>';
+}
+function openArchResult(kind,id){
+ closeSearch();
+ if(kind==='archBlock'){revealArchBlock(id);return}
+ if(kind==='archChoice'){revealArchBlock(id.split('-')[0],id);return}
+ if(architectureBlock&&scopedBlock(architectureBlock,activeVariant).papers.includes(id)){
+  revealArchBlock(architectureBlock,activeVariant,id);return;
+ }
+ const keys=stageKeysForPaper(id);
+ if(!keys.length){revealArchBlock(null);return}
+ const template=Object.keys(archDoc.basis).find(scope=>{
+  const [key,choice]=scope.split('-');
+  return keys.includes(key)&&(choice===undefined||archStageChoiceHas(scope))&&archDoc.basis[scope][id];
+ });
+ const key=template?template.split('-')[0]:keys[0]||null;
+ revealArchBlock(key,template?.includes('-')?template:null,id);
+}
+function resetArchCamera(which){Object.assign(archCameras[which],{x:0,y:0,z:1})}
+function archView(which){
+ const el=archRoot.querySelector('[data-surface="'+which+'"]');if(!el)return null;
+ const [x,y,w,h]=el.dataset.bounds.split(' ').map(Number);
+ const rect=el.getBoundingClientRect();
+ if(!rect.width||!rect.height)return null;
+ const scale=Math.min(rect.width/w,rect.height/h),c=archCameras[which];
+ return {el,c,rect,w:rect.width/scale,h:rect.height/scale,cx:x+w/2,cy:y+h/2,scale};
+}
+function applyArchCamera(which){
+ const v=archView(which);if(!v)return;
+ const {c,w,h}=v;
+ v.el.setAttribute('viewBox',[v.cx+c.x-w/(2*c.z),v.cy+c.y-h/(2*c.z),w/c.z,h/c.z].join(' '));
+}
+function resizeArchitecture(){
+ const which='map';
+ applyArchCamera(which);
+ if($('#panel').classList.contains('archActive'))$('#zoomValue').textContent=Math.round(archCameras[which].z*100)+' %';
+}
+function zoomArch(which,factor,x,y,previousX=x,previousY=y){
+ const v=archView(which);if(!v)return;
+ const c=v.c,z=Math.max(.5,Math.min(16,c.z*factor));
+ const mx=v.rect.left+v.rect.width/2,my=v.rect.top+v.rect.height/2;
+ x=x??mx;y=y??my;previousX=previousX??mx;previousY=previousY??my;
+ c.x+=((previousX-mx)/c.z-(x-mx)/z)/v.scale;c.y+=((previousY-my)/c.z-(y-my)/z)/v.scale;
+ c.z=z;resizeArchitecture();
+}
+function clearDiagramSelection(){
+ if(!architectureBlock&&!activeVariant&&!openPublication&&!openArchEdge&&!archCarryNode)return false;
+ const view=archView('map'),cam=view?.c;
+ const keep=cam&&(cam.z!==1||cam.x!==0||cam.y!==0);
+ const at=keep?{x:view.cx+cam.x,y:view.cy+cam.y,pixels:view.scale*cam.z}:null;
+ revealArchBlock(null);
+ // Paper annotations can change the drawing bounds. Keep a manually framed view in place.
+ if(at){
+  const next=archView('map');
+  if(next){
+   Object.assign(next.c,{x:at.x-next.cx,y:at.y-next.cy,z:Math.max(.5,Math.min(16,at.pixels/next.scale))});
+   resizeArchitecture();
+  }
+ }
+ return true;
+}
+function selectArch(el){
+ const choice=el.dataset.choice||null;
+ const key=el.dataset.block||choice.split('-')[0];
+ if(architectureBlock===key&&activeVariant===choice)revealArchBlock(null);
+ else revealArchBlock(key,choice);
+ el.focus({preventScroll:true});
+}
+function focusPaperDetail(){$('#info').focus({preventScroll:true})}
+function toggleArchPaper(el){
+ openPublication=openPublication===el.dataset.archPaper?null:el.dataset.archPaper;openArchEdge=null;updateArchInfo();
+}
+function toggleArchRelation(el){
+ openArchEdge=openArchEdge===el.dataset.relation?null:el.dataset.relation;openPublication=null;updateArchInfo();
+}
+archRoot.addEventListener('keydown',e=>{
+ const surface=e.target.closest('[data-surface]');if(!surface)return;
+ const which=surface.dataset.surface,el=e.target.closest('[data-block],[data-choice],[data-arch-paper],[data-relation]');
+ if(e.key==='Escape'&&clearDiagramSelection()){
+  e.preventDefault();e.stopPropagation();surface.focus({preventScroll:true});return;
+ }
+ if(el&&(e.key==='Enter'||e.key===' ')){
+  e.preventDefault();el.dispatchEvent(new MouseEvent('click',{bubbles:true}));return;
+ }
+ if(['+','=','-','0'].includes(e.key)){
+  e.preventDefault();if(e.key==='0'){resetArchCamera(which);resizeArchitecture()}else zoomArch(which,e.key==='-'?1/1.4:1.4);
+ }else if(['ArrowUp','ArrowRight','ArrowDown','ArrowLeft'].includes(e.key)){
+  const v=archView(which);e.preventDefault();
+  const d=56/(v.scale*v.c.z);v.c.x+=({'ArrowRight':d,'ArrowLeft':-d}[e.key]||0);v.c.y+=({'ArrowDown':d,'ArrowUp':-d}[e.key]||0);applyArchCamera(which);
+ }
+});
+archRoot.addEventListener('wheel',e=>{
+ const el=e.target.closest('[data-surface]');if(!el||!(e.ctrlKey||e.metaKey)||!e.deltaY)return;
+ e.preventDefault();zoomArch(el.dataset.surface,e.deltaY<0?1.14:1/1.14,e.clientX,e.clientY);
+},{passive:false});
+const archPointers=new Map();
+let noArchClickUntil=0;
+archRoot.addEventListener('click',e=>{
+ if((e.detail||e.pointerType)&&Date.now()<noArchClickUntil&&e.target.closest('[data-surface]')){e.preventDefault();e.stopImmediatePropagation()}
+},true);
+archRoot.addEventListener('pointerdown',e=>{
+ const el=e.target.closest('[data-surface]');if(!el||e.button!==0)return;
+ if(!archPointers.size)noArchClickUntil=0;
+ archPointers.set(e.pointerId,{el,x:e.clientX,y:e.clientY,startX:e.clientX,startY:e.clientY,drag:false});
+ if([...archPointers.values()].filter(p=>p.el===el).length>1){
+  for(const [id,p] of archPointers)if(p.el===el){p.drag=true;el.setPointerCapture(id)}
+ }
+});
+archRoot.addEventListener('pointermove',e=>{
+ const p=archPointers.get(e.pointerId);if(!p)return;
+ const peer=[...archPointers.values()].find(t=>t!==p&&t.el===p.el);
+ if(!p.drag&&!peer&&Math.hypot(e.clientX-p.startX,e.clientY-p.startY)<4)return;
+ p.drag=true;p.el.classList.add('panning');
+ if(!p.el.hasPointerCapture(e.pointerId))p.el.setPointerCapture(e.pointerId);
+ if(peer){
+  const a=Math.hypot(p.x-peer.x,p.y-peer.y),b=Math.hypot(e.clientX-peer.x,e.clientY-peer.y);
+  if(a>1&&b>1)zoomArch(p.el.dataset.surface,b/a,(e.clientX+peer.x)/2,(e.clientY+peer.y)/2,(p.x+peer.x)/2,(p.y+peer.y)/2);
+ }else zoomArch(p.el.dataset.surface,1,e.clientX,e.clientY,p.x,p.y);
+ p.x=e.clientX;p.y=e.clientY;
+});
+function endArchPointer(e){
+ const p=archPointers.get(e.pointerId);if(!p)return;archPointers.delete(e.pointerId);
+ if(p.drag){noArchClickUntil=Date.now()+400;p.el.classList.remove('panning')}
+}
+window.addEventListener('pointerup',endArchPointer);
+window.addEventListener('pointercancel',endArchPointer);
+archRoot.addEventListener('pointerout',e=>{
+ const p=archPointers.get(e.pointerId);if(p&&!p.drag&&!p.el.contains(e.relatedTarget))archPointers.delete(e.pointerId);
+});
+window.addEventListener('blur',()=>{archPointers.clear()});
+
+let archLayoutFrame=0;
+const architectureSizeChanged=()=>{
+ if(!$('#panel').classList.contains('archActive')||(!architectureBlock&&$('#archPhases').dataset.stageSignature===stageDiagramKey())){resizeArchitecture();return}
+ cancelAnimationFrame(archLayoutFrame);
+ archLayoutFrame=requestAnimationFrame(renderArchitecture);
+};
+window.addEventListener('resize',architectureSizeChanged);
+if(typeof ResizeObserver!=='undefined')new ResizeObserver(architectureSizeChanged).observe($('#visual'));
 function alignMapToolbar(){
  const bar=document.querySelector('#panel .toolbar');
  const filters=bar.querySelector('.tools'),main=bar.querySelector('.mapCommonButtons'),local=bar.querySelector('.localControls');
@@ -3421,12 +4617,49 @@ if(typeof ResizeObserver!=='undefined'){
  for(const element of document.querySelectorAll('#panel .toolbar, #panel .mapCommonButtons, #panel .localControls, #panel .toolbar .tools > *'))barObserver.observe(element);
 }
 
+let firstArchitectureVisit=true;
+const originalSearchHint=$('#search').placeholder;
+
 function setMapLayout(mode){
- if(!['clusters','radial'].includes(mode))return;
- if(mapLayoutMode===mode&&!S.localMode)return;
+ if(!['architecture','clusters','radial'].includes(mode))return;
+ const panel=$('#panel'),wasArch=panel.classList.contains('archActive');
+ if(mode==='architecture'&&wasArch)return;
+ if(mode!=='architecture'&&!wasArch&&mapLayoutMode===mode&&!S.localMode)return;
+ const selected=S.sel,carried=networkCarry;
  if(S.localMode)exitLocalView();
  closeSearch();
  for(const btn of document.querySelectorAll('[data-map-layout]'))btn.setAttribute('aria-pressed',String(btn.dataset.mapLayout===mode));
+ if(mode==='architecture'){
+  if(firstArchitectureVisit){
+   firstArchitectureVisit=false;
+   // A direct transition from a selected paper must keep its full literature scope.
+   if(!carried&&!selected)selectArchStage(archStageConfig.stages[0].id);
+  }
+  networkFilters={mode:S.paperColorMode,paper:readPaperFilters(),kinds:new Set(S.nodeKinds)};
+  usePaperFilters(archPaperFilters,tierDefinitions.length?'tier':'year');
+  $('#search').placeholder='Baustein oder Paper suchen …';$('#search').setAttribute('aria-label','Baustein oder Paper suchen');
+  panel.classList.add('archActive');legendOnly();
+  if(carried){revealArchBlock(carried.key,carried.choice);return}
+  if(selected&&originalWorks[selected]){openArchResult('archPaper',selected);return}
+  revealArchBlock(null,null,null,selected);return;
+ }
+ if(wasArch){
+  const paper=openPublication,node=archCarryNode,block=architectureBlock,choice=activeVariant;
+  panel.classList.remove('archActive');
+  $('#search').placeholder=originalSearchHint;$('#search').setAttribute('aria-label',originalSearchHint);
+  archPaperFilters=readPaperFilters();
+  S.nodeKinds=new Set(networkFilters.kinds);
+  usePaperFilters(networkFilters.paper,networkFilters.mode);
+  if(paper){
+   if(S.sel!==paper)clearSelection();
+   S.sel=paper;S.expanded.add(paper);networkCarry=null;
+   setHash('paper',paper);
+  }else if(node){S.sel=node;networkCarry=null}
+  else{
+   clearSelection();networkCarry=block?{key:block,choice}:null;setHash(null,'');
+  }
+  legendOnly();
+ }
  mapLayoutMode=mode;
  if(S.sel){
   if(clusterScope&&clusterOf(S.sel)!==clusterScope)clusterScope='';
@@ -3439,6 +4672,7 @@ function setMapLayout(mode){
  paintNetwork();syncTopicTools();updateDetail();sizeMapWindow();
 }
 
+if(ARCH)initArchStageControls();else document.querySelector('[data-map-layout="architecture"]').remove();
 for(const button of document.querySelectorAll('[data-map-layout]'))button.addEventListener('click',()=>setMapLayout(button.dataset.mapLayout));
 /* Map script: label halos and labels by zoom, overview edge strength by type weight, the build-time overview captions,
    and a radial compact neighbour view with annular theme wedges and bundled inter-sector edges. */

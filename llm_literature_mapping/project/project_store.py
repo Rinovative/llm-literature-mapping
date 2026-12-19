@@ -6,6 +6,8 @@ Responsibilities:
   - Judge a classification bundle against the project's admitted domain (`classification_problems`), the one validator
     of the review's gate and apply
   - Read any YAML file or text with that loader and refuse its repeated keys (`read_yaml`, `parse_yaml`, public for other YAML inputs)
+  - Load the optional architecture extension (`project_architecture.load`) against the stored work keys and report its
+    violations with the others
   - Check the references between the files and refuse the folder with one error that lists every violation; the same
     checks on records in memory (`validate_records`), for a producer that validates a composed project before writing it
   - Dump a record as deterministic YAML and replace its file atomically
@@ -54,6 +56,7 @@ from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from llm_literature_mapping import common
 
+from . import project_architecture as architecture_module
 from . import project_schema as schema
 
 PDF_SOURCES = Path("reports") / "pdf_sources.tsv"  # the file a project's PDFs were taken from, per work
@@ -92,12 +95,16 @@ class Taxonomy:
 
 @dataclass(frozen=True, slots=True)
 class Project:
-    """A validated literature project; `works` and `resources` are read-only mappings sorted by key."""
+    """A validated literature project; `works` and `resources` are read-only mappings sorted by key.
+
+    `architecture` is the optional extension of `architecture.json` (`project_architecture`), None without it.
+    """
 
     settings: schema.ProjectSettings
     taxonomy: Taxonomy
     works: Mapping[str, schema.Work]
     resources: Mapping[str, schema.Resource]
+    architecture: architecture_module.Extension | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,15 +610,15 @@ def load_project(folder: Path) -> Project:
     Returns
     -------
     Project
-        Settings, taxonomy and the works and resources sorted by key.
+        Settings, taxonomy, the works and resources sorted by key and the architecture extension if the folder has one.
 
     Raises
     ------
     ValueError
-        If a file is invalid or refused, a folder writers write into is a symbolic link or holds `project.yaml`
-        (`linked_folders`), or a reference does not resolve; the message lists every violation with file and field. The
-        reference checks run on every record that loaded; a check whose target data did not load is skipped, and the
-        message names the skipped checks.
+        If a file is invalid or refused (`architecture.json` and its files included), a folder writers write into is a
+        symbolic link or holds `project.yaml` (`linked_folders`), or a reference does not resolve; the message lists every
+        violation with file and field. The reference checks run on every record that loaded; a check whose target data did
+        not load is skipped, and the message names the skipped checks.
 
     """
     errors = linked_folders(folder)
@@ -625,6 +632,7 @@ def load_project(folder: Path) -> Project:
         unloaded.add("works")
     reference_errors, skipped = _check_references(settings, taxonomy, unloaded, works, resources)
     errors += reference_errors
+    architecture = architecture_module.load(folder, works.keys(), errors)  # a valid work key is its file name
     if errors or settings is None:
         raise _invalid(folder, errors, skipped)
     # Without a violation every file loaded and every key is its file name.
@@ -633,6 +641,7 @@ def load_project(folder: Path) -> Project:
         taxonomy,
         MappingProxyType({key: work for key, work in sorted(works.items()) if work is not None}),
         MappingProxyType({key: resource for key, resource in sorted(resources.items()) if resource is not None}),
+        architecture,
     )
 
 

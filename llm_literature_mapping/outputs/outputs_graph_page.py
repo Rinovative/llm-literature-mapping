@@ -2,8 +2,10 @@
 
 Responsibilities:
   - Fill the owned template with the owned CSS and renderer JS beside this module, which carry the interface of the page
-    accepted for project A (without its architecture and lanes), and with the payloads of `outputs_graph_payloads` as
-    one strict JSON script element (`legacy_map.script_json`), the title as escaped text (`render_page`)
+    accepted for project A, and with the payloads of `outputs_graph_payloads` as one strict JSON script element
+    (`legacy_map.script_json`), the title as escaped text (`render_page`)
+  - Show the tab «Architektur» of that page exactly when the project has an architecture extension: its payload member
+    switches the tab on, and the renderer removes the tab's switch without it
   - Write the interface in the project's language: the assets as written for German, through `_ENGLISH` for English
   - Percent-encode the segments of the validated relative PDF folder before the payloads use it
   - Return the HTML with structured diagnostics: bytes of the payload and of the rest, the geometry hash, status counts
@@ -20,7 +22,7 @@ Design principles:
 
 This module does NOT:
   - Load a project, compute geometry, publish the file or check share-package paths (D6)
-  - Render the architecture extension (package 4) or a large-project summary
+  - Translate project texts of the architecture (they stay as authored) or render a large-project summary
 
 Notes:
   Assets: `outputs_graph_page.html` (slots `@TITLE@`, `@LANG@`, `@THEME@` (the start theme without a stored choice),
@@ -42,6 +44,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
+
+from llm_literature_mapping.project import project_architecture as architecture_module
 
 from . import outputs_graph_data as graph_data
 from . import outputs_graph_layout as graph_layout
@@ -463,6 +467,74 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("Weitere Linie am Zeiger · ", "Further line at the pointer · "),
     ("'Vollbild schliessen'", "'Close full screen'"),
     ("'Vollbild'", "'Full screen'"),
+    # Architecture tab: template
+    (">Architektur<", ">Architecture<"),
+    ("Blockrahmen", "Block frame"),
+    ("Festes Grundgerüst", "Fixed core"),
+    ("Optionale Ergänzung", "Optional addition"),
+    ("Alternative je Versuch", "Alternative per experiment"),
+    ("Neu in dieser Stufe", "New in this stage"),
+    ("Farben und Richtung der Architekturpfade", "Colours and direction of the architecture paths"),
+    ("Fachlicher Pfad", "Subject path"),
+    ("Pfeiltyp", "Arrow type"),
+    ("Zustand, Merkmal oder Beitrag", "State, feature or contribution"),
+    ("Auswahlsignal, Maske oder Takt", "Selection signal, mask or clock"),
+    ("Entwicklungsstufen und Bausteine", "Development stages and blocks"),
+    (">Entwicklungsstufe<", ">Development stage<"),
+    ('aria-label="Entwicklungsstufe"', 'aria-label="Development stage"'),
+    ("Vorherige Entwicklungsstufe", "Previous development stage"),
+    ("Nächste Entwicklungsstufe", "Next development stage"),
+    ("Bausteine anpassen", "Adjust blocks"),
+    ("Bausteine ohne Kontrollkästchen sind fest eingebunden.", "Blocks without a checkbox are fixed."),
+    ("Ein Bereichsschalter ändert alle zugehörigen Optionen.", "A section switch changes all of its options."),
+    ("Die Varianten zeigen alternative Verfahren zum Vergleich.", "The variants show alternative methods for comparison."),
+    ("Architektur und zugehörige Publikationen", "Architecture and its publications"),
+    ('aria-label="Architekturpfad"', 'aria-label="Architecture path"'),
+    # Architecture tab: renderer
+    ("Gesamtansicht", "Overall view"),
+    ("Eigene Auswahl", "Custom selection"),
+    (" · Basis '", " · base '"),
+    ("Angepasst auf Basis von ", "Adjusted from "),
+    ("Alternativen für ", "Alternatives for "),
+    ("Architektur im Aufbau", "Architecture as it grows"),
+    ("'Eingeblendet'", "'Shown'"),
+    ("'Ausgeblendet'", "'Hidden'"),
+    ("Weitere Signalwege (", "Further signal paths ("),
+    ("'Zurück zu '", "'Back to '"),
+    ("'Weiter zu '", "'On to '"),
+    ("Erste Entwicklungsstufe", "First development stage"),
+    ("Keine weitere Entwicklungsstufe", "No further development stage"),
+    ("' von '+archStageIds.length+' Bausteinen sichtbar'", "' of '+archStageIds.length+' blocks shown'"),
+    (": alle Optionen", ": all options"),
+    ("'Mit eingeblendet: '", "'Also shown: '"),
+    ("'Mit ausgeblendet: '", "'Also hidden: '"),
+    ("Umsetzungsvorlagen", "Implementation templates"),
+    ("Umsetzungsvorlage", "Implementation template"),
+    ("Weitere Literatur", "Further literature"),
+    ("Rolle im Baustein", "Role in the block"),
+    ("<dt>Rolle</dt>", "<dt>Role</dt>"),
+    ("Eingang und Abhängigkeit", "Input and dependency"),
+    ("Konfiguration und Prüfung", "Configuration and check"),
+    ("In der Architektur anzeigen", "Show in the architecture"),
+    ("'Ausgewählt · '", "'Selected · '"),
+    ("'Baut auf'", "'Builds on'"),
+    ("'Vergleicht mit'", "'Compares with'"),
+    ("'Verweist auf'", "'Refers to'"),
+    (" · Literatur anzeigen", " · show literature"),
+    ("Keine Architekturbausteine eingeblendet.", "No architecture blocks shown."),
+    ("Zusammenarbeit der Architekturbausteine", "Interplay of the architecture blocks"),
+    ("Zugeordnete Publikationen", "Assigned publications"),
+    ("Keine Literatur für diese Filter", "No literature for these filters"),
+    ("Zusätzlich gegenüber ", "In addition to "),
+    ("'Neu in '", "'New in '"),
+    (">NEU<", ">NEW<"),
+    ("'Steuersignal'", "'Control signal'"),
+    ("'Datenpfad'", "'Data path'"),
+    ("' sichtbare Verbindung'", "' visible connection'"),
+    ("' sichtbare Verbindungen'", "' visible connections'"),
+    ("'Hauptblock'", "'Main block'"),
+    ("' · Variante'", "' · variant'"),
+    ("Baustein oder Paper suchen", "Search a block or paper"),
 )
 _TRANSLATE = re.compile("|".join(re.escape(german) for german, _ in sorted(_ENGLISH, key=lambda pair: -len(pair[0]))))
 
@@ -523,8 +595,15 @@ def _counts(values: list[str]) -> dict[str, int]:
     return dict(sorted(Counter(values).items()))
 
 
-def render_page(graph: graph_data.GraphData, geometry: graph_layout.OverviewGeometry, *, pdf_base: str | None = None, dark: bool) -> Page:
-    """Render the offline page of a projection with its overview geometry.
+def render_page(
+    graph: graph_data.GraphData,
+    geometry: graph_layout.OverviewGeometry,
+    *,
+    pdf_base: str | None = None,
+    dark: bool,
+    architecture: architecture_module.Extension | None = None,
+) -> Page:
+    """Render the offline page of a projection with its overview geometry and, when given, its architecture tab.
 
     Parameters
     ----------
@@ -537,6 +616,8 @@ def render_page(graph: graph_data.GraphData, geometry: graph_layout.OverviewGeom
         percent-encoded (module notes); None renders no PDF links.
     dark : bool
         Whether the page starts dark; a theme the viewer chose with the toggle and the browser stored wins.
+    architecture : project_architecture.Extension | None
+        The project's architecture extension, which adds the tab «Architektur»; None renders the page without it.
 
     Returns
     -------
@@ -561,7 +642,8 @@ def render_page(graph: graph_data.GraphData, geometry: graph_layout.OverviewGeom
         msg = f"pdf_base {pdf_base!r} must be a relative folder path ending in '/' (no '\\', '?', '#', ':', empty segment or root) or empty"
         raise ValueError(msg)
     base = None if pdf_base is None else "".join(f"{quote(segment, safe='')}/" for segment in pdf_base.split("/")[:-1])
-    data = legacy_map.script_json(graph_payloads.page_payloads(graph, geometry, pdf_base=base), sort_keys=False)  # the adapter orders
+    payloads = graph_payloads.page_payloads(graph, geometry, pdf_base=base, architecture=architecture)
+    data = legacy_map.script_json(payloads, sort_keys=False)  # the adapter orders
     template, css, js = _assets(graph.language)
     values = {"TITLE": html.escape(graph.title), "LANG": graph.language, "THEME": "dark" if dark else "light", "CSS": css, "JS": js, "PAYLOAD": data}
     text = _SLOT.sub(lambda match: values[match.group(1)], template)
