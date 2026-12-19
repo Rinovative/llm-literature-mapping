@@ -4,10 +4,15 @@ Responsibilities:
   - Build one small valid project folder once per session (two works with an implementation, a relation each way, a resource,
     a matrix with cells and a column label, and all taxonomy files) and copy it for every test that changes files
   - Check the load, the exact round trip of dump and load (strings YAML styles could alter included), the refusal of stray
-    files, repeated YAML keys (also beside a constructor error, and in a YAML text as in its file), constructor errors (a
-    merge key included), a key that differs from its file name, two files with one key and a record that claims the key of
-    a failed file, one violation per reference kind (a cell locator's column included), reference checks that still run
+    files, of a write folder or search run folder that holds `project.yaml` (another project), repeated YAML keys (also
+    beside a constructor error, and in a YAML text as in its file), constructor errors (a merge key included), a key that
+    differs from its file name, two files with one key and a record that claims the key of a failed file, one violation
+    per reference kind (a cell locator's column included), reference checks that still run
     beside file errors, deep method-group cycles and the atomic replacement of a file
+  - Check a writer under the project lock that a SIGKILL ends right before or right after its publication through the
+    slot (a rename of a record, a link of a new file): the target holds its old or its new complete bytes, a load leaves
+    the slot alone, the next holder of the lock removes the slot by name only and the project loads; and that a stray
+    temporary file in `works/` still refuses the load after that holder
   - Check that `validate_records` passes the loaded records and refuses a broken reference without reading a file
   - Check the path, header and line of the PDF source list and the refusal of a field with a tab or line break
   - Check that a PDF copy refuses an existing target and leaves the bytes of the first copy
@@ -26,6 +31,9 @@ import hashlib
 import os
 import re
 import shutil
+import signal
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -34,6 +42,7 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
+from llm_literature_mapping.common import common_locks as locks
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
@@ -302,6 +311,73 @@ def test_write_record_replaces_the_file_atomically(project_dir: Path, monkeypatc
     assert sorted(entry.name for entry in path.parent.iterdir()) == [f"{ALPHA}.yaml", f"{BETA}.yaml"]
 
 
+_KILLED_WRITER = """
+import os, signal, sys
+from pathlib import Path
+from llm_literature_mapping import common
+from llm_literature_mapping.project import project_store as store
+
+project, step, when, key = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+publish = getattr(os, step)
+
+def killing(*args):
+    if when == "after":
+        publish(*args)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+setattr(os, step, killing)
+with common.locks.hold_project(project, "a writer killed around its publication"):
+    slot = project / common.locks.SLOT
+    if step == "replace":
+        work = store.load_project(project).works[key]
+        store.write_record(project / "works" / f"{key}.yaml", work.model_copy(update={"legacy_id": "W9"}), temporary=slot)
+    else:
+        common.files.write_new_text(project / "reports" / "new.md", "complete report\\n", temporary=slot)
+"""
+
+
+@pytest.mark.parametrize(("step", "when"), [("replace", "before"), ("replace", "after"), ("link", "before"), ("link", "after")])
+def test_a_writer_killed_around_its_publication_leaves_old_or_new_bytes_and_the_next_holder_clears_its_slot(
+    project_dir: Path, step: str, when: str
+) -> None:
+    (project_dir / "reports").mkdir()
+    record, report, slot = project_dir / "works" / f"{ALPHA}.yaml", project_dir / "reports" / "new.md", project_dir / locks.SLOT
+    done = subprocess.run(  # noqa: S603 - the test's own interpreter and code
+        [sys.executable, "-c", _KILLED_WRITER, str(project_dir), step, when, ALPHA],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == -signal.SIGKILL, done.stderr
+    published = when == "after"
+    if step == "replace":
+        assert store.load_project(project_dir).works[ALPHA].legacy_id == ("W9" if published else "W1")  # a load leaves the slot alone
+        assert slot.exists() is not published  # a rename moves the slot away
+        if not published:
+            assert store.parse_yaml(slot.read_text(encoding="utf-8"))["legacy_id"] == "W9"  # the whole payload, written before the rename
+    else:
+        assert (report.exists(), slot.read_text(encoding="utf-8")) == (published, "complete report\n")
+        if published:
+            assert os.path.samestat(slot.stat(), report.stat())  # the link's two names of one inode
+    with locks.hold_project(project_dir, "the next writer"):
+        assert not slot.exists()
+    assert store.load_project(project_dir).works[ALPHA].legacy_id == ("W9" if step == "replace" and published else "W1")
+    if step == "link" and published:
+        assert report.read_text(encoding="utf-8") == "complete report\n"  # the published name kept its inode
+    assert record.exists()
+
+
+def test_the_next_holder_clears_only_the_slot_and_a_stray_temporary_file_in_works_still_refuses(project_dir: Path) -> None:
+    (project_dir / "works" / "tmpab12cd.tmp").write_text("half", encoding="utf-8")  # what a random temporary name of old left
+    (project_dir / locks.SLOT).write_text("half", encoding="utf-8")
+    with locks.hold_project(project_dir, "the next writer"):
+        pass
+    assert not (project_dir / locks.SLOT).exists()
+    assert violations(project_dir) == ["works/tmpab12cd.tmp: not a record file; only <key>.yaml files belong here"]
+
+
 def test_a_pdf_source_row_is_one_tab_separated_line_and_refuses_a_tab_or_line_break() -> None:
     assert (store.PDF_SOURCES.as_posix(), store.pdf_sources_row(store.PDF_SOURCES_HEADER)) == (
         "reports/pdf_sources.tsv",
@@ -381,6 +457,14 @@ def test_stray_entries_in_record_and_taxonomy_folders_are_refused(project_dir: P
         "taxonomy/typo.yaml: not a taxonomy file; only the seven taxonomy files and the vocabularies belong here",
         "works/notes.txt: not a record file; only <key>.yaml files belong here",
     ]
+
+
+def test_a_write_folder_or_search_run_folder_that_holds_a_project_file_is_refused(project_dir: Path) -> None:
+    for folder in ("reports", "candidates/runs/s1"):  # another project there, whose lock no writer of this one holds
+        (project_dir / folder).mkdir(parents=True)
+        (project_dir / folder / locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+    nested = "holds project.yaml, so it is another project's folder; a writer writes only into its own project"
+    assert violations(project_dir) == [f"candidates/runs/s1/: {nested}", f"reports/: {nested}"]
 
 
 def test_a_key_that_differs_from_the_file_name_is_refused(project_dir: Path) -> None:

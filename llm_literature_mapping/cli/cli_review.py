@@ -90,9 +90,9 @@ def _run_arguments(parser: argparse.ArgumentParser, *, screening: bool) -> None:
 def add_arguments(parser: argparse.ArgumentParser, action: str, *, screening: bool) -> None:
     """Add the arguments of `action` (`run`, `apply` or `recover`) and its handler to `parser`; `screening` fixes the pass of `run`."""
     parser.add_argument("--project", type=Path, required=True, help="project folder")
-    parser.add_argument("--run", type=Path, required=True, help="run folder outside the project")
+    parser.add_argument("--run", type=Path, required=True, help="run folder outside every project")
     if action != "recover":
-        parser.add_argument("--cache", type=Path, required=True, help="page-text cache folder outside the project")
+        parser.add_argument("--cache", type=Path, required=True, help="page-text cache folder outside every project")
     if action == "run":
         _run_arguments(parser, screening=screening)
     handlers = {"run": _run, "apply": _apply, "recover": _recover}

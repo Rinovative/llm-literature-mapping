@@ -48,7 +48,7 @@ An agent operates the tool through its subcommands, following `AGENTS.md` and th
 uv run --locked python scripts/build_xlsx.py --project P --cache C --out FILE
 ```
 
-The project lock needs a local Linux file system (`common.locks.LOCAL_TYPES`): a writer on another node of a network file system is not excluded.
+The tool runs on Linux, and on Windows through WSL with the project folders inside the WSL file system (not tested there); macOS is not supported yet. The project lock needs a local Linux file system (`common.locks.LOCAL_TYPES`): a writer on another node of a network file system is not excluded, and a project folder on a Windows drive under `/mnt/` is refused.
 
 ### ICE
 
@@ -62,7 +62,7 @@ ice/provision_native.sh
 
 After a change of the dependencies in `pyproject.toml`, add `--lock` to re-resolve `uv.lock` first. On ICE the repository utilities run with this environment's interpreter instead of `uv run`, for example `../runtime/venvs/native/bin/python scripts/build_xlsx.py --project P --cache C --out FILE`.
 
-`import`, `search`, `fetch`, `review run|apply|recover|identify` and `screen run` run on the login node, never through Slurm: they call the scholarly APIs and the agent CLIs, and the project lock does not exclude a writer on a compute node, which sees the project over NFS. The OCR runs only in a Slurm job step, through `python ice/recover_texts.py --cache <page-text folder> <PDF> ...`, which refuses elsewhere.
+`import`, `search`, `fetch`, `review run|apply|recover|identify` and `screen run` run on the login node, never through Slurm: they call the scholarly APIs and the agent CLIs, and the project lock does not exclude a writer on a compute node, which sees the project over NFS. The vocabulary installation, the re-key (which locks the project it copies) and a workbook build whose output lies inside a project folder take the same lock and run on the login node too; page-text caches lie outside every project folder. The OCR runs only in a Slurm job step, through `python ice/recover_texts.py --cache <page-text folder> <PDF> ...`, which refuses elsewhere.
 
 The browser steps use playwright 1.49.1 (development dependency) with its Chromium build. Install it once inside a Slurm job with `PLAYWRIGHT_BROWSERS_PATH` pointing to `../runtime/playwright` (as an absolute path) and `../runtime/venvs/native/bin/python -m playwright install chromium`, and set the same variable in every job that runs a browser step or the browser tests. Without the variable, playwright uses its default browser folder.
 

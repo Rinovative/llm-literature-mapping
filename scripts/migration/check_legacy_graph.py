@@ -6,7 +6,9 @@ Responsibilities:
 
 Design principles:
   - Thin orchestration: every check lives in `llm_literature_mapping.outputs`; `llm_literature_mapping.common.files` publishes the report atomically
-  - Never overwrites: the folder must not exist yet, and the page is only read
+  - Never overwrites: no entry may exist at the folder yet (a symbolic link included), and it is created in its parent's
+    real path, which must lie outside every project folder (`common.locks.resolve_new`), and synced with every folder
+    above it (`common.files.sync_path`); the page is only read
 
 This module does NOT:
   - Change the page, choose widths, colour schemes or selection counts, or judge the layout
@@ -35,12 +37,14 @@ def _arguments() -> argparse.Namespace:
 def main() -> None:
     """Check the page and write the report."""
     args = _arguments()
-    if args.out_dir.exists():
-        msg = f"output folder {args.out_dir} must not exist yet"
+    out_dir, owner = common.locks.resolve_new(args.out_dir)  # an existing entry, a symbolic link included, raises FileExistsError
+    if owner is not None:
+        msg = f"output folder {args.out_dir} must lie outside every project folder"
         raise SystemExit(msg)
-    args.out_dir.mkdir(parents=True)
-    report = outputs.legacy_browser.check_page(args.page, args.out_dir)
-    common.files.write_new_text(args.out_dir / "report.json", json.dumps(report, ensure_ascii=False, indent=1) + "\n")
+    out_dir.mkdir(parents=True)
+    common.files.sync_path(out_dir)  # its entry and each new folder above it
+    report = outputs.legacy_browser.check_page(args.page, out_dir)
+    common.files.write_new_text(out_dir / "report.json", json.dumps(report, ensure_ascii=False, indent=1) + "\n")
     for run in report["runs"]:
         stages = run["stages"]
         good = sum(1 for stage in stages if stage["preset_matches"] and not stage["overflow_x"])

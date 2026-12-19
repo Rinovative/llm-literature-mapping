@@ -9,6 +9,9 @@ Responsibilities:
   - Check the records and files of that run: the attached work gains only its PDF; the created work's key, PDF name,
     legacy id, metadata of a first identification, checked citation label and bibliography locators; the copied PDFs;
     the report rows and the PDF source list, whose earlier rows stay; and that a second run files both PDFs
+  - Check that every publication, a retry after `pdfs/` was created too, syncs the project folder once `pdfs/` and
+    `reports/` exist and before its first write into the project, and that a candidate's stage is synced whole, its
+    staged project's folders included, before its rename publishes it (a spy on each sync)
   - Check that a PDF that fails its preflight waits, pending with the reason, while another PDF of the import is
     created and nothing of the waiting one is written in the project, a waiting attachment retained in the intake (an
     invalid record, a target PDF name that holds other bytes or
@@ -46,9 +49,10 @@ Responsibilities:
     and page texts that change after the check of a ready or publishing candidate give a fresh run; an apply killed in
     a record replacement or interrupted after it returned is completed without one, unless the page texts changed
     while it waited; a candidate whose checks are current but whose staged work is not identified stays pending, with
-    the reason of a rejected identity, and files nothing; a stray file in a staged `works/` is removed, and a retained
-    candidate whose stage, staged record, run plan or state does not load (a state of another PDF included) stays
-    pending while another PDF is created
+    the reason of a rejected identity, and files nothing; a retained candidate whose staged project or staged `works/`
+    is a symbolic link into another project waits with that reason, nothing behind the link touched, and one whose
+    stage, staged record,
+    run plan or state does not load (a state of another PDF included) stays pending while another PDF is created
   - Check the publication's revalidation: changed staged bytes, page texts or given bytes or a removed staged record
     make the PDF wait (one import later it is pending again, or created after a fresh run or from its snapshot), a new
     case-insensitive key, a new holder of the found DOI or of the PDF's own alias DOI change the decision, a PDF filed
@@ -67,7 +71,9 @@ Responsibilities:
     declares or a file holds in other case), a new key beside a legacy id another work retains, a new PDF name beside a
     file in other case, repeated spaces of an original path in the report, a PDF that PDFium cannot read, pending in the
     script's report, a given path that does not exist and a held project lock, each refused before anything is
-    written, and the script's one-line refusal of the lock without a PDF argument
+    written, a candidate's intake folder that is a symbolic link (to a matching state in another project, retained or
+    given, or dangling) refused before it is read, both projects unchanged, and the script's one-line refusal of the
+    lock without a PDF argument
   - Check that a bibliography verified by agent on page images names the work also when its PDF has no usable text
 
 Design principles:
@@ -347,10 +353,10 @@ def _interrupted(project: Path, failing_path: str, *paths: str | Path, killed: b
     """Run an import that fails when it publishes the project file; a killed write leaves half its temporary file."""
     publish = common.files.replace_text
 
-    def fail(path: Path, text: str, *, temporary: str | None = None) -> None:
+    def fail(path: Path, text: str, *, temporary: Path | None = None) -> None:
         if path == project / failing_path:
             if killed:
-                (path.parent / (temporary or "tmp_killed.tmp")).write_text(text[: len(text) // 2], encoding="utf-8")
+                (temporary or path.parent / "tmp_killed.tmp").write_text(text[: len(text) // 2], encoding="utf-8")
             msg = "injected failure"
             raise OSError(msg)
         publish(path, text, temporary=temporary)
@@ -854,9 +860,9 @@ def test_an_interrupted_apply_is_completed_by_the_next_import_and_only_new_page_
 ) -> None:
     apply, publish = review_apply.apply, common.files.replace_text
 
-    def killed(path: Path, text: str, *, temporary: str | None = None) -> None:
-        if temporary is not None and temporary.startswith(".review."):  # the apply's replacement of the staged record
-            (path.parent / temporary).write_text(text[: len(text) // 2], encoding="utf-8")
+    def killed(path: Path, text: str, *, temporary: Path | None = None) -> None:
+        if temporary is not None and temporary.name.startswith(".review."):  # the apply's replacement of the staged record
+            temporary.write_text(text[: len(text) // 2], encoding="utf-8")
             msg = "injected kill"
             raise SystemExit(msg)
         publish(path, text, temporary=temporary)
@@ -1242,12 +1248,48 @@ def test_a_retained_candidate_whose_stage_does_not_load_stays_pending(project: P
     assert set(store.load_project(project).works) == {ALPHA, BETA, GAMMA, created.key}
 
 
-def test_a_stray_file_in_a_staged_works_folder_is_removed_and_the_candidate_goes_on(project: Path) -> None:
+@pytest.mark.parametrize("linked", ["works", "project"], ids=["staged-write-folder", "staged-project"])
+def test_a_retained_candidate_whose_stage_or_staged_write_folder_is_a_symbolic_link_waits_and_nothing_behind_the_link_changes(
+    project: Path, linked: str
+) -> None:
     _run(project, "elsewhere/new.pdf", launcher=failing)  # staged, its check stopped
-    stray = _candidate(project, "elsewhere/new.pdf") / "project" / "works" / "tmp3x7q_kw1.tmp"  # as a killed record write leaves it
-    stray.write_text("key: nd_intake_", encoding="utf-8")
-    (result,) = _run(project, "elsewhere/new.pdf").pdfs
-    assert (result.outcome, result.key, stray.exists()) == ("created", NEW_KEY, False)
+    stage, other = _candidate(project, "elsewhere/new.pdf") / "project", project.parent / "other"  # another project, never locked here
+    if linked == "project":  # the whole staged project lies there: every write of the advance would land in it
+        stage.rename(other)
+        stage.symlink_to(other, target_is_directory=True)
+    else:
+        (other / "reports").mkdir(parents=True)
+        (other / common.locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+        (other / "reports" / "notes.md").write_text("the owner's notes\n", encoding="utf-8")
+        shutil.rmtree(stage / "works")
+        (stage / "works").symlink_to(other / "reports", target_is_directory=True)
+    before = {path: path.read_bytes() for path in other.rglob("*") if path.is_file()}
+    (result,) = _run(project).pdfs  # advances the retained candidate
+    assert (result.outcome, f"{linked}/: a symbolic link" in result.reason) == ("pending", True)
+    assert {path: path.read_bytes() for path in other.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first-import", "retry"])
+def test_every_publication_syncs_the_project_folder_once_pdfs_and_reports_exist_before_its_first_write(
+    project: Path, monkeypatch: pytest.MonkeyPatch, *, first: bool
+) -> None:
+    if first:  # the first import creates `pdfs/`; a retry finds it from a run that may have died before its entry was synced
+        (project / "pdfs").rmdir()
+    events, sync, publish = [], common.files.sync_folder, common.files.write_new_bytes
+
+    def noted(folder: Path) -> None:
+        events.append((folder, (project / "pdfs").is_dir() and (project / "reports").is_dir()))
+        sync(folder)
+
+    def published(path: Path, data: bytes, **options: Path | None) -> None:
+        events.append((path, None))
+        publish(path, data, **options)
+
+    monkeypatch.setattr(common.files, "sync_folder", noted)
+    monkeypatch.setattr(common.files, "write_new_bytes", published)
+    (result,) = _run(project, "inbox/f_attach.pdf").pdfs
+    first_write = next(index for index, (path, ready) in enumerate(events) if ready is None and path.is_relative_to(project))
+    assert (result.outcome, (project.resolve(), True) in events[:first_write]) == ("attached", True)
 
 
 @pytest.mark.parametrize("again", ["no-path", "file", "folder"])
@@ -1329,8 +1371,8 @@ def test_a_found_pdf_whose_stage_fails_says_whether_it_is_retained(project: Path
             raise OSError(msg)
         write(path, data)
 
-    def synced(path: Path) -> None:  # the intake folder, synced right after the stage's rename
-        if path == folder.parent:
+    def synced(path: Path) -> None:  # the intake folder, synced right after the stage's rename (not the import's first sync of it)
+        if path == folder.parent and folder.exists():
             msg = "injected failure"
             raise OSError(msg)
         sync(path)
@@ -1345,6 +1387,18 @@ def test_a_found_pdf_whose_stage_fails_says_whether_it_is_retained(project: Path
     assert (waiting.outcome, waiting.reason, folder.exists()) == ("pending", f"{reason}; {kept}: injected failure", retained)
     if retained:  # its reason published with its stage
         assert _intake(project, "inbox/f_attach.pdf")[0]["reason"] == reason
+
+
+def test_a_stage_is_synced_whole_before_its_rename_publishes_it(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder, sync, synced = _candidate(project, "elsewhere/new.pdf"), common.files.sync_tree, []
+
+    def noted(tree: Path) -> None:  # the private folder of the stage, then: its staged project complete, its name not published
+        synced.append((tree.parent, tree.name.startswith(f".{folder.name}.partial-"), (tree / "project" / "resources").is_dir(), folder.exists()))
+        sync(tree)
+
+    monkeypatch.setattr(common.files, "sync_tree", noted)
+    _run(project, "elsewhere/new.pdf", launcher=failing)  # staged, its check stopped: retained in the intake
+    assert (synced, folder.is_dir()) == ([(folder.parent, True, True, False)], True)
 
 
 def test_a_found_pdf_whose_holder_is_gone_by_the_publication_is_retained_and_a_later_import_creates_its_work(project: Path) -> None:
@@ -1455,6 +1509,21 @@ def test_a_pending_review_apply_refuses_the_import_before_anything_is_written(pr
     with pytest.raises(common.locks.LockError, match=r"\.review\.pending\.r1.*recover"):
         _run(project, *BOTH)
     assert _state(project) == before
+
+
+@pytest.mark.parametrize("link", ["retained", "given", "dangling"])
+def test_a_candidate_intake_folder_that_is_a_symbolic_link_refuses_the_import_before_it_is_read(project: Path, link: str) -> None:
+    other, sha256 = project.parent / "other", _sha(project, "elsewhere/new.pdf")  # another project, whose lock the import does not hold
+    (other / sha256).mkdir(parents=True)
+    (other / common.locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+    (other / sha256 / "state.json").write_text(json.dumps({"source": "elsewhere/new.pdf", "sha256": sha256, "stage": "pending"}), encoding="utf-8")
+    intake = importer._namespace(project, project.parent / "cache")
+    intake.mkdir(parents=True)
+    (intake / sha256).symlink_to(other / ("gone" if link == "dangling" else sha256), target_is_directory=True)  # a matching state there
+    before, theirs = _state(project), _state(other)
+    with pytest.raises(common.locks.LockError, match="symbolic link"):
+        _run(project, *(() if link == "retained" else ("elsewhere/new.pdf",)))
+    assert (_state(project), _state(other)) == (before, theirs)
 
 
 def test_the_script_without_a_path_reports_a_held_project_lock_in_one_line(

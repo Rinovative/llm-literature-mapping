@@ -1,25 +1,33 @@
 """Atomic publication of a text or binary file, under a new path or in place of an existing file.
 
 Responsibilities:
-  - Write a text (UTF-8) or bytes through a temporary file in the target folder and publish it in one step: `write_new_text`
-    and `write_new_bytes` link it to a path that does not exist yet, `replace_text` renames a text over a path that may exist,
-    through a temporary file of a random name or of the name its caller gives
-  - Flush a folder's entries to disk (`sync_folder`), for callers that order several publications against a crash
+  - Write a text (UTF-8) or bytes through a temporary file and publish it in one step: `write_new_text` and
+    `write_new_bytes` link it to a path that does not exist yet, `replace_text` renames a text over a path that may exist,
+    through a temporary file of a random name in the target folder or at the path its caller gives (a project's
+    reserved slot `common_locks.SLOT`, on the target's file system)
+  - Flush a folder's entries to disk (`sync_folder`), for callers that order several publications against a crash; flush
+    a folder with every folder above it up to its mount point (`sync_path`), after creating it with its missing parents
+    (`ensure_folders`), and every file and folder of a staged tree before one rename publishes it (`sync_tree`)
   - Defer SIGTERM and SIGINT while a block runs and act on the first one noted after it (`deferred_signals`), for the
     publication here and for callers whose block must not be cut short (the per-PDF lock of evidence_text)
 
 Design principles:
   - `write_new_text` and `write_new_bytes` never overwrite: the hard link fails when the path exists, unlike a rename
   - A reader sees the old or the new content of the path, never a partial text
-  - Durable on return: the temporary file is fsynced before its publication and the folder after it, so a crash after
-    the call never loses the new name or finds it with partial content
+  - Durable on return: the temporary file is fsynced before its publication and the target's folder after it, so a
+    crash after the call never loses the new name or finds it with partial content; the folder of a temporary path the
+    caller gives is not synced, since a name of it that a crash brings back is the caller's to remove (the next holder
+    of the project lock removes the slot); a folder chain is synced on every call up to the mount point, since no call
+    knows which folders a killed earlier one created without a sync; a folder above it that the caller can neither open
+    nor write ends the walk unsynced, since it holds no entry the caller created
   - Leaves no temporary file behind: SIGTERM and SIGINT (a Slurm cancellation or time limit, an interrupt) are deferred
     while one exists, and a deferred signal ends the process after the cleanup also when the write or the publication
-    failed, whose traceback then goes to stderr (`deferred_signals`); a temporary name the caller gives is created
-    exclusively, so an existing file or symbolic link of that name is never written
+    failed, whose traceback then goes to stderr (`deferred_signals`); a temporary path the caller gives is created
+    exclusively, so an existing file or symbolic link there is never written; after a link only its name is removed,
+    the published file keeps the inode
 
 This module does NOT:
-  - Create folders, choose paths or keep a backup of the replaced file
+  - Choose paths, check where they lie (the callers' `common_locks` checks) or keep a backup of the replaced file
 """
 
 import contextlib
@@ -41,6 +49,60 @@ def sync_folder(folder: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def sync_path(folder: Path) -> None:
+    """Flush the entries of the folder's real path and of every folder above it up to its mount point (`sync_folder` each).
+
+    Stateless, so a retry syncs again what a killed earlier attempt may have created without a sync. The folder itself is
+    always synced; the walk ends early at a folder above it that the caller can neither open nor write (`os.access`), a
+    root-owned mode-0711 one, say: the caller cannot have created an entry there or above it.
+
+    Raises
+    ------
+    PermissionError
+        If the folder itself, or a folder above it that the caller can write, cannot be opened.
+
+    """
+    real = Path(os.path.realpath(folder))
+    for current in (real, *real.parents):
+        try:
+            sync_folder(current)
+        except PermissionError:
+            if current == real or os.access(current, os.W_OK):  # it may hold an entry the caller created
+                raise
+            return
+        if os.path.ismount(current):
+            return
+
+
+def ensure_folders(*folders: Path) -> None:
+    """Create each folder with its missing parents, then flush it and every folder above it up to its mount point (`sync_path`).
+
+    Every call syncs, the folders already there included, so a retry makes durable what a killed earlier call created.
+
+    Raises
+    ------
+    FileExistsError
+        If an entry at a folder or one of its parents is no folder.
+
+    """
+    for folder in folders:
+        folder.mkdir(parents=True, exist_ok=True)
+    for folder in folders:
+        sync_path(folder)
+
+
+def sync_tree(folder: Path) -> None:
+    """Flush every file and folder of a staged tree (`fsync`; a folder after its entries), before one rename publishes it."""
+    for current, _, names in os.walk(folder, topdown=False):
+        for name in names:
+            descriptor = os.open(Path(current) / name, os.O_RDONLY | os.O_NOFOLLOW)  # a staged tree holds no symbolic link
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        sync_folder(Path(current))
 
 
 def _signal_of(error: BaseException | None) -> int | None:
@@ -100,17 +162,17 @@ def deferred_signals() -> Iterator[None]:
         raise SystemExit(128 + noted[0])
 
 
-def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], object], temporary: str | None = None) -> None:
-    """Write the text (UTF-8) or bytes to a fsynced temporary file next to the path, publish it (a link or a rename), fsync the folder.
+def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], object], temporary: Path | None) -> None:
+    """Write the text (UTF-8) or bytes to a fsynced temporary file, publish it (a link or a rename), fsync the path's folder.
 
-    The temporary file has the given name, created exclusively, else a fresh random one. SIGTERM and SIGINT are deferred
-    from before it exists until it is removed again.
+    The temporary file is the given path, created exclusively, else a fresh random name next to the path. SIGTERM and
+    SIGINT are deferred from before it exists until it is removed again.
     """
     with deferred_signals():
         handle: IO[bytes] = (
             tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)  # noqa: SIM115 - closed below, before the publication
             if temporary is None
-            else (path.parent / temporary).open("xb")  # exclusive: an existing name, a symbolic link included, refuses
+            else temporary.open("xb")  # exclusive: an existing entry, a symbolic link included, refuses
         )
         try:
             with handle:
@@ -120,10 +182,10 @@ def _publish(path: Path, data: str | bytes, publish: Callable[[str, Path], objec
             publish(handle.name, path)
             sync_folder(path.parent)
         finally:
-            Path(handle.name).unlink(missing_ok=True)  # a rename already moved it
+            Path(handle.name).unlink(missing_ok=True)  # a rename already moved it; after a link only this name goes
 
 
-def write_new_text(path: Path, text: str) -> None:
+def write_new_text(path: Path, text: str, *, temporary: Path | None = None) -> None:
     """Publish the text atomically under a path that does not exist yet.
 
     Parameters
@@ -132,11 +194,13 @@ def write_new_text(path: Path, text: str) -> None:
         New file; its folder must exist.
     text : str
         Content, written as UTF-8.
+    temporary : Path | None
+        As for `replace_text`.
 
     Raises
     ------
     FileExistsError
-        If the path exists.
+        If the path exists, or an entry at `temporary` does; that stays untouched.
     SystemExit
         With 128 plus the signal number when SIGTERM or SIGINT arrived during the write, after the temporary file is gone;
         also when the write or the link failed, then chained from that error, whose traceback goes to stderr first.
@@ -148,10 +212,10 @@ def write_new_text(path: Path, text: str) -> None:
     the main thread only.
 
     """
-    _publish(path, text, os.link)  # fails if the path exists, unlike a rename
+    _publish(path, text, os.link, temporary)  # fails if the path exists, unlike a rename
 
 
-def write_new_bytes(path: Path, data: bytes) -> None:
+def write_new_bytes(path: Path, data: bytes, *, temporary: Path | None = None) -> None:
     """Publish the bytes atomically under a path that does not exist yet.
 
     Parameters
@@ -160,11 +224,13 @@ def write_new_bytes(path: Path, data: bytes) -> None:
         New file; its folder must exist.
     data : bytes
         Content, written as given.
+    temporary : Path | None
+        As for `replace_text`.
 
     Raises
     ------
     FileExistsError
-        If the path exists.
+        If the path exists, or an entry at `temporary` does; that stays untouched.
     SystemExit
         As for `write_new_text`.
 
@@ -173,10 +239,10 @@ def write_new_bytes(path: Path, data: bytes) -> None:
     The signal handling is that of `write_new_text`; call it from the main thread only.
 
     """
-    _publish(path, data, os.link)
+    _publish(path, data, os.link, temporary)
 
 
-def replace_text(path: Path, text: str, *, temporary: str | None = None) -> None:
+def replace_text(path: Path, text: str, *, temporary: Path | None = None) -> None:
     """Publish the text atomically under a path that may exist; an existing file is replaced.
 
     Parameters
@@ -185,14 +251,15 @@ def replace_text(path: Path, text: str, *, temporary: str | None = None) -> None
         New or existing file; its folder must exist.
     text : str
         Content, written as UTF-8.
-    temporary : str | None
-        Name of the temporary file in the path's folder, created exclusively, so a caller that names it can find and
-        remove what a killed process left there; None draws a fresh random name.
+    temporary : Path | None
+        Path of the temporary file on the path's file system (a project's reserved slot `common_locks.SLOT`), created
+        exclusively, so a caller that names it can find and remove what a killed process left there; None draws a fresh
+        random name in the path's folder.
 
     Raises
     ------
     FileExistsError
-        If a file or symbolic link of the temporary name exists; it stays untouched.
+        If an entry at `temporary` exists, a symbolic link included; it stays untouched.
     SystemExit
         With 128 plus the signal number when SIGTERM or SIGINT arrived during the write, after the temporary file is gone;
         also when the write or the rename failed, then chained from that error, whose traceback goes to stderr first.

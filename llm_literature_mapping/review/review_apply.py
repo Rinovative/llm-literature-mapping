@@ -32,7 +32,7 @@ Design principles:
     or another file of the call: no file apply or recover reads or replaces below the project or run folder is reached
     through a symbolic link or is either lock file's inode
   - Fail closed: a held lock, another file system type, a marker or a record's temporary file of any run, a journal of
-    the run that names another project, a group of the run's plan without folder, a group folder that is no group of
+    the run that names another project, a run without its plan, a group of the run's plan without folder, a group folder that is no group of
     the plan, a planned one that is a symbolic link, or one that holds other works, another work order or another
     recorded pass than it, a chain `verify_chain` refuses, a project record, group file or `run.yaml` that changed
     since the stages, the plan check or this call read it, a work in two groups or an owner
@@ -45,8 +45,9 @@ This module does NOT:
   - Write the identification proposals of accepted identity units (the runner does)
 
 Notes:
-  Files: `<project>/.review.lock` and `<run>/.apply.lock` (mutexes, taken in this order),
-  `<project>/.review.pending.<run folder name>` (crash marker: the journal's path and sha256),
+  Files: `<project>/.review.lock` and `<run>/.apply.lock` (mutexes, taken in this order; under them the project's
+  write slot `common.locks.SLOT` is cleared first), `<project>/.review.pending.<run folder name>` (crash marker: the
+  journal's path and sha256, written through that slot),
   `<run>/apply/<project path>.new` (staged records), `<run>/apply/apply_report.md` (staged report),
   `<run>/apply.journal.json` (journal: the project's real path, the run, every target and the report),
   `<run>/apply_report.md` (published report), `<run>/apply.abandoned.<n>/` (the staging and journal of an earlier
@@ -54,15 +55,15 @@ Notes:
   replacement, named by the sha256 of the run and the target, so `recover` finds and removes what a killed replacement
   left). A group is every folder of the run but a hidden one (`.` first, as the `.prepare-*` folder of an interrupted
   preparation or the `.superseded-*` folder of a group the runner prepared again with other models), `apply/` and
-  `apply.abandoned.<n>/`, in name order (`groups`). With the runner's plan in the run folder (`run.yaml`,
-  `review_model.RunPlan`), every group it plans must be one and every group one it plans, with its works in its order
-  and, once its worker stage is recorded, its pass, before apply writes anything, so a run whose start stopped before it
-  prepared a planned group is never applied in part; the models are each group's own `models.yaml`, not the plan's. A
-  run folder without plan is not checked. The check runs on the one listing of the groups apply then verifies and notes
-  the sha256 of every file it reads (`run.yaml`, each planned group's `manifest.yaml` and `worker.record.json`), or
-  that it is missing; the read of a group's files right before its verification must find each of them so, and
-  `run.yaml` is compared again with the group files, so the check decides on the bytes the verification and the
-  replacement use.
+  `apply.abandoned.<n>/`, in name order (`groups`). The runner's plan in the run folder (`run.yaml`,
+  `review_model.RunPlan`) is required, and every group it plans must be one and every group one it plans, with its
+  works in its order and, once its worker stage is recorded, its pass, before apply writes or moves anything, so a run
+  whose start stopped before it prepared a planned group, or whose plan is lost, is never applied in part (a plan is
+  never rebuilt from the surviving groups); the models are each group's own `models.yaml`, not the plan's. The check
+  runs on the one listing of the groups apply then verifies and notes the sha256 of every file it reads (`run.yaml`,
+  each planned group's `manifest.yaml` and `worker.record.json`), or that it is missing; the read of a group's files
+  right before its verification must find each of them so, and `run.yaml` is compared again with the group files, so
+  the check decides on the bytes the verification and the replacement use.
   Earlier attempts: under both mutexes (so no other apply or recover of the run runs) and in a project that holds no
   marker (so no `recover` of this project needs them), apply renames the run's staging and journal, either alone,
   into a new `<run>/apply.abandoned.<n>/` (n the next free number from 1) and fsyncs it and the run folder, deleting
@@ -79,11 +80,12 @@ Notes:
   once and never a lock file's inode; apply checks every project and group file it hashes the same way before
   reading it, and the whole inventory of a group folder (its image readers' folders with their files) before its
   `verify_chain` opens any of it.
-  Durable order: staged payloads and report (each fsynced with its folder), the staging folders with their parents up
-  to the run folder's own entry, the journal, the marker; `recover` fsyncs the project folder before any write, for an
-  apply that died before syncing its marker. Then each replacement (the run's leftover temporary file removed, the
-  temporary file written exclusively, fsynced, renamed, its folder fsynced), the published report, the folder of every
-  target (one already new included), and last the marker's removal with its folder fsynced.
+  Durable order: staged payloads and report (each fsynced with its folder), the staging folders, the run folder and
+  every folder above it up to the mount (`common.files.sync_path`, on every attempt), the journal, the marker;
+  `recover` fsyncs the project folder before any write, for an apply that died before syncing its marker. Then each
+  replacement (the run's leftover temporary file removed, the temporary file written exclusively, fsynced, renamed, its
+  folder fsynced), the published report, the folder of every target (one already new included), and last the marker's
+  removal with its folder fsynced.
   Composition: units in group, then manifest order (an addition after its slot by proposal number); an addition gets
   its final id when it is applied (`project_ids`, which never reuses an id a check or audit path names). A unit's value
   after `materialize` must equal its verified outcome's value (an addition's compared without its id). Checks: keep
@@ -113,8 +115,7 @@ Notes:
   unit writes no value and withdraws only a stale check: one still current against the binding of the page texts the
   chains used stays (a forced reclassification's). A record is staged only when a unit changed it, so a run that
   changes nothing of a record leaves its file as it is. The manifests of a group are built in its plan's mode
-  (`RunPlan.reclassify`, as the stage replay builds them); without a plan without `reclassify`, else with it,
-  whichever its verified `manifest.yaml` holds.
+  (`RunPlan.reclassify`, as the stage replay builds them) and must be what its verified `manifest.yaml` holds.
   Not reviewed: the run's manifests' `not_reviewed` lines, a resource proposal naming no work of the project, and
   every other alternative of a resource that names no work and lies under no item path of a project work.
   Screening pass (its plan required, `review_model.ScreeningPlan`; a plan that selected no candidate applies as a
@@ -182,7 +183,7 @@ type _Texts = dict[str, evidence.text.PageTexts]
 type _Layouts = dict[str, tuple[evidence.layout.PageLayout | None, ...]]
 type _Payload = tuple[str, str, bool]  # a target's project path, its verified new text and whether it is still at old
 type _Locks = tuple[os.stat_result, os.stat_result]  # the status of the project's and of the run's lock file, as locked
-type _Planned = tuple[Sequence[str], model.RunPlan | None, Mapping[str, str | None]]  # groups, the plan, sha256 the plan check read
+type _Planned = tuple[Sequence[str], model.RunPlan, Mapping[str, str | None]]  # groups, the plan, sha256 the plan check read
 
 
 class _Strict(BaseModel):
@@ -282,9 +283,9 @@ class _Run:
     files: Mapping[str, Mapping[str, str]]  # sha256 of every file of every group folder, read right before its verification and the same after it
     records: Sequence[model.StageRecord]  # the stage records among those files
     items: model.ItemMode  # the one pass every stage record and the plan name
-    plan: str | None  # sha256 of `run.yaml` as the plan check read it, None without plan
+    plan: str | None  # sha256 of `run.yaml` as the plan check read it (`_planned` refuses a run without one)
     screening: model.ScreeningPlan | None  # the selection a screening plan pinned
-    reclassify: bool | None  # the plan's classification mode, None without plan
+    reclassify: bool  # the plan's classification mode
 
 
 @dataclasses.dataclass(slots=True)
@@ -351,6 +352,7 @@ def _mutex(project: Path, run: Path) -> Iterator[_Locks]:
         common.locks.hold(project / common.locks.PROJECT_LOCK, _PROJECT_HELD) as project_lock,
         common.locks.hold(run / RUN_LOCK, _RUN_HELD) as run_lock,
     ):
+        common.locks.clear_slot(project)  # what a killed writer of any kind left, before anything is loaded or written
         yield project_lock, run_lock
 
 
@@ -428,14 +430,13 @@ def _unchanged(project: Path, run: Path, locks: _Locks, state: _Run) -> None:
 
 
 def _planned(run: Path, locks: _Locks) -> _Planned:
-    """Return the groups of the run (`groups`), the pass its plan names and the sha256 of each file the check read; refuse a mismatched plan.
+    """Return the groups of the run (`groups`), its plan and the sha256 of each file the check read; refuse a missing or mismatched plan.
 
-    The plan and the group files the check reads are read through `_file`, and the plan must load as
-    `review_model.RunPlan`; a planned group without folder refuses, and so does a group that is no planned group, a
-    planned one that is no real directory, or one that holds other works, another work order or another recorded pass
-    (`unplanned`). The sha256 of each file read (None: missing), by path in the run folder, bind the check to the bytes
-    `_verified` verifies and `_unchanged` compares. A run folder without plan (one the stage functions built alone) is
-    not checked and names no pass.
+    The plan and the group files the check reads are read through `_file`, and the plan must exist and load as
+    `review_model.RunPlan` (it is never rebuilt from the groups that survive); a planned group without folder refuses,
+    and so does a group that is no planned group, a planned one that is no real directory, or one that holds other
+    works, another work order or another recorded pass (`unplanned`). The sha256 of each file read (None: missing), by
+    path in the run folder, bind the check to the bytes `_verified` verifies and `_unchanged` compares.
     """
     names, seen = groups(run), dict[str, str | None]()
 
@@ -445,7 +446,8 @@ def _planned(run: Path, locks: _Locks) -> _Planned:
         return data
 
     if (data := read(model.PLAN)) is None:
-        return names, None, seen
+        msg = f"{run} has no plan {model.PLAN}; apply never rebuilds it from the groups: restore the runner's plan, or start a new run"
+        raise ValueError(msg)
     plan = model.RunPlan.model_validate(store.parse_yaml(data.decode("utf-8")))
     if missing := [group.name for group in plan.groups if group.name not in names]:
         msg = f"{run / model.PLAN} plans groups {missing} that have no folder; a run is applied once every planned group is finished"
@@ -467,11 +469,11 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pl
     `_planned` refuses.
     """
     names, plan, seen = planned
-    items = None if plan is None else plan.items
+    items = plan.items
     if not names and items != "screening":  # a screening plan may select no candidate: its apply writes nothing
         msg = f"run folder {run} holds no group"
         raise ValueError(msg)
-    snapshot = _snapshot(project, locks, items or "statements")
+    snapshot = _snapshot(project, locks, items)
     loaded = store.load_project(project)
     outcomes: dict[str, model.GroupOutcome] = {}
     files: dict[str, dict[str, str]] = {}
@@ -492,11 +494,10 @@ def _verified(project: Path, run: Path, cache: Path, locks: _Locks, planned: _Pl
         msg = f"works {repeated} are in more than one group of run {run}; a run reviews each work, so each path, once"
         raise ValueError(msg)
     passes: list[model.ItemMode] = sorted({record.items for record in records})
-    if len(passes) > 1 or (items is not None and passes not in ([items], [])) or (items is None and passes == ["screening"]):
-        msg = f"the stage records of run {run} review {passes}, its plan {items}; a run reviews one pass, a screening run with its plan"
+    if passes not in ([items], []):
+        msg = f"the stage records of run {run} review {passes}, its plan {items}; a run reviews one pass, its plan's"
         raise ValueError(msg)
-    pinned, reclassify = (None, None) if plan is None else (plan.screening, plan.reclassify)
-    state = _Run(snapshot, loaded, outcomes, files, records, items or passes[0], seen[model.PLAN], pinned, reclassify)
+    state = _Run(snapshot, loaded, outcomes, files, records, items, seen[model.PLAN], plan.screening, plan.reclassify)
     _unchanged(project, run, locks, state)
     return state
 
@@ -829,12 +830,11 @@ def _group_manifests(
     loaded: store.Project, keys: Sequence[str], texts: _Texts, state: _Run, files: Mapping[str, str]
 ) -> dict[str, model.WorkManifest]:
     """Return a verified group's manifests as its `manifest.yaml` holds them, built in the plan's classification mode (module notes)."""
-    for reclassify in (False, True) if state.reclassify is None else (state.reclassify,):
-        built = {key: review_manifest.build_manifest(loaded, key, texts.get(key), state.items, reclassify=reclassify) for key in keys}
-        if _digest(store.dump_record(list(built.values())).encode("utf-8")) == files.get("manifest.yaml"):
-            return built
-    msg = f"the manifests of works {list(keys)} are not those of the verified chain"
-    raise ValueError(msg)
+    built = {key: review_manifest.build_manifest(loaded, key, texts.get(key), state.items, reclassify=state.reclassify) for key in keys}
+    if _digest(store.dump_record(list(built.values())).encode("utf-8")) != files.get("manifest.yaml"):
+        msg = f"the manifests of works {list(keys)} are not those of the verified chain"
+        raise ValueError(msg)
+    return built
 
 
 def _screen(project: Path, run: str, state: _Run, pinned: model.ScreeningPlan) -> tuple[dict[str, tuple[str, str]], ApplyReport]:
@@ -964,8 +964,9 @@ def _stage(project: Path, run: Path, files: Mapping[str, tuple[str, str]], repor
         entries.append(_Entry(path=path, old=old, new=_digest(text.encode("utf-8")), staged=staged))
     rendered = report.markdown()
     common.files.write_new_text(staging / REPORT, rendered)
-    for folder in [*reversed(folders), run, run.parent]:  # each created folder's entry, up to the run folder's own
+    for folder in reversed(folders):  # each created folder's entries
         common.files.sync_folder(folder)
+    common.files.sync_path(run)  # the run folder's own entry and those above it, on every attempt: the runner may have died before its sync
     staged_report = _Staged(staged=f"{STAGING}/{REPORT}", sha256=_digest(rendered.encode("utf-8")))
     journal = _Journal(project=str(project), run=run.name, files=entries, report=staged_report, summary=report, screening=screening)
     text = journal.model_dump_json(indent=2) + "\n"
@@ -1024,8 +1025,9 @@ def _preflight(project: Path, run: Path, journal: _Journal, locks: _Locks, *, st
 def _complete(project: Path, run: Path, journal: _Journal, payloads: Sequence[_Payload], report: str) -> ApplyReport:
     """Replace every target still at its old sha256 by its verified text, publish the report and remove the marker (module notes)."""
     for path, text, pending in payloads:
-        target, temporary = project / path, _temporary(run.name, path)
-        (target.parent / temporary).unlink(missing_ok=True)  # what a killed replacement of this run left
+        target = project / path
+        temporary = target.parent / _temporary(run.name, path)
+        temporary.unlink(missing_ok=True)  # what a killed replacement of this run left
         if pending:
             common.files.replace_text(target, text, temporary=temporary)
     common.files.replace_text(run / REPORT, report)
@@ -1133,11 +1135,11 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
     project : Path
         Project folder on a local file system (`common.locks.LOCAL_TYPES`).
     run : Path
-        Run folder outside the project; every folder in it but a hidden one, `apply/` and `apply.abandoned.<n>/` is a
-        finished group (`review_stages.finish`), and with the runner's plan `run.yaml` every group it plans is one and
-        every group one it plans.
+        Run folder outside every project; every folder in it but a hidden one, `apply/` and `apply.abandoned.<n>/` is a
+        finished group (`review_stages.finish`), and the runner's plan `run.yaml` is required: every group it plans is
+        one and every group one it plans.
     cache : Path
-        Page-text cache folder outside the project.
+        Page-text cache folder outside every project.
 
     Returns
     -------
@@ -1148,15 +1150,16 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
     Raises
     ------
     RuntimeError
-        If the project or the run folder is on another file system type, an apply or recover runs on the project or a
-        start, apply or recover of the run (in this or another process), a crash marker or a record's temporary file of
-        any run exists (`recover` clears them), or the run's journal names another project; nothing is written then.
+        If the run or cache folder lies inside this or another project (`common.locks.require_outside`, before any lock
+        file is created), the project or the run folder is on another file system type, an apply or recover runs on the
+        project or a start, apply or recover of the run (in this or another process), a crash marker or a record's
+        temporary file of any run exists (`recover` clears them), the project's write slot is no regular file
+        (`common.locks.clear_slot`), or the run's journal names another project; nothing is written then.
     ValueError
-        If the run's `run.yaml` is no `review_model.RunPlan` (a group named twice included), plans a group that has no
+        If the run's `run.yaml` is missing or no `review_model.RunPlan` (a group named twice included), plans a group that has no
         folder, has a planned group folder that is a symbolic link or does not plan a group folder with its works, work
-        order and recorded pass (`unplanned`; nothing is written then), the run or cache
-        lies inside the project, a file the call reads or replaces is reached through a symbolic link or is a lock
-        file, the run's journal does not load, a chain is refused by `review_stages.verify_chain`, a
+        order and recorded pass (`unplanned`; nothing is written then), a file the call reads or replaces is reached
+        through a symbolic link or is a lock file, the run's journal does not load, a chain is refused by `review_stages.verify_chain`, a
         project record or group file changed since the stages saw it or while the call read it, `run.yaml` or a file the
         plan check read changed since it read it, a work is in two groups
         or an owner path is decided twice in the run, the stage records name two passes or another than the plan, a
@@ -1167,7 +1170,7 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
         If the run's `run.yaml` is no YAML document; nothing is written then.
 
     """
-    inputs.refuse_inside(project, run=run, cache=cache)
+    common.locks.require_outside(run, cache)
     project, run = project.resolve(), run.resolve()
     with _mutex(project, run) as locks:
         leftovers = [path for name in (*_RECORDS, candidates.FOLDER, "taxonomy") for path in (project / name).glob(TEMPORARY.format("*"))]
@@ -1182,7 +1185,9 @@ def apply(project: Path, run: Path, cache: Path) -> ApplyReport:
         _unchanged(project, run, locks, state)
         payloads, rendered = _preflight(project, run, journal, locks, started=False)
         marker = _Marker(journal=str(run / JOURNAL), sha256=sha256)
-        common.files.write_new_text(project / f"{common.locks.PENDING}{run.name}", marker.model_dump_json() + "\n")
+        common.files.write_new_text(
+            project / f"{common.locks.PENDING}{run.name}", marker.model_dump_json() + "\n", temporary=project / common.locks.SLOT
+        )
         return _complete(project, run, journal, payloads, rendered)
 
 
@@ -1202,8 +1207,9 @@ def recover(project: Path, run: Path) -> ApplyReport:
     Raises
     ------
     RuntimeError
-        If the project or the run folder is on another file system type, an apply or recover runs on the project or a
-        start, apply or recover of the run, or no crash marker of this run exists.
+        If the run folder lies inside this or another project (`common.locks.require_outside`), the project or the run
+        folder is on another file system type, an apply or recover runs on the project or a start, apply or recover of
+        the run, or no crash marker of this run exists.
     ValueError
         If the marker names another journal than `<run>/apply.journal.json`, the journal's bytes differ from the
         marker's sha256, the journal is invalid (another run or project, a target named twice or no record file of the
@@ -1212,6 +1218,7 @@ def recover(project: Path, run: Path) -> ApplyReport:
         target), or a target is at neither its old nor its new sha256; nothing is replaced then.
 
     """
+    common.locks.require_outside(run)
     project, run = project.resolve(), run.resolve()
     with _mutex(project, run) as locks:
         name = f"{common.locks.PENDING}{run.name}"

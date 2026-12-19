@@ -7,7 +7,8 @@ Responsibilities:
 Design principles:
   - Thin orchestration: the export and its validation live in `llm_literature_mapping.outputs`; `llm_literature_mapping.common.files` publishes
     atomically
-  - Never overwrites: the output must not exist yet, and the page is only read
+  - Never overwrites: no entry may exist at the output yet (a symbolic link included), and it is written into its
+    folder's real path, which must lie outside every project folder (`common.locks.resolve_new`); the page is only read
 
 This module does NOT:
   - Compute the layout, change the page or choose the edge-type weights
@@ -36,11 +37,12 @@ def _arguments() -> argparse.Namespace:
 def main() -> None:
     """Export the layout input and write it to a new file."""
     args = _arguments()
-    if args.output.exists() or not args.output.parent.is_dir():
-        msg = f"output {args.output} must be a new file in an existing folder"
+    output, owner = common.locks.resolve_new(args.output)  # an existing entry, a symbolic link included, raises FileExistsError
+    if owner is not None or not output.parent.is_dir():
+        msg = f"output {args.output} must be a new file in an existing folder outside every project folder"
         raise SystemExit(msg)
     document = outputs.legacy_browser.export_layout_input(args.page)
-    common.files.write_new_text(args.output, json.dumps(document, ensure_ascii=False, indent=1) + "\n")
+    common.files.write_new_text(output, json.dumps(document, ensure_ascii=False, indent=1) + "\n")
     print(f"{len(document['nodes'])} nodes, {len(document['edges'])} edges, {len(document['clusters'])} clusters written to {args.output}")
 
 

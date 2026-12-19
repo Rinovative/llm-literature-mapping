@@ -10,7 +10,7 @@ Design principles:
   - Fail closed: under the project lock of every writer of the records (`common.locks.hold_project`), on a project that
     loads; the merged taxonomy passes the store's cross-file checks before a file is written, and the project must load
     after; a repeated approved name refuses, and a `taxonomy/` that is a symbolic link (which may lead into another
-    project) refuses before anything is removed or written
+    project) refuses the load (`project_store.linked_folders`) before anything is written
   - One maintained path: a vocabulary reaches a project only through this installer or a review apply that adds an
     entry its worker and checker agreed on (`review_apply`), never by editing project files
   - Idempotent: installing the same file again writes the same bytes, so an install a crash cut between its two files
@@ -20,9 +20,8 @@ This module does NOT:
   - Judge or rewrite stored classification values, or decide the approved lists (the owner does)
 
 Notes:
-  Each file is replaced atomically through the temporary file `taxonomy/.<name>.yaml.installing` (`TEMPORARY`,
-  `common.files.replace_text` with its name), which a hard kill can leave and which the store refuses as a stray
-  file; the next installation removes it under the project lock before it loads the project, so it completes.
+  Each file is replaced atomically through the project's slot (`common.locks.SLOT`), which a hard kill can leave and
+  which the next holder of the project lock removes before it loads the project, so a rerun completes.
 
 """
 
@@ -38,7 +37,6 @@ from . import project_schema as schema
 from . import project_store as store
 
 _HELD = "another review apply or recover, identification, import or vocabulary installation runs on the project"
-TEMPORARY = ".{}.yaml.installing"  # the temporary file of a vocabulary's replacement in `taxonomy/`, by vocabulary name
 
 
 class _Approved(BaseModel):
@@ -90,9 +88,8 @@ def install(folder: Path, vocabulary: Path) -> Installed:
     Raises
     ------
     ValueError
-        If the file is no `VocabularyFile`, the project's `taxonomy/` is a symbolic link (checked under the lock before
-        anything is removed or written), the project does not load, or the merged taxonomy is refused (a repeated
-        name); nothing is written then.
+        If the file is no `VocabularyFile`, the project does not load (its `taxonomy/` a symbolic link included,
+        `project_store.linked_folders`), or the merged taxonomy is refused (a repeated name); nothing is written then.
     common.locks.LockError
         If another writer holds the project lock or a review apply awaits its recovery.
 
@@ -100,17 +97,12 @@ def install(folder: Path, vocabulary: Path) -> Installed:
     approved = VocabularyFile.model_validate(store.read_yaml(vocabulary))
     common.locks.require_local(folder)
     with common.locks.hold_project(folder, _HELD):
-        if (folder / "taxonomy").is_symlink():  # a direct child that is no link lies inside the project the lock holds
-            msg = f"{folder / 'taxonomy'} is a symbolic link; the installer writes only inside the locked project; nothing was written"
-            raise ValueError(msg)
-        for name in store.VOCABULARIES:  # what a killed installation left, which no other writer creates (module notes)
-            (folder / "taxonomy" / TEMPORARY.format(name)).unlink(missing_ok=True)
-        loaded = store.load_project(folder)
+        loaded = store.load_project(folder)  # refuses a `taxonomy/` that is a symbolic link, which may lead into another project
         lists = {name: merged(getattr(loaded.taxonomy, name), getattr(approved, name)) for name in store.VOCABULARIES}
         taxonomy = replace(loaded.taxonomy, areas=tuple(lists["areas"]), methods=tuple(lists["methods"]))
         store.validate_records(loaded.settings, taxonomy, loaded.works, loaded.resources)
         for name, entries in lists.items():
-            common.files.replace_text(folder / "taxonomy" / f"{name}.yaml", store.dump_record(entries), temporary=TEMPORARY.format(name))
+            store.write_record(folder / "taxonomy" / f"{name}.yaml", entries, temporary=folder / common.locks.SLOT)
         store.load_project(folder)
     return Installed(
         current={name: [entry.name for entry in entries if not entry.retired] for name, entries in lists.items()},

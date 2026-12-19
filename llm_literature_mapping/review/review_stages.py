@@ -16,12 +16,12 @@ Responsibilities:
     when they differ, a third (`prepare_image`, `ingest_image`), and decide its bibliography from two agreeing readings
 
 Design principles:
-  - Fail closed before anything is written: a run folder inside the project, a group that is no real folder directly in
-    the run folder, an existing group folder or file, a manifest that differs from the current project and page texts,
-    a record that differs from the current files, records and PDFs, a prepared, task or gated file that differs from
-    its replay, an answer that misses, repeats or invents a unit or a ref, or a file used that changed while the call
-    ran refuses the call; only the refusals of the ingested answer's own content raise `AnswerRefusedError`, every other
-    one a plain ValueError
+  - Fail closed before anything is written: a run or cache folder inside any project (`common.locks.require_outside`), a
+    group that is no real folder directly in the run folder, an existing group folder or file, a manifest that differs
+    from the current project and page texts, a record that differs from the current files, records and PDFs, a prepared,
+    task or gated file that differs from its replay, an answer that misses, repeats or invents a unit or a ref, or a
+    file used that changed while the call ran refuses the call; only the refusals of the ingested answer's own content
+    raise `AnswerRefusedError`, every other one a plain ValueError
   - Every file is new (`common.files.write_new_text`) and the record is written last, so a stage without its record
     did not happen; a call reads only the files of verified records; a group folder appears only with all the files
     of its preparation, so a hidden folder left by an interrupted one is never a group
@@ -816,7 +816,7 @@ def _open(project: Path, run: Path, group: str, cache: Path, models: model.Model
     The models are the given ones, else those of `models.yaml`; what the group reviews is the given pass, else the one
     `worker.record.json` names (which every later record must name as well).
     """
-    inputs.refuse_inside(project, run=run, cache=cache)
+    common.locks.require_outside(run, cache)
     folder, read = _folder(run, group), _Reads()
     if items is None:
         try:
@@ -1650,12 +1650,13 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
     keys : Sequence[str]
         One to four distinct work keys, in group order.
     run : Path
-        Run folder outside the project folder, created when missing; its name is the run of every candidate reference.
+        Run folder outside every project folder, created when missing and synced with every folder above it up to the
+        mount (`common.files.ensure_folders`); its name is the run of every candidate reference.
     group : str
         Name of the group folder (letters, digits, `.`, `_`, `-`; not `apply` or `apply.abandoned.<n>`, which apply
         reserves); it must not exist.
     cache : Path
-        Existing page-text cache folder outside the project folder.
+        Existing page-text cache folder outside every project folder.
     models : Mapping[str, model.ModelConfig]
         The model of each role: `worker`, `checker` and `arbiter`.
     items : model.ItemMode
@@ -1672,13 +1673,16 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
     Raises
     ------
     ValueError
-        If the run or cache folder lies inside the project, the group name, the keys or the models are invalid, the
-        project does not load, or a PDF has another sha256 than its record.
+        If the group name, the keys or the models are invalid, the project does not load, or a PDF has another sha256
+        than its record.
+    common.locks.LockError
+        If the run or cache folder lies inside this or another project folder (`common.locks.require_outside`), before
+        anything is read.
     FileExistsError
         If the group folder exists, also when it appeared while the files were written.
 
     """
-    inputs.refuse_inside(project, run=run, cache=cache)
+    common.locks.require_outside(run, cache)
     if not _GROUP_NAME.fullmatch(group):
         msg = f"group name {group!r} must be letters, digits, '.', '_' or '-', and not 'apply' or 'apply.abandoned.<n>'"
         raise ValueError(msg)
@@ -1696,7 +1700,7 @@ def prepare_worker(  # noqa: PLR0913 - the group's project, works, place, cache,
     models_given = model.Models.model_validate(dict(models))
     manifests = _manifests(project, loaded, keys, texts, items, _Reads(), reclassify=reclassify)
     files = _worker_files(_Group(project, loaded, run, group, cache, manifests, texts, models_given, _Reads(), items))
-    run.mkdir(parents=True, exist_ok=True)
+    common.files.ensure_folders(run)  # its entry and those above it durable before the group's
     staging = Path(tempfile.mkdtemp(dir=run, prefix=PREPARING))  # hidden: a group name starts with a letter or digit
     for name, text in files.items():
         common.files.write_new_text(staging / name, text)

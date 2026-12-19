@@ -68,6 +68,9 @@ Design principles:
     so a signal at any point after its creation ends the process only once the lock is removed again, chained from an
     error that ended the body, whose traceback then reaches stderr once
   - Documents, pages and text pages are closed on every path
+  - The cache lies outside every project folder (`common.locks.require_outside`, symlinked parents resolved): a load or
+    recovery from a cache inside one refuses before anything is read or written, so a cache write, such as OCR on a
+    compute node, never bypasses a project's lock
 
 This module does NOT:
   - Match quotes (evidence_quotes owns that), run the OCR engine (evidence_ocr owns that), create the cache folder,
@@ -413,6 +416,9 @@ def load_page_texts(pdf: Path, cache_dir: Path, *, extract: bool = True) -> Page
     ------
     FileNotFoundError
         If the cache folder does not exist, or, with `extract` False, it holds no entry of this PDF.
+    common.locks.LockError
+        If the cache folder resolves into a project folder (`common.locks.require_outside`), so no cache write
+        bypasses a project's lock; before anything is read.
     ValueError
         If the cache file has another shape or does not record the sha256 of this PDF, a current extractor and the
         sha256 of its own page list, or is an OCR entry without text on any page; it is never rebuilt.
@@ -421,6 +427,7 @@ def load_page_texts(pdf: Path, cache_dir: Path, *, extract: bool = True) -> Page
     if not cache_dir.is_dir():
         msg = f"cache folder {cache_dir} does not exist"
         raise FileNotFoundError(msg)
+    locks.require_outside(cache_dir)  # a cache write there would bypass the project's lock
     data = pdf.read_bytes()
     sha256 = hashlib.sha256(data).hexdigest()
     cache_file = cache_dir / f"{sha256}.json"
@@ -467,7 +474,8 @@ def recover_page_texts(pdf: Path, cache_dir: Path, *, threads: int, force: bool 
     FileNotFoundError
         If the cache folder does not exist.
     common.locks.LockError
-        If the lock `<cache_dir>/<sha256>.lock` exists; it stays untouched.
+        If the lock `<cache_dir>/<sha256>.lock` exists; it stays untouched. Also if the cache folder lies inside a
+        project folder (`load_page_texts`).
     ValueError
         If the cache entry is refused as by `load_page_texts`, the PDF changed after its entry was read, or the repair
         or OCR returned another page count than the entry holds (entry unchanged).

@@ -668,7 +668,7 @@ def test_an_existing_group_and_a_run_folder_inside_the_project_are_refused(at: C
     chain = at("prepared")
     with pytest.raises(FileExistsError, match="exists"):
         stages.prepare_worker(chain.project, KEYS, chain.run, GROUP, chain.cache, MODELS)
-    with pytest.raises(ValueError, match="outside the project folder"):
+    with pytest.raises(common.locks.LockError, match="inside the project folder"):
         stages.prepare_worker(chain.project, KEYS, chain.project / "runs", "g2", chain.cache, MODELS)
     with pytest.raises(ValueError, match="1 to 4 distinct works"):
         stages.prepare_worker(chain.project, [BETA, BETA], chain.run, "g2", chain.cache, MODELS)

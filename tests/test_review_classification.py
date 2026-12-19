@@ -48,10 +48,11 @@ from test_outputs_xlsx import BETA as XLSX_BETA
 from test_outputs_xlsx import _check, _edit_work, _marked, _overview
 from test_outputs_xlsx import _write_project as _xlsx_project
 from test_review_apply import Root as ApplyRoot
-from test_review_apply import _crash
+from test_review_apply import _crash, planned
 from test_review_manifest import BETA, BINDING, GAMMA, PAGES, PROJECT, SHA, texts
 from test_review_stages import CONTACT, WORKER, _cache, _write_project
 
+from llm_literature_mapping.common import common_locks as locks
 from llm_literature_mapping.evidence import evidence_text as text
 from llm_literature_mapping.extraction import extraction_inputs as inputs
 from llm_literature_mapping.outputs import outputs_checks as output_checks
@@ -346,7 +347,10 @@ def _unit(outcome: model.GroupOutcome) -> model.ItemOutcome:
     return next(entry for entry in outcome.items if entry.item == ITEM)
 
 
-def _apply(root: Path) -> review_apply.ApplyReport:
+def _apply(root: Path, *, reclassify: bool = False) -> review_apply.ApplyReport:
+    """Apply the run, after writing the runner's plan of its groups in the classification mode given where it holds none."""
+    if not (root / "runs" / "run-1" / model.PLAN).exists():
+        planned(root / "runs" / "run-1", "demo", reclassify=reclassify)
     return review_apply.apply(root / "demo", root / "runs" / "run-1", root / "cache")
 
 
@@ -469,7 +473,7 @@ def test_a_refused_classification_keeps_a_current_check_withdraws_a_stale_one_an
     reject = {"item": ITEM, "action": "reject", "reason": "the pages leave it open"}
     unit = _unit(_chain(root, reject, others=REFUSING, verdict={"verdict": "objection", "reason": "no"}, reclassify=reclassify))
     assert unit.state == "refused"
-    _apply(root)
+    _apply(root, reclassify=reclassify)
     work = store.load_project(root / "demo").works[BETA]
     assert [entry.action for entry in work.audit if entry.field == ITEM] == (["check_withdrawn"] if withdrawn else [])
     assert [check.field for check in work.checks] == ([] if withdrawn or state != "current" else [ITEM])
@@ -604,7 +608,7 @@ def test_the_installer_makes_the_approved_entries_current_and_retires_the_droppe
 def test_the_installer_removes_the_temporary_file_a_killed_installation_left_and_installs(root: Path, tmp_path: Path) -> None:
     approved = tmp_path / "vocabulary.yaml"
     approved.write_text(yaml.safe_dump({"areas": [{"name": "Heat transfer", "description": "heat"}], "methods": []}), encoding="utf-8")
-    left = root / "demo" / "taxonomy" / vocabulary.TEMPORARY.format("areas")
+    left = root / "demo" / locks.SLOT
     left.write_text("- name: Heat", encoding="utf-8")  # cut off by a kill before its rename
     vocabulary.install(root / "demo", approved)
     assert not left.exists()
@@ -616,7 +620,6 @@ def test_the_installer_refuses_a_taxonomy_folder_that_is_a_symbolic_link_and_tou
     approved.write_text(yaml.safe_dump({"areas": [{"name": "Heat transfer", "description": "heat"}], "methods": []}), encoding="utf-8")
     shared = (root / "demo" / "taxonomy").rename(tmp_path / "shared")  # another project's folder, outside the locked project
     (root / "demo" / "taxonomy").symlink_to(shared, target_is_directory=True)
-    (shared / vocabulary.TEMPORARY.format("areas")).write_text("- name: Heat", encoding="utf-8")  # what its own installer may still need
     files = {path.name: path.read_bytes() for path in shared.iterdir()}
     with pytest.raises(ValueError, match="symbolic link"):
         vocabulary.install(root / "demo", approved)

@@ -5,6 +5,11 @@ Responsibilities:
     path, all without a temporary file left behind, and that `replace_text` publishes through a named temporary file
     created exclusively, so an existing file or symbolic link of that name refuses and stays untouched
   - Check that a publication fsyncs the temporary file and the folder, and that a failed rename keeps the old content
+  - Check that `ensure_folders` creates a missing folder with its missing parents and syncs it and every folder above
+    it up to the mount point (`sync_path`), deepest first, also when they exist (a retry), and refuses a file at the
+    path; that `sync_path` ends at a folder above it that it can neither open nor write and refuses the folder itself or
+    a writable folder above it that it cannot open (skipped as root); that `sync_tree` fsyncs every file and folder of a
+    tree, each folder after its entries
   - Check that a SIGTERM or SIGINT noted while the publication step fails still ends with exit status 128 plus its
     number after the cleanup, chained from the failure, and that the previous handler is restored, also when an
     interrupt cuts the installation of the two handlers short; that a block error with a noted signal reaches stderr
@@ -62,11 +67,11 @@ def test_replace_text_creates_or_replaces_and_leaves_no_temporary_file(tmp_path:
 
 def test_replace_text_through_a_named_temporary_file_refuses_an_existing_one(tmp_path: Path) -> None:
     path, temporary, elsewhere = tmp_path / "file.txt", tmp_path / ".file.tmp", tmp_path / "elsewhere.txt"
-    common.files.replace_text(path, "first", temporary=temporary.name)
+    common.files.replace_text(path, "first", temporary=temporary)
     assert (path.read_text(encoding="utf-8"), [entry.name for entry in tmp_path.iterdir()]) == ("first", ["file.txt"])
     temporary.symlink_to(elsewhere)  # a leftover or an alias under that name is never written through
     with pytest.raises(FileExistsError):
-        common.files.replace_text(path, "second", temporary=temporary.name)
+        common.files.replace_text(path, "second", temporary=temporary)
     assert (path.read_text(encoding="utf-8"), temporary.is_symlink(), elsewhere.exists()) == ("first", True, False)
 
 
@@ -98,6 +103,61 @@ def test_replace_text_fsyncs_file_and_folder_and_keeps_the_old_content_when_the_
         common.files.replace_text(path, "newer")
     assert path.read_text(encoding="utf-8") == "new"
     assert [entry.name for entry in tmp_path.iterdir()] == ["file.txt"]
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first-call", "retry"])
+def test_ensure_folders_creates_what_is_missing_and_syncs_each_path_up_to_its_mount_point_on_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, first: bool
+) -> None:
+    folder = tmp_path / "existing" / "new1" / "new2"
+    (tmp_path / "existing").mkdir()
+    if not first:  # an earlier call created them and was killed before its sync
+        folder.mkdir(parents=True)
+    synced, sync = [], common.files.sync_folder
+    monkeypatch.setattr(common.files, "sync_folder", lambda path: (synced.append(path), sync(path)))
+    common.files.ensure_folders(folder)
+    chain = [folder.resolve(), *folder.resolve().parents]
+    mount = next(path for path in chain if os.path.ismount(path))
+    assert (folder.is_dir(), synced) == (True, chain[: chain.index(mount) + 1])  # deepest first, the existing folders too
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        common.files.ensure_folders(tmp_path / "file")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens every folder")
+@pytest.mark.parametrize("closed", ["unwritable-ancestor", "writable-ancestor", "the-folder"])
+def test_sync_path_ends_at_an_ancestor_it_can_neither_open_nor_write_and_refuses_any_other_folder_it_cannot_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed: str
+) -> None:
+    folder = tmp_path / "traversed" / "project" / "new"
+    folder.mkdir(parents=True)
+    locked = folder if closed == "the-folder" else tmp_path / "traversed"
+    synced, sync = [], common.files.sync_folder
+    monkeypatch.setattr(common.files, "sync_folder", lambda path: (sync(path), synced.append(path)))
+    locked.chmod(0o311 if closed == "writable-ancestor" else 0o111)  # searchable, never opened: as a root-owned 0711 folder above a project
+    try:
+        if closed == "unwritable-ancestor":  # the caller can have created no entry in it or above it
+            common.files.sync_path(folder)
+        else:
+            with pytest.raises(PermissionError):
+                common.files.sync_path(folder)
+    finally:
+        locked.chmod(0o755)
+    assert synced == ([] if closed == "the-folder" else [folder.resolve(), folder.resolve().parent])
+
+
+def test_sync_tree_flushes_every_file_and_folder_of_a_tree_each_folder_after_its_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    for path in (tree / "a.txt", tree / "sub" / "b.txt"):
+        path.write_text("x", encoding="utf-8")
+    synced, fsync = [], os.fsync
+    monkeypatch.setattr(os, "fsync", lambda descriptor: (synced.append(os.fstat(descriptor).st_ino), fsync(descriptor)))
+    common.files.sync_tree(tree)
+    inode = {path.name: path.stat().st_ino for path in [tree, *tree.rglob("*")]}
+    assert sorted(synced) == sorted(inode.values())
+    assert synced.index(inode["tree"]) > max(synced.index(inode[name]) for name in ("a.txt", "sub"))
+    assert synced.index(inode["sub"]) > synced.index(inode["b.txt"])
 
 
 @pytest.mark.usefixtures("stopping_handlers")

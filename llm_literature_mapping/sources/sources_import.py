@@ -55,16 +55,18 @@ Design principles:
     cannot be read (by PDFium too), whose original path holds a tab or line break or whose identification fails other
     than by a failed request (`sources_http.SourceError`, which stages it unidentified for its intake to retry) is
     pending and never staged; a candidate whose state, stage or run fails (`_FAILURES`, a file that cannot be read or
-    parsed, a missing staged work and a failed request included) is pending with the reason, written in its state
-    where that loads; a PDF that fails a check of the publication's plan (a file it reads that cannot be read
-    included) waits, pending with the reason (its stage and persisted names kept, its state written in the intake
-    only, nothing of it in the project; a found PDF without stage is staged then, the reason in the state its stage's
-    rename publishes, so a PDF given once from a temporary folder is never lost, and a write that fails then adds to its
-    reason whether it is retained), and the plan is made again without it, one PDF per pass, a waiting PDF that fails
-    again refusing as the guard of that bound; the import refuses only for the project or the call itself: a held lock,
-    a given path that does not exist, a folder on no local file system, a cache folder inside the project or missing, a
-    project that does not load, `reports` or `pdfs` that is no folder, a failed write and the verification after the
-    writes
+    parsed, a missing staged work, a failed request and a staged project or write folder that is a symbolic link) is
+    pending with the reason, written in its state where that loads; a PDF that fails a check of the publication's plan
+    (a file it reads that cannot be read included) waits, pending with the reason (its stage and persisted names kept,
+    its state written in the intake only, nothing of it in the project; a found PDF without stage is staged then, the
+    reason in the state its stage's rename publishes, so a PDF given once from a temporary folder is never lost, and a
+    write that fails then adds to its reason whether it is retained), and the plan is made again without it, one PDF
+    per pass, a waiting PDF that fails again refusing as the guard of that bound; the import refuses only for the
+    project or the call itself: a held lock, a given path that does not exist, a folder on no local file system, a
+    cache folder or one derived from it (`pages/`, a host folder, the intake folder, a candidate's folder in it) inside
+    any project, a candidate's folder that is a symbolic link, dangling or not (refused before the import reads, stages
+    or writes in it), or a missing cache folder, a project that does not load, `reports` or `pdfs` that is no folder, a
+    failed write and the verification after the writes
   - Checked before any write of the project: every PDF is decided again, every new or changed record validated next to
     the project and the records before it (`project_store.validate_records`), every created work's four checks
     recomputed against its staged PDF, every given PDF of a staged candidate to file read again, every target PDF
@@ -75,10 +77,12 @@ Design principles:
     publication still decides it); the names of a publication are persisted in its intake state before the first write
     of the project and revalidated on a rerun (it waits while another work or a file holds one, or while it meets a
     holder or a twin, its names reserved for every other work and its copy a reserved file of `pdfs/`); the source list
-    is the union of its rows by work key (a row of the work with other values makes the PDF wait); a record is written
-    through a temporary file of a fixed name; a PDF counts as `filed` only once its record holds it, which is written
-    after its PDF and its source row, and its intake is complete only once that work holds the persisted names and the
-    PDF the staged bytes
+    is the union of its rows by work key (a row of the work with other values makes the PDF wait); every file of the
+    project is written through its slot (`common.locks.SLOT`), which the next holder of the project lock clears after a
+    kill, once `reports/` and `pdfs/` are created where missing and synced with every folder above them up to the mount
+    on every run (`common.files.ensure_folders`, as the intake folder before a candidate is staged in it); a PDF counts
+    as `filed` only once its record holds it, which is written after its PDF and its source row, and its intake is
+    complete only once that work holds the persisted names and the PDF the staged bytes
   - No same-run retries without new input: a run is never applied twice, and its outcome stands while the page texts
     are those it started on and the staged record is the one its apply left (`binding`, `record`); a change (an
     identification, new page texts) gives a fresh run, a stopped run resumes, a killed apply is recovered first, and the
@@ -86,7 +90,7 @@ Design principles:
 
 This module does NOT:
   - Search titles, change an existing work's bibliographic fields, move or delete the given PDFs, run OCR, submit a
-    Slurm job, or delete intake state but what a killed record write left in a staged `works/`
+    Slurm job, or delete intake state
 
 Notes:
   Original path:
@@ -96,15 +100,13 @@ Notes:
   `reports/pdf_sources.tsv`:
     the migration's file (`project_store.PDF_SOURCES`, lines by `project_store.pdf_sources_row`); the import keeps its
     rows and adds one per attached or created PDF whose work has none; a missing file is started with the header.
-  `works/.import.<key>.tmp`:
-    the temporary file of a record the publication writes; only a holder of the project lock writes one, and each
-    holder removes what a killed write left before it loads the project.
   Intake folder (cache-side working state, not research data):
     `<cache>/intake/<project folder name>-<16 hex digits of the sha256 of its resolved path>/` holds the intake lock
-    `.intake.lock` and one folder per candidate, named by the PDF's sha256 and published by one rename: `state.json`,
-    `project/` (the staged project: the project's settings without exclusions, an empty taxonomy, no resources, the one
-    work `nd_intake_<sha256>` with the source values of its identification and the PDF snapshot
-    `pdfs/nd_intake_<sha256>.pdf`) and `runs/r<n>/` (its review runs).
+    `.intake.lock` and one folder per candidate, named by the PDF's sha256 and published by one rename once every file
+    and folder of it is synced (the intake folder after it): `state.json`, `project/` (the staged project: the
+    project's settings without exclusions, an empty taxonomy, no resources, the one work `nd_intake_<sha256>` with the
+    source values of its identification and the PDF snapshot `pdfs/nd_intake_<sha256>.pdf`) and `runs/r<n>/` (its
+    review runs).
   `state.json`:
     `source` (the original path), `sha256` (the name of its folder: a state that names another does not load), `stage`
     (`pending`, `ready`, `publishing` or `filed`), `reason` (why it is pending), `run` (the number of the current run),
@@ -115,15 +117,16 @@ Notes:
     (kept when it goes back to pending, so a resumed publication keeps them, and reserved in the names of every other
     work while the state is not filed).
   Order of a candidate in each import that advances it (module Responsibilities):
-    a crash marker of the current run's apply is recovered first, then each entry of the staged `works/` that is no
-    record file is removed (what a killed record write of the identification left: the stage is the intake's alone),
-    and a completed apply of the current run that `applied` does not name stores the record it left (only that apply
-    wrote the stage since, under the intake lock); then text on the first pages; an unidentified staged work is
-    identified (by the proposal of the current run once applied, else by the PDF's own DOI); a current run whose page
-    texts or record differ from `binding` or `record` gives way to a fresh run `r<n+1>` (keeping its proposal's DOI once
-    that identified the work); a run not applied is started (storing `binding` and `record`) or resumed and applied,
-    once more for the identity proposal of a run applied in this import; it is ready once identified (an OpenAlex id or
-    DOI), checked and named (`project_rekey.classify`).
+    a staged project that is or whose write folder is a symbolic link (`project_store.linked_folders`) waits before
+    anything writes in it, then a crash marker of the current run's apply is recovered (what a killed write of the
+    identification left lies at the stage's slot, which its next lock holder clears), and a completed apply of the
+    current run that `applied` does not name stores the record it left (only that apply wrote the stage since, under
+    the intake lock); then text on the first pages; an unidentified staged work is identified (by the proposal of the
+    current run once applied, else by the PDF's own DOI); a current run whose page texts or record differ from
+    `binding` or `record` gives way to a fresh run `r<n+1>` (keeping its proposal's DOI once that identified the work); a
+    run not applied is started (storing `binding` and `record`) or resumed and applied, once more for the identity
+    proposal of a run applied in this import; it is ready once identified (an OpenAlex id or DOI), checked and named
+    (`project_rekey.classify`).
   Twins (PDFs of the run that identify the same work):
     linked by a shared OpenAlex id or DOI, as `_holders` finds holders. A found PDF is one identified by its own DOI
     outside the intake, or a pending candidate of the intake without persisted names whose staged work holds an
@@ -183,7 +186,6 @@ _HELD = "another import, identification or review apply runs on the project"
 _INTAKE, _INTAKE_LOCK, _INTAKE_HELD = "intake", ".intake.lock", "another import runs on the project"
 _STATE, _STAGED, _RUNS, _PAGES = "state.json", "project", "runs", "pages"  # module Notes; `pages` as in sources_identify
 _CANDIDATE = re.compile(r"[0-9a-f]{64}")  # a candidate folder of the intake, named by its sha256
-_TEMPORARY = ".import.{}.tmp"  # the temporary file of a record the publication writes, by key (module Notes)
 _READY = frozenset({"ready", "publishing"})  # the stages whose candidate the publication decides
 _FAILURES = (ValueError, OSError, RuntimeError, yaml.YAMLError)  # a failure of one PDF's files, stage, runs or requests: it waits
 _OCR_PENDING = "OCR pending"
@@ -378,10 +380,8 @@ def _regular(path: Path) -> bool:
 
 @contextlib.contextmanager
 def _locked(project: Path) -> Iterator[tuple[store.Project, list[str]]]:
-    """Hold the project lock, remove what a killed record write left (module Notes), yield the loaded project and the names in `pdfs/`."""
+    """Hold the project lock (which clears its slot), yield the loaded project and the names in `pdfs/`."""
     with common.locks.hold_project(project, _HELD):
-        for leftover in (project / "works").glob(_TEMPORARY.format("*")):
-            leftover.unlink()
         folder = project / "pdfs"
         yield store.load_project(project), sorted(entry.name for entry in folder.iterdir()) if folder.is_dir() else []
 
@@ -391,6 +391,16 @@ def _namespace(project: Path, cache: Path) -> Path:
     """Return the intake folder of the project in the cache folder (module Notes)."""
     resolved = project.resolve()
     return cache.resolve() / _INTAKE / f"{resolved.name}-{hashlib.sha256(str(resolved).encode()).hexdigest()[:16]}"
+
+
+def _candidate_folder(intake: Path, sha256: str) -> Path:
+    """Return a candidate's intake folder, refused (`LockError`) as a symbolic link, dangling or not, or inside a project, before any use."""
+    if (folder := intake / sha256).is_symlink():
+        msg = f"{folder} is a symbolic link; a candidate's intake folder is a real folder, never read or written through a link"
+        raise common.locks.LockError(msg)
+    with contextlib.suppress(PermissionError):  # a folder this process cannot search: nothing in it is read or written, its PDF waits
+        common.locks.require_outside(folder)
+    return folder
 
 
 def _staged_key(sha256: str) -> str:
@@ -453,6 +463,7 @@ def _stage(folder: Path, settings: schema.ProjectSettings, file: Path, result: P
     """Write a candidate folder (module Notes) with the PDF's bytes, the found metadata and DOIs, and publish it by one rename.
 
     Its state is pending with the result's reason, so the rename publishes a retained found PDF's reason with its stage.
+    Every staged file and folder is synced before the rename (`common.files.sync_tree`), the intake folder after it.
     """
     data = file.read_bytes()
     if hashlib.sha256(data).hexdigest() != result.sha256:
@@ -478,6 +489,7 @@ def _stage(folder: Path, settings: schema.ProjectSettings, file: Path, result: P
         common.files.write_new_bytes(_snapshot(partial, result.sha256), data)
         dois = tuple(sorted(found.dois)) if found else ()
         _write_state(partial, _State(source=result.source, sha256=result.sha256, stage="pending", reason=result.reason, dois=dois))
+        common.files.sync_tree(partial)  # every staged file and folder durable before the rename publishes them, as a fresh project's
         partial.rename(folder)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
@@ -543,13 +555,14 @@ def _advance(folder: Path, client: http.JsonClient, env: Mapping[str, str], tran
     stage, key, pdf = folder / _STAGED, _staged_key(state.sha256), _snapshot(folder, state.sha256)
     if state.stage == "filed":
         return state
+    linked = [f"{_STAGED}/: a symbolic link; a writer writes only into real folders"] if stage.is_symlink() else store.linked_folders(stage)
+    if linked:  # before anything writes in the stage: never through a link into another folder
+        msg = f"the staged project {stage}: {'; '.join(linked)}"
+        raise ValueError(msg)
     report: review.apply.ApplyReport | None = None
     run = folder / _RUNS / f"r{state.run}"
     if (stage / f"{common.locks.PENDING}{run.name}").exists():  # a killed apply, completed before the stage is read
         report = review.apply.recover(stage, run)
-    for entry in (stage / "works").iterdir():  # what a killed record write of the identification left
-        if not (entry.is_file() and entry.suffix == ".yaml"):
-            entry.unlink()
     if (run / review.apply.REPORT).exists() and state.applied != state.run:  # only this apply wrote the stage since: the record it left
         state = _write_state(folder, state, record=_digests(folder, state.sha256, cache)["record"], applied=state.run)
     if problem := _text_reason(identify.load_texts(pdf, cache)):
@@ -788,7 +801,7 @@ def _decide(project: Path, client: http.JsonClient, intake: Path, given: Sequenc
         states: dict[int, _State] = {}
         for folder in sorted(intake.iterdir()):  # the retained candidates
             if _CANDIDATE.fullmatch(folder.name) and folder.name not in known:
-                if isinstance(state := _loaded_state(folder), str):
+                if isinstance(state := _loaded_state(_candidate_folder(intake, folder.name)), str):
                     results.append(PdfResult(folder.as_posix(), folder.name, "pending", reason=state))
                 elif state.stage != "filed":
                     states[len(results)] = state
@@ -798,7 +811,7 @@ def _decide(project: Path, client: http.JsonClient, intake: Path, given: Sequenc
         for index, result in enumerate(results):  # every request before any write
             if result.reason:  # it waits, never staged (module Design principles)
                 continue
-            item, folder = None, intake / result.sha256
+            item, folder = None, _candidate_folder(intake, result.sha256)  # new or existing, before it is read, staged or written
             if index < len(given) and folder.exists() and not isinstance(state := _loaded_state(folder), str):  # given, with its intake
                 states[index], results[index] = state, replace(result, source=state.source)  # its original path, also given again or filed
             if result.sha256 in filed:
@@ -1026,15 +1039,15 @@ def _publish(  # noqa: PLR0913 - the project, its cache and intake, the inputs, 
                 _write_state(staged[index], states[index], stage="pending", reason=reason)
         for index, work in names.items():  # persisted before the first write, so an interrupted publication resumes with these names
             _write_state(staged[index], states[index], stage="publishing", key=work.key, pdf_name=work.pdf_name)
-        for folder in (report.path.parent, project / "pdfs"):
-            folder.mkdir(exist_ok=True)
+        common.files.ensure_folders(report.path.parent, project / "pdfs")  # both entries durable on every run, before the first write
+        slot = project / common.locks.SLOT
         for target, content in copies.items():  # the order that lets a rerun complete an interrupted run (module Design principles)
-            common.files.write_new_bytes(target, content)
+            common.files.write_new_bytes(target, content, temporary=slot)
         if rows is not None:
-            common.files.replace_text(project / store.PDF_SOURCES, rows)
+            common.files.replace_text(project / store.PDF_SOURCES, rows, temporary=slot)
         for key, record in records.items():
-            common.files.replace_text(project / "works" / f"{key}.yaml", store.dump_record(record), temporary=_TEMPORARY.format(key))
-        common.files.replace_text(report.path, render_import_report(report))
+            store.write_record(project / "works" / f"{key}.yaml", record, temporary=slot)
+        common.files.replace_text(report.path, render_import_report(report), temporary=slot)
         works = store.load_project(project).works
         attaching = [folder for index, folder in staged.items() if planned[index].outcome == "attached"]
         for folder in [*(staged[index] for index in names), *attaching, *completing.values()]:  # a publication once it verifies
@@ -1066,7 +1079,7 @@ def import_pdfs(  # noqa: PLR0913 - the project, inputs and cache, the key, tran
         suffix, in sorted order. Every candidate the intake retains that is not filed is decided besides them; with at
         least one PATH, only those given are advanced (module Responsibilities).
     cache : Path
-        Existing cache folder outside the project folder on a local file system, the identification's
+        Existing cache folder outside every project folder on a local file system, the identification's
         (`sources_identify` Notes); it holds the intake folder (module Notes).
     env : Mapping[str, str]
         Environment that may hold `OPENALEX_API_KEY`; without it the shared quota applies.
@@ -1084,13 +1097,16 @@ def import_pdfs(  # noqa: PLR0913 - the project, inputs and cache, the key, tran
     Raises
     ------
     ValueError
-        If the cache folder lies inside the project folder or the project does not load; nothing is written in the
-        project then. Also after the writes, if a published work does not verify in the project; its intake then stays
-        unfinished, and a rerun completes the other PDFs.
+        If the project does not load; nothing is written in the project then. Also after the writes, if a published work
+        does not verify in the project; its intake then stays unfinished, and a rerun completes the other PDFs.
     RuntimeError
-        If another holder holds the intake lock or the project lock, a review apply is pending recovery in the project
-        (`common.locks.hold_project`), a folder lies on no local file system (`common.locks`), or a waiting PDF fails a
-        check of the plan again (the guard of its bound); nothing is written in the project then.
+        If the cache folder, the intake folder or another folder derived from it lies inside this or another project
+        (`common.locks.require_outside`, before any folder is created; a candidate's folder in the intake, new or
+        existing, before it is read, staged or written), a candidate's folder is a symbolic link, dangling or not
+        (`common.locks.LockError`, before then too), another holder holds the intake lock or the project lock, a review
+        apply is pending recovery in the project (`common.locks.hold_project`), a folder lies on no local file system
+        (`common.locks`), or a waiting PDF fails a check of the plan again (the guard of its bound); nothing is written
+        in the project then.
     FileNotFoundError
         If a given path does not exist (a usage error, not a failure of one PDF) or the cache folder is missing; nothing
         is written then.
@@ -1113,9 +1129,10 @@ def import_pdfs(  # noqa: PLR0913 - the project, inputs and cache, the key, tran
     """
     common.locks.require_local(project)
     given = _given(pdfs)  # before anything is written
-    client = identify.cache_client(project, cache, env, transport)
     intake = _namespace(project, cache)
-    intake.mkdir(parents=True, exist_ok=True)
+    common.locks.require_outside(intake)  # a derived cache folder too, refused before any is created
+    client = identify.cache_client(cache, env, transport)
+    common.files.ensure_folders(intake)  # durable with its parents before a candidate is staged in it
     common.locks.require_local(intake)
     with common.locks.hold(intake / _INTAKE_LOCK, _INTAKE_HELD):
         results, found, staging, states, settings = _decide(project, client, intake, given)

@@ -58,7 +58,8 @@ Responsibilities:
     chain does not hold (its own result digest, or a round whose query run's folder is lost), and a resume with another
     or no search run refused; screening groups of ten by default and the maximum group size of each pass;
     the refusals of an unknown, repeated or no name, a search run with names, works, a selection outside screening
-    and empty criteria before anything is written; a
+    and empty criteria before anything is written, and of a run folder inside another project before anything is
+    created there; a
     run without unit reporting, resuming and applying without a call; both roles shown the frozen abstract and the
     criteria with no PDF read, the ledger written only by apply with quotes, digest, run and models (history kept), a
     candidate file byte-equal to what `project_candidates.decide` writes; a checker proposal accepted by the
@@ -1662,6 +1663,14 @@ def test_a_screening_start_with_an_invalid_selection_is_refused_before_anything_
     with pytest.raises(ValueError, match=message):
         screening.start(fake, **({"items": "screening"} | given))
     assert (fake.calls, screening.run.exists()) == ([], False)
+
+
+def test_a_screening_run_folder_inside_another_project_is_refused_before_anything_is_created(screening: Root) -> None:
+    other = shutil.copytree(screening.project, screening.path / "other")  # another project, whose lock the run does not hold
+    before, fake = sorted(other.rglob("*")), screening.fake()
+    with pytest.raises(common_locks.LockError, match="inside the project folder"):
+        review_run.run(screening.project, other / "reports" / "screen", screening.cache, launcher=fake, models=MODELS, items="screening")
+    assert (fake.calls, sorted(other.rglob("*"))) == ([], before)
 
 
 def test_a_screening_run_without_unit_reports_resumes_and_applies_without_a_call(screening: Root) -> None:

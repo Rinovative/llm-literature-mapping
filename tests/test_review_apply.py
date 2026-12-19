@@ -13,10 +13,10 @@ Responsibilities:
     verified one, a project lock held by another process or by a call in the same process, a run lock held by another
     process (apply and recover, the staging untouched), a file system type outside the list (of the project or only of
     the run folder), an existing crash marker or temporary file, a journal of the run that names another project
-    (that staging kept), a plan of the runner that names a group without folder (an earlier attempt's staging not
-    moved aside), a plan that does not name a group folder or names it with other works or another work order, and a
-    group file or plan that changes right after the plan check (a manifest back in its chain's order, the plan edited);
-    and that an apply after an attempt that died before its marker moves that attempt's staging
+    (that staging kept), a run whose plan is lost and a plan of the runner that names a group without folder (each
+    with an earlier attempt's staging not moved aside), a plan that does not name a group folder or names it with
+    other works or another work order, and a group file or plan that changes right after the plan check (a manifest
+    back in its chain's order, the plan edited); and that an apply after an attempt that died before its marker moves that attempt's staging
     and journal aside into `<run>/apply.abandoned.1/` and completes, while a further apply moves the completed staging
     into `<run>/apply.abandoned.2/` and is refused, the records left as applied
   - Check the apply of a metadata group: a correction, a confirmation and another version each write the four
@@ -30,9 +30,12 @@ Responsibilities:
     sets apart by gutters alone is gated on the page's layout at the worker's ingest and again at the apply's replay,
     which writes its three authors, while the same page texts served as an OCR entry, without layout, refuse it
   - Check the durable order of apply and of a recover that finds a target already new (the marker's folder synced
-    before the first replacement, every target's folder after its replacement and before the marker's removal); that a
+    before the first replacement, every target's folder after its replacement and before the marker's removal, the run
+    folder and each folder above it up to one that already existed before the marker); that a
     crash after the marker, before any replacement, after one of two or between a temporary file and its rename, leaves
-    every record at its old or new content and the marker, and that `recover` completes the run into a project that loads
+    every record at its old or new content and the marker, and that `recover` completes the run into a project that loads;
+    that a pending apply refuses another writer of the project (`common_locks.hold_project`), the slot left as it is,
+    and its `recover` clears the slot and completes
   - Check that `recover` refuses before any replacement: a journal whose sha256 differs from the marker's or that names
     another project, a target outside the project or aliasing the lock file (symbolic or hard link), a staged path
     outside `<run>/apply/` or a staging reached through a symbolic link, and a staged payload that no longer matches
@@ -48,7 +51,8 @@ Design principles:
     relation to remove, an earlier check of a cell and a resource link of the reviewed work added before the chains;
     the layout case gives KAPPA a PDF that test_evidence_layout's builder writes, its page texts read by pypdfium2
   - The chains are built once per module through the stage functions; each test copies them, and the test of two
-    groups owning one resource adds a group over ALPHA to its copy
+    groups owning one resource adds a group over ALPHA to its copy; the plan the runner would write for the groups
+    (`planned`) is written with the chains, or by `Root.apply` for a run without one, as apply requires it
   - The mount table is a test file naming the root as ext4, so the local file system check passes wherever tests run
   - A crash is an exception injected at a publication step; a killed process is one whose cleanup is suppressed as well
 
@@ -115,7 +119,9 @@ class Root:
         self.project, self.cache, self.run = root / "demo", root / "cache", root / "runs" / RUN
 
     def apply(self) -> review_apply.ApplyReport:
-        """Apply the run."""
+        """Apply the run, after writing the runner's plan of its groups where it holds none (`planned`)."""
+        if not (self.run / model.PLAN).exists():
+            planned(self.run, self.project.name)
         return review_apply.apply(self.project, self.run, self.cache)
 
     def recover(self) -> review_apply.ApplyReport:
@@ -148,6 +154,20 @@ class Root:
             stages.ingest_worker(self.project, self.run, group, self.cache, MODELS)
         else:
             getattr(stages, f"ingest_{stage}")(self.project, self.run, group, self.cache)
+
+
+def planned(run: Path, project: str, *, reclassify: bool = False) -> None:
+    """Write the plan the runner would have written for the run's groups: their works in manifest order and their recorded pass."""
+    groups, passes = [], set()
+    for name in review_apply.groups(run):
+        entries = store.read_yaml(run / name / "manifest.yaml")
+        assert isinstance(entries, list)
+        groups.append({"name": name, "works": [entry["key"] for entry in entries]})
+        if (record := run / name / "worker.record.json").exists():
+            passes.add(model.StageRecord.model_validate_json(record.read_bytes()).items)
+    fields = {"project": project, "group_size": 1, "groups": groups, "models": MODELS, "items": min(passes, default="statements")}
+    plan = model.RunPlan.model_validate(fields | {"reclassify": reclassify})
+    (run / model.PLAN).write_text(store.dump_record(plan), encoding="utf-8")
 
 
 def _edit_project(project: Path) -> None:
@@ -218,10 +238,12 @@ def templates(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     built.stage("g1", "correction", _replies)
     built.stage("g1", "arbiter", _decline)
     stages.finish(built.project, built.run, "g1", built.cache)
+    planned(built.run, built.project.name)
     saved = {"single": shutil.copytree(built.root, base / "single")}
     built.stage("g2", "worker", lambda _: {"candidates": {BETA: PLAIN}})
     built.stage("g2", "checker", lambda task: _verdicts(task, None, []))
     stages.finish(built.project, built.run, "g2", built.cache)
+    planned(built.run, built.project.name)
     saved["double"] = shutil.copytree(built.root, base / "double")
     return saved
 
@@ -398,6 +420,7 @@ def test_stage_records_that_saw_an_owner_record_at_different_sha256_refuse_befor
     root.stage("g2", "worker", lambda _: _keep_every_item(root.run / "g2"), [ALPHA])
     root.stage("g2", "checker", lambda task: _verdicts(task, None, [], ALPHA))
     stages.finish(root.project, root.run, "g2", root.cache)
+    planned(root.run, root.project.name)  # g2 planned as well
     before, verify = root.records(), stages.verify_chain
 
     def verifying(project: Path, run: Path, group: str, cache: Path) -> model.GroupOutcome:
@@ -573,11 +596,11 @@ def _die_at(root: Root, monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
     """Run the apply with a failure injected at the first new file whose name starts with `failing`."""
     write = common_files.write_new_text
 
-    def dying(path: Path, text: str) -> None:
+    def dying(path: Path, text: str, **options: Path | None) -> None:
         if path.name.startswith(failing):
             msg = "injected crash"
             raise OSError(msg)
-        write(path, text)
+        write(path, text, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(common_files, "write_new_text", dying)
@@ -619,6 +642,33 @@ def test_a_plan_naming_a_group_without_folder_refuses_the_apply_before_it_writes
     assert (root.records(), _files(root.run), root.marker().exists()) == before
 
 
+def test_a_run_whose_plan_is_lost_refuses_the_apply_before_it_moves_or_stages_anything(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """g1 finished while the plan of a larger run is gone: apply never takes the surviving groups for the run."""
+    root = at("single")
+    _die_at(root, monkeypatch, common_locks.PENDING)  # an earlier attempt's staging, which a planned apply would move aside
+    (root.run / model.PLAN).unlink()
+    before = (root.records(), _files(root.run), root.marker().exists())
+    with pytest.raises(ValueError, match=r"has no plan run\.yaml; apply never rebuilds it"):
+        review_apply.apply(root.project, root.run, root.cache)
+    assert (root.records(), _files(root.run), root.marker().exists()) == before
+
+
+def test_a_pending_apply_refuses_other_writers_and_its_recover_clears_the_slot_and_completes(
+    at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = at("single")
+    _crash(root, monkeypatch, 1)
+    slot = root.project / common_locks.SLOT
+    slot.write_text("what a killed writer left", encoding="utf-8")
+    with pytest.raises(common_locks.LockError, match="complete the pending review apply"), common_locks.hold_project(root.project, "a writer"):
+        pass
+    assert slot.exists()
+    root.recover()
+    assert (slot.exists(), root.marker().exists(), root.records()) == (False, False, root.staged())
+
+
 def test_a_journal_naming_another_project_refuses_the_apply_and_keeps_that_staging(
     at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -643,7 +693,7 @@ def _crash(root: Root, monkeypatch: pytest.MonkeyPatch, replaced: int) -> None:
     """Run the apply with a failure injected at the record replacement after `replaced` replacements."""
     replace, done = common_files.replace_text, []
 
-    def failing(path: Path, text: str, **options: str | None) -> None:
+    def failing(path: Path, text: str, **options: Path | None) -> None:
         if path.parent.parent == root.project.resolve():
             if len(done) == replaced:
                 msg = "injected crash"
@@ -702,6 +752,19 @@ def test_the_marker_and_every_target_folder_are_synced_in_durable_order(
         replaced = [index for index, event in enumerate(events) if event == ("rename", target)]
         assert ("sync", target.rpartition("/")[0]) in events[replaced[-1] if replaced else 0 : cleared]
     assert events[cleared:] == [("unlink", marker), ("sync", "demo")]
+
+
+def test_the_run_folder_and_every_folder_above_it_are_synced_before_the_marker(at: Callable[[str], Root], monkeypatch: pytest.MonkeyPatch) -> None:
+    root, synced, sync = at("single"), [], common_files.sync_folder  # the runner created `runs/` and the run folder in it
+
+    def noted(folder: Path) -> None:
+        synced.append((Path(folder).resolve(), root.marker().exists()))
+        sync(folder)
+
+    monkeypatch.setattr(common_files, "sync_folder", noted)
+    root.apply()
+    run = root.run.resolve()
+    assert {(folder, False) for folder in (run, run.parent, run.parent.parent)} <= set(synced)  # up to the first folder that existed
 
 
 @pytest.mark.parametrize("replaced", [0, 1])

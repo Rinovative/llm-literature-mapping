@@ -3,8 +3,9 @@
 Responsibilities:
   - Check page order and text of a small PDF with a text layer, and a PDF without one
   - Check the cache round trip, the refusal of a cache file not bound to the PDF, the extractor and its own pages
-    (substituted pages, another extractor, an older OCR extractor, another PDF, the first cache format, another shape)
-    and the missing cache folder
+    (substituted pages, another extractor, an older OCR extractor, another PDF, the first cache format, another shape),
+    the missing cache folder and a cache folder inside a project folder (also through a symbolic link), refused by
+    load and recovery before any file is read or written
   - Check the usable-text rule at its boundaries: a text layer with just over `GARBLED_SHARE` long tokens is garbled,
     one at the share is not, a blank one is unusable and an OCR entry is never garbled
   - Check the separator-font repair: the exact repaired page of separators that each come right after a hidden NUL and
@@ -208,6 +209,19 @@ def test_tampered_cache_file_is_refused(two_page_pdf: Path, tmp_path: Path, tamp
 def test_missing_cache_folder_is_refused(two_page_pdf: Path, tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         text.load_page_texts(two_page_pdf, tmp_path / "absent")
+
+
+def test_a_cache_folder_inside_a_project_folder_is_refused_before_anything_is_read_or_written(two_page_pdf: Path, tmp_path: Path) -> None:
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (project / "cache").mkdir(parents=True)
+    (project / locks.PROJECT_FILE).write_text("name: demo\n", encoding="utf-8")
+    elsewhere.symlink_to(project / "cache", target_is_directory=True)  # resolved first: a link from outside leads in
+    for cache in (project / "cache", elsewhere):
+        with pytest.raises(locks.LockError, match="lies inside the project folder"):
+            text.load_page_texts(two_page_pdf, cache)
+        with pytest.raises(locks.LockError, match="lies inside the project folder"):
+            text.recover_page_texts(two_page_pdf, cache, threads=1)
+    assert list((project / "cache").iterdir()) == []
 
 
 # ---------------------------------------------------------------- recovery by OCR

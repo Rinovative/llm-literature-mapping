@@ -10,7 +10,9 @@ Responsibilities:
   - Check the bytes before publication: the `%PDF-` header, PDFium opens them without a password, usable text
     (`evidence.text.usable_pages`) and the candidate's title, which must not clean to nothing, on the first pages
     (`sources_identify.pdf_title_score`)
-  - Run the fetch (`run_fetch`) under the project lock: `fetched/` and `reports/` checked and created where missing, per
+  - Run the fetch (`run_fetch`) under the project lock: `fetched/` and `reports/` checked and created where missing and
+    each synced with every folder above it up to the mount on every run (`common.files.ensure_folders`), so both
+    entries are durable before the first publication, per
     candidate its recorded locations in order until one passes, the PDF published as
     `fetched/<id>-<12 hex of its sha256>.pdf`, the receipt `fetched/<id>.yaml` (`project_schema.FetchReceipt`) written
     after every attempt, and the German report `reports/fetch.md` with the import command for the fetched files and one
@@ -18,21 +20,24 @@ Responsibilities:
 
 Design principles:
   - One writer per project: the whole run holds the project lock (`common.locks.hold_project`, which refuses while a
-    review apply is pending recovery) and needs a project folder on a local file system, as the search does
+    review apply is pending recovery) and needs a project folder on a local file system, as the search does; every
+    PDF, receipt and the report is staged at the project's slot (`common.locks.SLOT`)
   - Open access only, from no other source: a location is tried only when `is_oa` is true and its `pdf_url` starts with
     `https://`; no landing page, URL rewriting, cookie, credential or API key, so nothing personal enters a request
-  - Fail closed: `fetched/` and `reports/` must be real folders (no symbolic link) and every receipt of an eligible
-    candidate valid before the first request, else the run is refused; an existing file under the PDF's name with other
-    content (or a symbolic link) refuses it too; the outcome of a location is one of `fetched`, `rejected` and `failed`,
-    and only a network error (a timeout, a refused or reset connection, a broken answer or body), a body short of its
-    `Content-Length` (without `Transfer-Encoding`), 429 and 500 to 599 count as transient
+  - Fail closed: `fetched/` and `reports/` must be real folders (the load refuses a symbolic link,
+    `project_store.linked_folders`) and every receipt of an eligible candidate valid before the first request, else the
+    run is refused; an existing file under the PDF's name with other content (or a symbolic link) refuses it too; the
+    outcome of a location is one of `fetched`, `rejected` and `failed`, and only a network error (a timeout, a refused
+    or reset connection, a broken answer or body), a body short of its `Content-Length` (without `Transfer-Encoding`),
+    429 and 500 to 599 count as transient
   - Idempotent: a candidate whose receipt names a PDF that still verifies (a regular file of the size and sha256 of its
     last fetched attempt) is done; a location its receipt rejected is never tried again, a failed one is; a crash after
     the PDF and before its receipt leaves a file the rerun keeps, since it finds the same name with the same digest
   - The receipt keeps every attempt in order across runs and is replaced after each one, before the next location, so an
     interrupted run keeps the attempts it made
   - SIGTERM and SIGINT wait while the downloaded bytes sit in a temporary file for PDFium (`common.files.deferred_signals`),
-    so a cancellation never strands them
+    so a cancellation never strands them; that file lies in the process's temporary folder only once it resolves
+    outside every project (`common.locks.temporary_folder`, before the first request and at each use)
 
 This module does NOT:
   - Screen or import candidates, use Unpaywall, resolve landing pages, log in anywhere or read a cache
@@ -320,7 +325,7 @@ def _check(data: bytes, title: str) -> str | None:
     if not data.startswith(PDF_HEADER):
         return f"no PDF: the body does not start with {PDF_HEADER.decode()}"
     # a signal waits until the temporary copy is removed, so a cancellation never strands the downloaded bytes
-    with common.files.deferred_signals(), tempfile.TemporaryDirectory(prefix="fetch-") as folder:
+    with common.files.deferred_signals(), tempfile.TemporaryDirectory(prefix="fetch-", dir=common.locks.temporary_folder()) as folder:
         path = Path(folder) / "download.pdf"
         path.write_bytes(data)
         try:
@@ -361,19 +366,22 @@ def _publish(folder: Path, candidate_id: str, data: bytes, digest: str) -> str:
         msg = f"{path} exists with other content; move it away to fetch candidate {candidate_id}"
         raise ValueError(msg)
     if not path.exists():
-        common.files.write_new_bytes(path, data)
+        common.files.write_new_bytes(path, data, temporary=folder / common.locks.SLOT)
     return name
 
 
 def _output_folders(folder: Path) -> None:
-    """Create `fetched/` and `reports/` where missing, once neither is a symbolic link (also one to a folder) or no folder."""
+    """Create `fetched/` and `reports/` where missing, once neither is a file, and sync them up to the mount on every run.
+
+    The load refused a symbolic link at either (`project_store.linked_folders`). The sync (`common.files.ensure_folders`)
+    makes both entries durable before the first publication, also when an earlier run died between a `mkdir` and it.
+    """
     paths = (folder / FOLDER, folder / REPORT.parent)
     for path in paths:
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
-            msg = f"{path} is a symbolic link or no folder; fetch writes only into a real folder there: move it away"
+        if path.exists() and not path.is_dir():
+            msg = f"{path} is no folder; fetch writes only into a real folder there: move it away"
             raise ValueError(msg)
-    for path in paths:
-        path.mkdir(exist_ok=True)
+    common.files.ensure_folders(*paths)
 
 
 def _receipt(folder: Path, candidate_id: str) -> schema.FetchReceipt | None:
@@ -415,7 +423,7 @@ def _fetch(folder: Path, candidate: schema.Candidate, receipt: schema.FetchRecei
             outcome = "rejected" if download.data is not None else download.outcome
             attempts.append(schema.FetchAttempt.model_validate({**found, "outcome": outcome, "reason": reason}))
         receipt = schema.FetchReceipt(candidate=candidate.id, attempts=attempts, pdf=pdf)
-        store.write_record(folder / FOLDER / f"{candidate.id}.yaml", receipt)  # before the next location: an interruption keeps it
+        store.write_record(folder / FOLDER / f"{candidate.id}.yaml", receipt, temporary=folder / common.locks.SLOT)  # before the next location
         if attempts[-1].outcome == "fetched":
             break
     return Entry(candidate, receipt, _verified(folder, receipt))
@@ -472,10 +480,12 @@ def run_fetch(folder: Path, downloader: Downloader) -> FetchReport:
         receipt of an eligible candidate is invalid (all before any request), or a file under a PDF's name holds other
         content.
     common.locks.LockError
-        If the project lock is held, a review apply is pending recovery (`common.locks.hold_project`) or the folder lies
-        on no local file system.
+        If the process's temporary folder, where downloaded bytes wait for PDFium, lies inside a project folder
+        (`common.locks.temporary_folder`), the project lock is held, a review apply is pending recovery
+        (`common.locks.hold_project`) or the folder lies on no local file system.
 
     """
+    common.locks.temporary_folder()  # checked again at each use
     common.locks.require_local(folder)
     with common.locks.hold_project(folder, _HELD):
         project = store.load_project(folder)
@@ -484,5 +494,5 @@ def run_fetch(folder: Path, downloader: Downloader) -> FetchReport:
         receipts = {candidate.id: _receipt(folder, candidate.id) for candidate in chosen}
         entries = tuple(_fetch(folder, candidate, receipts[candidate.id], downloader) for candidate in chosen)
         report = FetchReport(folder, folder / REPORT, entries)
-        common.files.replace_text(report.path, render_report(report))
+        common.files.replace_text(report.path, render_report(report), temporary=folder / common.locks.SLOT)
     return report

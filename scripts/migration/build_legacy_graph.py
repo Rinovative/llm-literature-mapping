@@ -16,6 +16,9 @@ Responsibilities:
 Design principles:
   - Thin orchestration: projection, writing and comparison live in `llm_literature_mapping.outputs`; every input is required, none has a fallback
   - Never overwrites: page and report go to new files through `llm_literature_mapping.common.files`
+  - Writes outside projects only: page and report are written into their folders' real paths, and one that lies in a
+    project folder ends the script with a message, an existing entry (a symbolic link included) with FileExistsError,
+    before anything is read (`common.locks.resolve_new`)
 
 This module does NOT:
   - Change the template, the project or the config, or check the page in a browser
@@ -51,6 +54,13 @@ def _arguments() -> argparse.Namespace:
 def main() -> None:
     """Project and write; where the round trip applies, compare and report and exit 1 when a difference is unexplained."""
     args = _arguments()
+    targets: dict[str, Path] = {}
+    for name, path in (("out", args.out), ("report", args.report)):
+        if path is not None:
+            targets[name], owner = common.locks.resolve_new(path)  # an existing entry, a symbolic link included, raises FileExistsError
+            if owner is not None:
+                msg = f"{path} lies in the project folder {owner}; the legacy tools write only outside projects"
+                raise SystemExit(msg)
     loaded = project.store.load_project(args.project)
     sidecar = json.loads((args.project / _SIDECAR).read_text(encoding="utf-8"))
     if not isinstance(sidecar, dict):
@@ -60,7 +70,7 @@ def main() -> None:
     columns, (bindings, unbound) = config.graph_columns, outputs.checks.current_bindings(args.project, loaded, args.cache)
     payloads = outputs.legacy_dataset.project_payloads(loaded, sidecar, graph_columns=columns, pdf_base=args.pdf_base, bindings=bindings)
     reference = outputs.legacy_page.read_payloads(args.template)
-    written = outputs.legacy_page.write_page(args.template, payloads, args.out)
+    written = outputs.legacy_page.write_page(args.template, payloads, targets["out"])
     print(f"page written to {args.out}")
     problems = outputs.checks.bibliography_problems(bindings, unbound, loaded)
     for key, problem in problems.items():
@@ -74,8 +84,8 @@ def main() -> None:
         print("the project carries review changes, so the round trip (the migration's acceptance) does not apply")
         return
     report = outputs.legacy_roundtrip.compare(reference, written, loaded, graph_columns=columns, pdf_base=args.pdf_base, bindings=bindings)
-    if args.report is not None:
-        common.files.write_new_text(args.report, outputs.legacy_roundtrip.render_markdown(report))
+    if "report" in targets:
+        common.files.write_new_text(targets["report"], outputs.legacy_roundtrip.render_markdown(report))
     for (rule, key), count in report.counts.items():
         print(f"{rule}\t{key}\t{count}")
     print(f"unexplained\t{len(report.unexplained)}")

@@ -14,7 +14,8 @@ This module does NOT:
 Notes:
   Usage (from the checkout):
     python scripts/build_xlsx.py --project P --cache K --out O
-  By convention O is `<P>/outputs/<name>.xlsx`, so the relative PDF links `../pdfs/<name>` reach the PDFs of the project.
+  By convention O is `<P>/outputs/<name>.xlsx`, so the relative PDF links `../pdfs/<name>` reach the PDFs of the project;
+  the build then holds the project lock, so it runs on the login node, and K lies outside every project.
 
 """
 

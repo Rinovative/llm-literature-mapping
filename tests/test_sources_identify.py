@@ -38,9 +38,12 @@ Responsibilities:
     search that the changed year lets reach another work changes no record and reports the year as not applied
   - Check the refusals: an ambiguous, a dissimilar and a distant-year title search and a hit whose DOI names another work;
     a PDF DOI of a cited paper, and one holding an e-mail address, never requested; a Crossref answer for another DOI;
-    an identity conflict, its source differences reported as not applied; a cache folder inside the project; a network
+    an identity conflict, its source differences reported as not applied; a cache folder inside the project or another
+    one, before its `pages/` or the project lock file is created; a network
     error and a failed report publication (`reports` a regular file, a failing write), which leave every record unchanged
   - Check that a declared PDF that is not filed is reported missing
+  - Check that every run, a retry after `reports/` was created too, syncs the project folder once `reports/` exists and
+    before its first publication (a spy on the sync)
   - Check the pinned identity inputs: an unresolved work beside usable text pins the rows its route found, offered by
     selector, and no others, a PDF DOI's row included whatever rejects it (the title block, the validation of its own
     DOI or the identity gate), each with the validation of its DOI, which dates and links the row only when it passed;
@@ -492,7 +495,7 @@ def test_a_work_reached_by_a_pdf_doi_or_a_title_search_is_dated_too(project: Pat
 
 def test_the_import_route_by_the_pdf_doi_returns_the_dated_work(project: Path) -> None:
     api = FakeApi(answers() | _crossref("10.1000/beta", {"published-print": _printed(2018)}))
-    client = identify.cache_client(project, project.parent / "cache", {}, api)
+    client = identify.cache_client(project.parent / "cache", {}, api)
     doi, found, reason = identify.identify_by_pdf_doi(client, ["Beta Method by C. Brown. https://doi.org/10.1000/BETA."])
     assert (doi, reason) == ("10.1000/beta", "")
     assert found is not None
@@ -716,14 +719,37 @@ def test_a_reports_path_that_is_a_file_refuses_the_run_before_any_record_changes
     assert (project / "reports").read_text(encoding="utf-8") == "not a folder\n"
 
 
+@pytest.mark.parametrize("first", [True, False], ids=["first-run", "retry"])
+def test_every_run_syncs_the_project_folder_once_reports_exists_before_its_first_publication(
+    project: Path, monkeypatch: pytest.MonkeyPatch, *, first: bool
+) -> None:
+    if not first:  # an earlier run created `reports/` and may have died before its entry was synced
+        (project / "reports").mkdir()
+    events, sync, publish = [], common.files.sync_folder, common.files.replace_text
+
+    def noted(folder: Path) -> None:
+        events.append((folder, (project / "reports").is_dir()))
+        sync(folder)
+
+    def published(path: Path, text: str, **options: Path | None) -> None:
+        events.append((path, None))
+        publish(path, text, **options)
+
+    monkeypatch.setattr(common.files, "sync_folder", noted)
+    monkeypatch.setattr(common.files, "replace_text", published)
+    identify.identify_works(project, project.parent / "cache", env={}, transport=FakeApi(answers()))
+    first_publication = next(index for index, (_, ready) in enumerate(events) if ready is None)
+    assert (project.resolve(), True) in events[:first_publication]  # the new entry `reports` is durable before the report and records
+
+
 def test_a_failed_report_publication_leaves_every_record_unchanged(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     publish = common.files.replace_text
 
-    def fail_for_the_report(path: Path, text: str) -> None:
+    def fail_for_the_report(path: Path, text: str, **options: Path | None) -> None:
         if path == project / "reports" / "identify.md":
             msg = "no space left on device"
             raise OSError(msg)
-        publish(path, text)
+        publish(path, text, **options)
 
     monkeypatch.setattr(common.files, "replace_text", fail_for_the_report)
     before = _records(project)
@@ -733,11 +759,15 @@ def test_a_failed_report_publication_leaves_every_record_unchanged(project: Path
     assert not (project / "reports" / "identify.md").exists()
 
 
-def test_a_cache_folder_inside_the_project_is_refused(project: Path) -> None:
-    api = FakeApi({})
-    with pytest.raises(ValueError, match="must lie outside the project folder"):
-        identify.identify_works(project, project / "works", env={}, transport=api)
-    assert api.calls == []
+@pytest.mark.parametrize("owner", ["own", "other"])
+def test_a_cache_folder_inside_a_project_is_refused_before_any_folder_lock_or_file_is_created(project: Path, owner: str) -> None:
+    other = project.parent / "other"  # another project, whose lock the identification does not hold
+    (other / "cache").mkdir(parents=True)
+    (other / common.locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+    cache, api = project / "works" if owner == "own" else other / "cache", FakeApi({})
+    with pytest.raises(common.locks.LockError, match="inside the project folder"):
+        identify.identify_works(project, cache, env={}, transport=api)
+    assert (api.calls, (cache / "pages").exists(), (project / common.locks.PROJECT_LOCK).exists()) == ([], False, False)
 
 
 PREPRINT = ["Beta Method, the preprint, by C. Brown arXiv:2101.00001v2"]  # its title is not the published row's
@@ -769,7 +799,7 @@ def _pin(project: Path, key: str, *rows: dict[str, Any]) -> None:
     cache = project.parent / "pin-cache"  # a cache of its own, so the test's run requests its answers itself
     cache.mkdir(exist_ok=True)
     answers = {f"{OPENALEX}/doi:{schema.normalize_doi(row['doi'])}": (200, row) for row in rows if row.get("doi")}
-    client = identify.cache_client(project, cache, {}, FakeApi(answers))
+    client = identify.cache_client(cache, {}, FakeApi(answers))
     found = [crossref._work(row, schema.normalize_doi(row["DOI"])) if "DOI" in row else openalex._work(row) for row in rows]
     pinned = [identify._pinned(client, row) for row in found]
     _set_metadata(project, key, identification=schema.Identification(reason="title search: no candidate passes", candidates=pinned))

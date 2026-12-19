@@ -11,10 +11,13 @@ Design principles:
     record, a node-less page, an edge type outside the closed weight mapping or a converted document that
     `parse_graph` rejects is refused
   - Screenshots never overwrite: the folder must be empty, the runs differ in width or scheme, stage values that
-    repeat or are not plain names fail the run instead of naming files, and each file is created exclusively, so
-    one that appears during the check raises `FileExistsError`
+    repeat or are not plain names fail the run instead of naming files, and each file is published atomically and
+    durably under a new name (`common.files.write_new_bytes`), so one that appears during the check raises
+    `FileExistsError`
   - playwright is a dev-only dependency, so it is imported inside the functions that launch the browser; the
-    browser location is the caller's environment (`PLAYWRIGHT_BROWSERS_PATH`), never set here
+    browser location is the caller's environment (`PLAYWRIGHT_BROWSERS_PATH`), never set here; the browser starts
+    only once the process's temporary folder, which it inherits, lies outside every project
+    (`common.locks.temporary_folder`)
 
 This module does NOT:
   - Write the layout input or the report, choose paths, or judge the layout or the page's content
@@ -33,7 +36,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from llm_literature_mapping import layout
+from llm_literature_mapping import common, layout
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, Page
@@ -97,10 +100,9 @@ def _load(tab: "Page", page: Path) -> None:
 
 
 def _save_screenshot(tab: "Page", stem: Path, state: str) -> None:
-    """Save the viewport as the new file `<stem>-<state>.png`; an existing file raises `FileExistsError` and stays unchanged."""
-    image = tab.screenshot()  # captured before the file is created, so a failed capture leaves no file behind
-    with stem.with_name(f"{stem.name}-{state}.png").open("xb") as file:
-        file.write(image)
+    """Publish the viewport as the new file `<stem>-<state>.png`; an existing file raises `FileExistsError` and stays unchanged."""
+    image = tab.screenshot()  # captured before anything is staged, so a failed capture leaves no file behind
+    common.files.write_new_bytes(stem.with_name(f"{stem.name}-{state}.png"), image)
 
 
 def _page_error_message(page: Path, errors: list[str]) -> str:
@@ -169,11 +171,14 @@ def export_layout_input(page: Path) -> dict[str, Any]:
     ValueError
         No nodes, a literature pair without an edge record, an edge type outside `LEGACY_EDGE_TYPE_WEIGHTS`, or
         another violation of the layout input contract (`parse_graph`), for example an edge to a node outside the scene.
+    common.locks.LockError
+        The process's temporary folder lies inside a project folder; before the browser starts.
 
     """
     from playwright.sync_api import Error, sync_playwright  # noqa: PLC0415 - dev-only dependency, imported where the browser starts
 
     errors: list[str] = []
+    common.locks.temporary_folder()  # the browser inherits TMPDIR and writes there
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
@@ -317,8 +322,10 @@ def check_page(
     FileNotFoundError
         If `out_dir` is not a folder.
     FileExistsError
-        If `out_dir` is not empty, or a screenshot's file appears in it during the check: each screenshot is created
-        exclusively and never overwrites a file.
+        If `out_dir` is not empty, or a screenshot's file appears in it during the check: each screenshot is published
+        under a new name and never overwrites a file.
+    common.locks.LockError
+        If the process's temporary folder lies inside a project folder; before the browser starts.
 
     """
     if len(set(schemes)) < len(schemes) or any(scheme not in _SCHEMES for scheme in schemes):
@@ -338,6 +345,7 @@ def check_page(
         raise FileExistsError(msg)
     from playwright.sync_api import sync_playwright  # noqa: PLC0415 - dev-only dependency, imported where the browser starts
 
+    common.locks.temporary_folder()  # the browser inherits TMPDIR and writes there
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:

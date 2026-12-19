@@ -40,7 +40,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     start.add_argument("--plan", type=Path, help="search plan file of a query run (queries per guiding question, optional seeds)")
     start.add_argument("--after-screening", type=Path, help="applied screening run folder a snowball round follows")
     parser.add_argument("--run", required=True, help="run id, also the name of its cache subfolder")
-    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside the project folder")
+    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside every project folder")
     parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")
     parser.set_defaults(handler=run)
 
@@ -52,7 +52,7 @@ def run(args: argparse.Namespace) -> int:
         if not env.get(sources.http.KEY_VARIABLE):
             print(f"warning: {sources.http.KEY_VARIABLE} is not set; the shared OpenAlex quota without a key is small", file=sys.stderr)
         plan = sources.search.load_plan(args.project, args.plan) if args.plan else None
-        client = sources.search.run_client(args.project, args.cache, args.run, env)
+        client = sources.search.run_client(args.cache, args.run, env)
         if plan is not None:
             record = sources.search.run_search(args.project, args.run, plan, client)
         else:

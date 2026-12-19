@@ -9,7 +9,8 @@ Responsibilities:
   - Check a snapshot with an unexplained difference: the page is written and the script exits 1
   - Check a project that carries a check: the page is written, one line says that the round trip does not apply, the
     bibliography diagnostics are still printed, the script exits 0 and `--report` writes no file
-  - Check that a legacy sidecar that is no JSON object ends the script with a message naming it
+  - Check that a legacy sidecar that is no JSON object ends the script with a message naming it, and that a page or
+    report path inside the project folder ends it before anything is written (the legacy tools write outside projects)
   - Report the exit status as the process would have it: 0 for a normal return or `SystemExit(0)`, the code otherwise
 
 Design principles:
@@ -160,4 +161,17 @@ def test_a_legacy_sidecar_that_is_no_json_object_ends_the_script_with_a_message(
     status = _run(_arguments(tmp_path, _project(), sidecar=[1]), monkeypatch)
     assert isinstance(status, str)
     assert status.endswith("legacy_unmapped.json: the legacy sidecar is not a JSON object")
+    assert not (tmp_path / "out.html").exists()
+
+
+@pytest.mark.parametrize("name", ["out", "report"])
+def test_a_page_or_report_inside_a_project_folder_ends_the_script_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    arguments = _arguments(tmp_path, _project(), report=True)
+    inside = tmp_path / "project" / "reports" / f"{name}.new"
+    status = _run([f"--{name}={inside}" if argument.startswith(f"--{name}=") else argument for argument in arguments], monkeypatch)
+    assert isinstance(status, str)
+    assert "lies in the project folder" in status
+    assert not inside.exists()
     assert not (tmp_path / "out.html").exists()

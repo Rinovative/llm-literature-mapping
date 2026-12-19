@@ -39,8 +39,9 @@ Responsibilities:
 Design principles:
   - One writer per project: the whole run holds the project lock (`common.locks.hold_project`, which refuses while a
     review apply is pending recovery) and needs a project folder on a local file system, as the import of PDFs and the
-    review's apply do
-  - Fail closed before any write: a held project lock, a cache folder inside the project folder, an unknown or repeated
+    review's apply do; the report and every record are staged at the project's slot (`common.locks.SLOT`), after
+    `reports/` is created where missing and synced with every folder above it on every run (`common.files.ensure_folders`)
+  - Fail closed before any write: a held project lock, a cache folder inside any project folder, an unknown or repeated
     key, a proposal for a key that is no work of the run (refused before any request), a PDF that PDFium cannot read or
     whose sha256 differs from its record, an invalid changed work, a refused answer or a network error stops the run
     with every record unchanged and no report published (a proposal that is not consumed, a failed lookup or a refused
@@ -127,7 +128,7 @@ Notes:
     book-chapter, dissertation), so a dataset, software, report, book or untyped row is selected by its title alone.
     `offered` gives one row per selector, the route's rows first and then each lookup's in order, a later row winning,
     so a completed lookup's row (an arXiv location it found) replaces an earlier one.
-  Cache folder (outside the project folder):
+  Cache folder (outside every project folder, as each folder named here):
     `<cache>/api.openalex.org/` and `<cache>/api.crossref.org/` hold the answers (sources_http), `<cache>/pages/` the page
     texts of the PDFs (evidence.text); the Crossref request that dates a work is the one of its Crossref lookup.
   Comparison:
@@ -344,16 +345,18 @@ def _norm(text: str) -> str:
     return _spaced(text).lower()
 
 
-def cache_client(project: Path, cache: Path, env: Mapping[str, str], transport: http.Transport) -> http.JsonClient:
-    """Return the request client of the cache folder, whose `pages/` folder it creates; refuse a cache inside the project folder.
+def cache_client(cache: Path, env: Mapping[str, str], transport: http.Transport) -> http.JsonClient:
+    """Return the request client of the cache folder, whose `pages/` folder it creates; refuse a cache folder inside any project.
 
-    `env` may hold `OPENALEX_API_KEY`; the cache folder must exist (FileNotFoundError otherwise).
+    The cache, its `pages/` and its host folders are refused inside a project (`common.locks.LockError`) before any is
+    created; `pages/` is synced up to the mount (`common.files.sync_path`). `env` may hold `OPENALEX_API_KEY`; the cache
+    folder must exist (FileNotFoundError otherwise).
     """
-    if cache.resolve().is_relative_to(project.resolve()):
-        msg = f"cache folder {cache} must lie outside the project folder {project}"
-        raise ValueError(msg)
-    (cache / _PAGES).mkdir(exist_ok=True)
-    return http.JsonClient(cache, api_key=env.get(http.KEY_VARIABLE) or None, transport=transport)
+    client = http.JsonClient(cache, api_key=env.get(http.KEY_VARIABLE) or None, transport=transport)  # refuses the cache and host folders
+    common.locks.require_outside(cache / _PAGES)
+    (cache / _PAGES).mkdir(exist_ok=True)  # in an existing cache folder only
+    common.files.sync_path(cache / _PAGES)
+    return client
 
 
 def load_texts(pdf: Path, cache: Path) -> evidence.text.PageTexts:
@@ -988,7 +991,7 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
     project : Path
         Project folder; the PDFs are `<project>/pdfs/<metadata.pdf.name>`.
     cache : Path
-        Existing cache folder outside the project folder (see Notes of the module).
+        Existing cache folder outside every project folder (see Notes of the module).
     keys : Sequence[str] | None
         Work keys, each at most once; None takes every work.
     proposals : Mapping[str, Accepted] | None
@@ -1008,13 +1011,13 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
     Raises
     ------
     ValueError
-        If the cache folder lies inside the project folder, the folder does not load before or after the writes, a key
-        is unknown or repeated, a proposal names no work of the run, PDFium cannot read a filed PDF, a PDF has another
-        sha256 than its record or a changed work is invalid.
+        If the folder does not load before or after the writes, a key is unknown or repeated, a proposal names no work of
+        the run, PDFium cannot read a filed PDF, a PDF has another sha256 than its record or a changed work is invalid.
     RuntimeError
-        If another holder, in this or another process, holds the project lock, a review apply is pending recovery
-        (`common.locks.hold_project`) or the project folder lies on no local file system (`common.locks`); every record
-        is unchanged then.
+        If the cache folder, its `pages/` or a host folder lies inside this or another project (`cache_client`, before
+        any folder or lock file is created), another holder, in this or another process, holds the project lock, a
+        review apply is pending recovery (`common.locks.hold_project`) or the project folder lies on no local file
+        system (`common.locks`); every record is unchanged then.
     FileNotFoundError
         If the cache folder is missing.
     FileExistsError
@@ -1031,8 +1034,8 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
 
     """
     common.locks.require_local(project)
+    client = cache_client(cache, env, transport)  # before the lock: a cache inside a project refuses before anything is created
     with common.locks.hold_project(project, _HELD):
-        client = cache_client(project, cache, env, transport)
         loaded = store.load_project(project)
         chosen = sorted(loaded.works) if keys is None else sorted(keys)
         unknown = [key for key in chosen if key not in loaded.works]
@@ -1091,10 +1094,11 @@ def identify_works(  # noqa: PLR0913 - the project and cache, the chosen works a
             if record != loaded.works[key]:
                 changed[key] = record
         report = IdentifyReport(tuple(results[key] for key in chosen), tuple(changed), project / _REPORT)
-        report.path.parent.mkdir(exist_ok=True)
-        common.files.replace_text(report.path, render_identify_report(report))  # before the records, so a failed publication changes none
+        common.files.ensure_folders(report.path.parent)  # its entry durable on every run, before the first publication
+        slot = project / common.locks.SLOT
+        common.files.replace_text(report.path, render_identify_report(report), temporary=slot)  # before the records, so a failed one changes none
         for key, record in changed.items():
-            store.write_record(project / "works" / f"{key}.yaml", record)
+            store.write_record(project / "works" / f"{key}.yaml", record, temporary=slot)
         store.load_project(project)
     return report
 

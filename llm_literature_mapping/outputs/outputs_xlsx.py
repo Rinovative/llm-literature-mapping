@@ -14,7 +14,10 @@ Responsibilities:
     or not (`outputs_checks.CLASSIFICATION_LABELS`, marked), a status cell apart from the tier, cluster and method values
   - Compute the current binding of each work's PDF from the page-text cache (`outputs_checks.current_bindings`)
   - Serialise the workbook in memory, publish it with `common.files.write_new_bytes` and report the rows per sheet, the
-    number of marked cells and why each unchecked bibliography and classification is not checked
+    number of marked cells and why each unchecked bibliography and classification is not checked; the destination is
+    written into its folder's real path, under the lock and through the write slot (`common.locks.SLOT`) of the project
+    that path lies in, and any entry there, a symbolic link included, refuses before anything is staged; a cache or a
+    process temporary folder (openpyxl's scratch) inside a project refuses first
 
 Design principles:
   - The workbook is a pure function of the project and the current bindings of its PDFs (marks, status words and counts
@@ -36,6 +39,7 @@ Notes:
 
 """
 
+import contextlib
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -62,6 +66,7 @@ if TYPE_CHECKING:
     from openpyxl.cell.cell import Cell
 
 _FIXED_TIME = datetime(2000, 1, 1)  # noqa: DTZ001 - a fixed document time, not a clock reading
+_HELD = "another writer of the project runs"
 _MAX_TEXT = 32_767  # UTF-16 code units in an Excel cell; openpyxl would cut a longer text without notice
 _NOT_XML = re.compile(r"[^\t\n\r\x20-\U0000D7FF\U0000E000-\U0000FFFD\U00010000-\U0010FFFF]")  # a character outside XML 1.0
 _MARK = Font(italic=True, color="808080")
@@ -512,8 +517,11 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
         Project folder, as `load_project` reads it.
     out : Path
         New workbook; its folder must exist (by convention `<project>/outputs/`, so a PDF link `../pdfs/<name>` reaches the PDFs).
+        It is written into its folder's real path (`common.locks.resolve_new`); when that lies in a project folder, the
+        build holds that project's lock (`common.locks.hold_project`, on a local file system) from the load through the
+        publication, which goes through the project's write slot.
     cache : Path
-        Existing page-text cache folder, from which the current binding of each work's PDF is computed.
+        Existing page-text cache folder outside every project, from which the current binding of each work's PDF is computed.
 
     Returns
     -------
@@ -527,31 +535,41 @@ def build_xlsx(project: Path, out: Path, cache: Path) -> XlsxSummary:
         If the project folder is invalid, or a text is longer than an Excel cell holds (the message names the sheet, the cell
         and the work or implementation of its row).
     FileExistsError
-        If `out` exists.
+        If an entry exists at `out`, a symbolic link (dangling or not) included, before anything is read or staged.
     FileNotFoundError
         If the cache folder does not exist.
+    common.locks.LockError
+        If the cache or the process's temporary folder, where openpyxl stages each sheet, lies inside a project folder
+        (checked first, before any lock or read), or the destination's project is locked by another writer, holds a
+        pending review apply or lies on no local file system.
 
     """
-    loaded = store.load_project(project)
-    bindings, unbound = checks.current_bindings(project, loaded, cache)
-    view = _View(loaded, bindings)
-    words = view.words
-    sheets = {
-        "overview": view.overview(),
-        "implementations": view.implementation_rows(),
-        "tree": view.tree(),
-        "comparison": view.comparison(),
-        "questions": view.questions(),
-        "physics": view.physics_rows(),
-    }
-    workbook = Workbook()
-    if workbook.active is not None:
-        workbook.remove(workbook.active)
-    workbook.properties.created = workbook.properties.modified = _FIXED_TIME
-    marked = 0
-    for name in _SHEETS:
-        marked += _fill(workbook.create_sheet(words.sheets[name]), _COLUMNS[name], sheets[name], words)
-    common.files.write_new_bytes(out, _serialize(workbook))
+    common.locks.require_outside(cache)
+    common.locks.temporary_folder()
+    target, owner = common.locks.resolve_new(out)  # the real folder written into and its project; any entry at `out` refuses
+    if owner is not None:
+        common.locks.require_local(owner)
+    with common.locks.hold_project(owner, _HELD) if owner is not None else contextlib.nullcontext():  # from the load to the publication
+        loaded = store.load_project(project)
+        bindings, unbound = checks.current_bindings(project, loaded, cache)
+        view = _View(loaded, bindings)
+        words = view.words
+        sheets = {
+            "overview": view.overview(),
+            "implementations": view.implementation_rows(),
+            "tree": view.tree(),
+            "comparison": view.comparison(),
+            "questions": view.questions(),
+            "physics": view.physics_rows(),
+        }
+        workbook = Workbook()
+        if workbook.active is not None:
+            workbook.remove(workbook.active)
+        workbook.properties.created = workbook.properties.modified = _FIXED_TIME
+        marked = 0
+        for name in _SHEETS:
+            marked += _fill(workbook.create_sheet(words.sheets[name]), _COLUMNS[name], sheets[name], words)
+        common.files.write_new_bytes(target, _serialize(workbook), temporary=None if owner is None else owner / common.locks.SLOT)
     rows = MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS})
     return XlsxSummary(
         rows, marked, checks.bibliography_problems(bindings, unbound, loaded), checks.unchecked_classifications(bindings, unbound, loaded)

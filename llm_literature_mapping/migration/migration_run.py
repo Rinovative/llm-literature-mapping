@@ -17,9 +17,12 @@ Design principles:
   - A folder is published only after `load_project` accepted it: it is written in a new sibling `<out>.partial-<random>`;
     `out` must not exist (a dangling symlink counts), is claimed with `mkdir` and replaced by the rename, which fails once
     anything was written into it; on every failure the partial folder stays for inspection
+  - Durable on return: every file and folder of the partial folder, the PDF copies included, is fsynced before the
+    rename (`common.files.sync_tree`), and the parent of `out` with every folder above it up to the mount after it
+    (`common.files.sync_path`), so a crash never loses the published folder or finds it incomplete
   - `out` is resolved first (its parent, so a symlinked parent counts) and every write uses the resolved path, which must
-    lie outside the resolved PDF root; a PDF copy never replaces a file (`project_store.copy_pdf`), so two works that
-    declare one PDF name refuse the write
+    lie outside the resolved PDF root and every project folder (`common.locks.require_outside`); a PDF copy never
+    replaces a file (`project_store.copy_pdf`), so two works that declare one PDF name refuse the write
   - Records are written through `project_store.write_record`, so the folder holds the deterministic dumps
 
 This module does NOT:
@@ -264,8 +267,8 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
     project : MigratedProject
         The migrated records and issues.
     out : Path
-        New project folder outside the PDF root; its parent is resolved first, only the resolved path is written, and the
-        parent is created when missing.
+        New project folder outside the PDF root and every project; its parent is resolved first, only the resolved path
+        is written, and the parent is created when missing.
     pdf_root : Path
         Folder the project's legacy PDF paths are written relative to (the config's `pdf_root`); it is only read.
 
@@ -278,6 +281,9 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
         If a work in `project.pdf_sources` has no PDF record with a sha256 to verify its copy against or `out` lies inside
         the resolved PDF root (both before anything is written), a copied PDF's sha256 differs from its record's (the
         legacy PDF changed since `migrate`) or `load_project` refuses the written folder.
+    common.locks.LockError
+        If the resolved parent of `out` lies inside a project folder (`common.locks.require_outside`), before anything is
+        written.
     OSError
         If anything was written into the claimed `out` before the rename.
 
@@ -297,6 +303,7 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
     if out.exists(follow_symlinks=False):
         msg = f"{out} exists; the migration writes only a new folder"
         raise FileExistsError(msg)
+    common.locks.require_outside(out.parent)  # a new project folder lies inside no project, whose lock the migration does not hold
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = Path(tempfile.mkdtemp(prefix=f"{out.name}.partial-", dir=out.parent))
     for name in ("taxonomy", "works", "resources", "reports", "pdfs"):
@@ -315,9 +322,11 @@ def write_project(project: records.MigratedProject, out: Path, *, pdf_root: Path
     for key, (name, sha256) in copies.items():
         store.copy_pdf(project.pdf_sources[key], partial / "pdfs" / name, sha256)
     store.load_project(partial)
+    common.files.sync_tree(partial)  # every file and folder durable before the rename publishes them
     try:
         out.mkdir()  # claims the name atomically; refuses any entry that appeared meanwhile, a dangling symlink included
     except FileExistsError as error:
         msg = f"{out} appeared during the migration; the validated folder stays at {partial}"
         raise FileExistsError(msg) from error
     partial.rename(out)  # replaces only the empty folder claimed above and fails once anything was written into it
+    common.files.sync_path(out.parent)  # its entry and each folder created above it

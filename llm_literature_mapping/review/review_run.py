@@ -67,6 +67,9 @@ Design principles:
     during the recordings last; an error that leaves a block deferring the signals while one is noted arrives as
     `SystemExit(128 + signal)` chained from it, its traceback on stderr, and counts as that failure
   - One start, apply or recover of a run at a time: a start holds the run's mutex (`review_apply.hold_run`) throughout
+  - The run folder, the cache and the process's temporary folder, which the agent CLIs inherit as `TMPDIR`, lie outside
+    every project (`common.locks.require_outside`, `common.locks.temporary_folder`); every start creates the run folder
+    where missing and syncs it with every folder above it up to the mount (`common.files.ensure_folders`)
 
 This module does NOT:
   - Gate answers, decide outcomes or write project records (`review_stages`, `review_apply`)
@@ -965,10 +968,10 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     project : Path
         Project folder.
     run : Path
-        Run folder outside the project, created when missing; one folder per group (`g001`, ...). It, the project and
+        Run folder outside every project, created when missing and synced; one folder per group (`g001`, ...). It, the project and
         the cache are resolved first, so every path a call gets is absolute.
     cache : Path
-        Existing page-text cache folder outside the project.
+        Existing page-text cache folder outside every project.
     works : Sequence[str] | None
         The work keys in group order; None reviews every work of the project in key order.
     group_size : int | None
@@ -1011,10 +1014,12 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     Raises
     ------
     RuntimeError
-        Before anything is written: a call off the main thread. Before anything runs: a run folder on a file system type
+        Before anything is written: a call off the main thread, or a run or cache folder inside this or another project
+        (`common.locks.require_outside`, a `LockError`), as is the process's temporary folder, which the agent CLIs
+        inherit (`common.locks.temporary_folder`). Before anything runs: a run folder on a file system type
         outside `common.locks.LOCAL_TYPES`, or a start, apply or recover of the run that holds its mutex.
     ValueError
-        Before anything runs: a bound out of range, a run or cache folder inside the project, an unknown model id, works
+        Before anything runs: a bound out of range, an unknown model id, works
         that are not distinct works of the project, `works` with or `rescreen` or `search_run` without the screening
         pass, `search_run` with named candidates, a screening project without inclusion criterion, a `rescreen` naming
         no, an unknown or a repeated candidate, or a `search_run` that is no complete search run of the project whose
@@ -1059,7 +1064,8 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
     if search_run is not None and not isinstance(rescreen, bool):
         msg = "--search-run scopes the default or the --rescreen-all selection, never the named candidates of --rescreen"
         raise ValueError(msg)
-    inputs.refuse_inside(project, run=run, cache=cache)
+    common.locks.require_outside(run, cache)  # neither inside this or another project, before anything is created
+    common.locks.temporary_folder()  # the agent CLIs inherit TMPDIR and write there
     configs = model.Models.model_validate({role: models[role] for role in ROLES})
     unknown = [getattr(configs, role).model for role in ROLES if not getattr(configs, role).model.startswith(("claude-", "gpt-"))]
     if unknown:
@@ -1067,7 +1073,7 @@ def run(  # noqa: PLR0913 - the run's place, works and grouping, its bounds, mod
         raise ValueError(msg)
     resumed = screening and os.path.lexists(run / model.PLAN)  # its stored plan drives: no selection now, nor a check of its search run
     plan = None if resumed else _plan(project, works, size, configs, items, rescreen, search_run).model_copy(update={"reclassify": reclassify})
-    run.mkdir(parents=True, exist_ok=True)
+    common.files.ensure_folders(run)  # its entry and those above it durable on every start
     with review_apply.hold_run(run), _signals():
         plan = _settle(run, plan, (project.name, size, *_policy(rescreen), search_run))
         _pinned(project, plan, [key for planned in plan.groups for key in planned.works])  # before any launch

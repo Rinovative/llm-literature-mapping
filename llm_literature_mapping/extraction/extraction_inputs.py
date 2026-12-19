@@ -1,7 +1,6 @@
-"""Inputs the agent steps share: folder containment, PDF page texts, the page file and the quote locator.
+"""Inputs the agent steps share: PDF page texts, the page file and the quote locator.
 
 Responsibilities:
-  - Refuse task, answer and cache folders that resolve into the project folder (`refuse_inside`)
   - Return the PDF name and page texts of a work, refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`,
     also from the cache alone), and the page layouts of that file for its page texts (`pdf_layouts`)
   - Render the page file an agent reads (`render_pages`: `=== page <n> ===` before each page, the text made quotable as the
@@ -17,6 +16,7 @@ Design principles:
 
 This module does NOT:
   - Decide outcomes, write task, report or record files, or select pages by code (D11)
+  - Refuse run or cache folders inside a project (`common.locks.require_outside` does, for every writer)
 
 Notes:
   The page file shows each page text so that a verbatim quote fits into a YAML answer; the quote check stays the judge
@@ -62,14 +62,6 @@ _UNQUOTABLE = dict.fromkeys(
     [*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F, *range(0x80, 0x85), *range(0x86, 0xA0), *range(0xD800, 0xE000), 0xFFFE, 0xFFFF],
     "\ufffd",
 )
-
-
-def refuse_inside(project: Path, **folders: Path) -> None:
-    """Refuse every folder, named by its role, that resolves into the project folder: tasks, answers, reports and caches are no project data."""
-    inside = [f"{role} folder {path}" for role, path in folders.items() if path.resolve().is_relative_to(project.resolve())]
-    if inside:
-        msg = f"{' and '.join(inside)} must lie outside the project folder {project}"
-        raise ValueError(msg)
 
 
 def _pdf_file(project: Path, work: schema.Work) -> tuple[schema.PdfFile, Path]:

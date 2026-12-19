@@ -9,7 +9,8 @@ Design principles:
   - A refused input exits with status 1 and the error on stderr; nothing is written then
 
 This module does NOT:
-  - Change the source folder or write anything but the new folder and missing page-text cache entries
+  - Change the source folder (it is read under its project lock, so on the login node) or write anything but the new
+    folder and missing page-text cache entries
 
 Notes:
   Usage (from the checkout; `--cache` is the page-text folder itself, as for `llm-literature-mapping review run`):
@@ -23,7 +24,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from llm_literature_mapping import project
+from llm_literature_mapping import common, project
 
 
 def _arguments() -> argparse.Namespace:
@@ -39,7 +40,7 @@ def main() -> None:
     args = _arguments()
     try:
         result = project.rekey.rekey_project(args.project, args.out, args.cache)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, common.locks.LockError) as error:  # a held or pending source lock too
         print(f"re-keying failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     print(f"works: {len(result.keys)}")

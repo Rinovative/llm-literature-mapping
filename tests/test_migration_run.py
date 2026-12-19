@@ -2,7 +2,9 @@
 
 Responsibilities:
   - Check on a tiny synthetic page (two works, one resource) that `migrate` and `write_project` publish a folder that
-    `load_project` accepts, with the report, the PDF source list and the audit entry of a reading the rules resolved
+    `load_project` accepts, with the report, the PDF source list and the audit entry of a reading the rules resolved;
+    and that every file and folder of it, the PDF copies included, is fsynced before its rename and its parent and each
+    new folder above it after the rename (a spy on `os.fsync`)
   - Check the publication refusals: an existing output (a dangling symlink included) and an output inside the PDF root
     (also through a symlinked parent) before anything is written, a destination that appears during the run and a
     folder `load_project` refuses (output absent or untouched, partial folder kept)
@@ -24,6 +26,7 @@ This module does NOT:
 
 import hashlib
 import json
+import os
 import re
 import runpy
 import sys
@@ -127,6 +130,26 @@ def test_migration_writes_a_folder_that_loads(tmp_path: Path) -> None:
     legacy = tmp_path / "legacy" / "pdfs" / "sub" / "p1.pdf"
     assert [(path.name, path.read_bytes()) for path in (out / "pdfs").iterdir()] == [(work.metadata.pdf.name, b"%PDF one")]  # type: ignore[union-attr]
     assert legacy.read_bytes() == b"%PDF one"
+
+
+def test_the_published_folder_is_durable_with_every_file_and_folder_and_each_new_folder_above_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = run.load_config(_write(tmp_path))
+    project, out = run.migrate(config), tmp_path / "new" / "project"  # `new` is created too
+    synced, fsync = [], os.fsync
+
+    def noted(descriptor: int) -> None:
+        found = os.fstat(descriptor)
+        synced.append(((found.st_dev, found.st_ino), out.is_dir() and any(out.iterdir())))
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", noted)
+    run.write_project(project, out, pdf_root=config.pdf_root)
+    before, after = ({inode for inode, published in synced if published is state} for state in (False, True))
+    tree = [out, *out.rglob("*")]  # the PDF copies included; a rename keeps every inode
+    assert all((path.stat().st_dev, path.stat().st_ino) in before for path in tree)
+    assert all((path.stat().st_dev, path.stat().st_ino) in after for path in (out.parent, tmp_path))  # the new entries `project` and `new`
 
 
 @pytest.mark.parametrize(

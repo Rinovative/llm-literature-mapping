@@ -19,7 +19,10 @@ Design principles:
     refused, fresh or cached; errors from the transport are re-raised with the key masked and without their chained
     cause, which may hold the keyed URL
   - A cache file records the URL it answers and is validated before it is served; a file that does not match is refused,
-    never rebuilt; files are published atomically, never overwritten, and removed only by a caller's `forget`
+    never rebuilt; files are published atomically, never overwritten, and removed only by a caller's `forget`; a host
+    folder is created where missing and synced up to its mount before each new answer (`common.files.ensure_folders`)
+  - The cache and its host folders lie outside every project, checked when the client is made
+    (`common.locks.require_outside`), so no answer is written under a project's folder without its lock
   - The transport is injectable, so tests make no network request
 
 This module does NOT:
@@ -45,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, NoReturn, override
 
-from llm_literature_mapping.common import files
+from llm_literature_mapping.common import files, locks
 
 HOSTS = frozenset({"api.openalex.org", "api.crossref.org"})
 USER_AGENT = "llm-literature-mapping"
@@ -157,7 +160,8 @@ class JsonClient:
     Attributes
     ----------
     cache : Path
-        Existing cache folder; one subfolder per host is created.
+        Existing cache folder outside every project; one subfolder per host is created. A cache folder or host folder
+        that lies inside a project refuses the client (`common.locks.LockError`).
     api_key : str | None
         OpenAlex API key, sent only to OpenAlex; it is not part of the `repr`.
     transport, sleep, clock
@@ -171,6 +175,10 @@ class JsonClient:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     _last: float | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Refuse a cache folder, or a host folder in it, inside a project (`common.locks.require_outside`), before any is created."""
+        locks.require_outside(self.cache, *(self.cache / host for host in sorted(HOSTS)))
 
     def get(self, host: str, path: str, params: Mapping[str, str] | None = None) -> dict[str, Any] | None:
         """Return the JSON object at the path of the host, or None for a 404, from the cache when it holds the URL.
@@ -206,7 +214,7 @@ class JsonClient:
             return self._screened(url, _cached(cache_file, url))
         status, body = self._request(host, url)
         data = None if status == _MISSING else self._screened(url, _object(url, body))
-        cache_file.parent.mkdir(exist_ok=True)
+        files.ensure_folders(cache_file.parent)  # the host folder's entry durable before its first answer
         files.write_new_text(cache_file, json.dumps({"url": url, "status": status, "body": data}, ensure_ascii=False, sort_keys=True))
         return data
 

@@ -26,9 +26,15 @@ Design principles:
     `assign_names` keeps for it), every entry of its `pdfs/` must be a file a work declares as its PDF, and every row of
     its PDF source list must name a work with an empty PDF name or the one that work declares
   - The target is resolved before anything is written and every write uses the resolved path, so `..` never reaches the
-    source; the page-text cache must be an existing folder outside the source
+    source; its resolved parent and the page-text cache, an existing folder, lie outside every project, the source
+    included (`common.locks.require_outside`), checked before the partial tree or any lock file is created
+  - One state of the source: its project lock (`common.locks.hold_project`, on a local file system) is held from the
+    load through the publication, so no writer changes it meanwhile
   - Fail closed and atomic: the copy is built in a sibling `<target>.partial-<random>`, removed again on any failure, and
-    published by one rename onto the target, which must not exist before the build nor right before the rename
+    published by claiming the target with `mkdir` and one rename onto that claimed empty folder, so an entry that
+    appears there before the publication, an empty folder included, refuses; a crash between the claim and the rename
+    leaves the empty target, which the next re-key refuses; durable on return: every file and folder of the copy is
+    fsynced before the claim, the target's parent with each folder above it up to the mount after the rename
   - A PDF whose bytes differ from its record's sha256 refuses the re-key, read before the copy or hashed after it; a PDF
     that PDFium cannot read leaves its work unchecked, as a refused page-text cache entry does
   - References are rewritten on the JSON dumps of the records and validated again by the schema; an unchanged key maps to
@@ -38,7 +44,8 @@ Design principles:
     the renamed implementation; its readings (value, field and source) and `previous` keep the old names
 
 This module does NOT:
-  - Change `legacy_id` of a work, an implementation id of another form, or anything in the source folder
+  - Change `legacy_id` of a work, an implementation id of another form, or anything in the source folder (beyond its
+    permanent lock file and what a killed writer left at its write slot, which `common.locks.hold_project` clears)
   - Copy other reports, outputs or caches of the source, or decide when a project is re-keyed
 
 Notes:
@@ -66,6 +73,7 @@ Notes:
 
 """
 
+import contextlib
 import re
 import shutil
 import tempfile
@@ -91,6 +99,7 @@ from . import project_store as store
 UNCHECKED = "bibliography unchecked"  # a retained work whose four bibliographic checks are not all current
 UNRESOLVED = "checked, naming unresolved"  # a retained work whose checked key surname has no transliteration
 _REPORTS = (Path("reports") / "rekey.tsv", Path("reports") / "rekey.md")
+_HELD = "another writer of the source project runs"
 _SIDECAR = Path("reports") / "legacy_unmapped.json"  # the legacy graph's sidecar, keyed by the preserved legacy ids
 _SELECTOR = re.compile(r"\[([A-Za-z0-9_-]+)\]")  # a list-item selector inside a field path (project_schema)
 _IMPLEMENTATION = re.compile(r"^implementations\[([A-Za-z0-9_-]+)\]")  # the selector of a work's implementation list, the only one renamed
@@ -373,11 +382,24 @@ def _verify(partial: Path, cache: Path, renames: _Renames, admitted: Mapping[str
 
 
 def _publish(partial: Path, target: Path) -> None:
-    """Rename the validated partial folder to the target in one step; refuse a target that exists by now."""
-    if target.exists(follow_symlinks=False):
+    """Claim the target with `mkdir`, then rename the validated partial folder onto that empty folder; refuse a target that exists by now.
+
+    Every file and folder of the partial folder is fsynced before the claim, the target's parent with every folder
+    above it up to the mount after the rename (`common.files.sync_tree`, `common.files.sync_path`).
+    """
+    common.files.sync_tree(partial)
+    try:
+        target.mkdir()  # claims the name atomically; refuses any entry that appeared meanwhile, a dangling symlink or an empty folder included
+    except FileExistsError as error:
         msg = f"{target} appeared during the re-keying; nothing was published"
-        raise FileExistsError(msg)
-    partial.rename(target)  # rename(2) refuses any entry that appears in between, except an empty folder, which it replaces
+        raise FileExistsError(msg) from error
+    try:
+        partial.rename(target)  # replaces only the empty folder claimed above
+    except BaseException:
+        with contextlib.suppress(OSError):
+            target.rmdir()  # the claim, still empty: a failed rename publishes nothing
+        raise
+    common.files.sync_path(target.parent)
 
 
 def _refuse_source(source: Path, project: store.Project) -> None:
@@ -432,12 +454,13 @@ def rekey_project(source: Path, target: Path, cache: Path) -> RekeyResult:
     Parameters
     ----------
     source : Path
-        Project folder, the quiescent migration snapshot after the metadata apply; it is only read.
+        Project folder on a local file system, the quiescent migration snapshot after the metadata apply; it is only
+        read, under its project lock.
     target : Path
-        New project folder outside the source; it is resolved first, only the resolved path is written, and its parent is
-        created when missing.
+        New project folder whose resolved parent lies outside every project, the source included; it is resolved first,
+        only the resolved path is written, and its parent is created when missing.
     cache : Path
-        Existing page-text folder outside the source (`<PDF sha256>.json` files, as the review reads them); a missing
+        Existing page-text folder outside every project (`<PDF sha256>.json` files, as the review reads them); a missing
         entry is extracted into it.
 
     Returns
@@ -448,67 +471,77 @@ def rekey_project(source: Path, target: Path, cache: Path) -> RekeyResult:
     Raises
     ------
     FileExistsError
-        If the target exists (a dangling symlink included), before anything is written, or appears before the publication.
+        If the target exists (a dangling symlink or an empty folder included), before anything is written, or appears
+        before the publication.
+    common.locks.LockError
+        If the resolved target's parent or the cache lies inside a project folder, the source included
+        (`common.locks.require_outside`), the source's project lock is held, a review apply is pending recovery there, or
+        it lies on no local file system (`common.locks.hold_project`); before anything is written.
     ValueError
-        If the source does not load or holds a re-key report, the resolved target lies inside it, the cache is no folder
-        outside it, a record holds a check beyond the four bibliographic ones of a work, two works hold the same key or PDF
-        name without regard to case, a retained work declares the bare PDF name of another retained work without PDF, a
-        checked year gives no key, an entry of `pdfs/` is no PDF file a work declares, a PDF differs from its record's
-        sha256, a carried PDF source row names no work with an empty PDF name or the one that work declares,
-        `load_project` refuses the copy, or an admitted work's copy no longer holds its four checks.
+        If the source does not load or holds a re-key report, the cache is no folder, a record holds a check beyond the
+        four bibliographic ones of a work, two works hold the same key or PDF name without regard to case, a retained
+        work declares the bare PDF name of another retained work without PDF, a checked year gives no key, an entry of
+        `pdfs/` is no PDF file a work declares, a PDF differs from its record's sha256, a carried PDF source row names
+        no work with an empty PDF name or the one that work declares, `load_project` refuses the copy, or an admitted
+        work's copy no longer holds its four checks.
 
     Notes
     -----
-    On every failure the partial folder is removed again, so neither the target nor a partial copy remains.
+    On every failure the partial folder is removed again, so no partial copy remains, and a failed rename removes its
+    claim again; only a crash between the claim and the rename leaves the target, as an empty folder.
 
     """
     resolved = target.resolve()  # every write below uses it, so `..` in the target never reaches into the source
     if target.exists(follow_symlinks=False) or resolved.exists(follow_symlinks=False):
-        msg = f"{target} exists; the re-keyed copy is written only to a new folder"
+        msg = (
+            f"{target} exists; the re-keyed copy is written only to a new folder (an empty one is the claim of a re-key that died before its rename)"
+        )
         raise FileExistsError(msg)
-    if resolved.is_relative_to(source.resolve()):
-        msg = f"{target} lies inside the source folder {source}"
+    if not cache.is_dir():
+        msg = f"page-text cache {cache} must be an existing folder"
         raise ValueError(msg)
-    if not cache.is_dir() or cache.resolve().is_relative_to(source.resolve()):  # an entry written into the source would change it
-        msg = f"page-text cache {cache} must be an existing folder outside the source folder {source}"
-        raise ValueError(msg)
-    if done := [path for path in _REPORTS if (source / path).exists()]:
-        msg = f"{source}: {done[0]} shows a re-keyed folder; the re-key runs once, on the migration snapshot"
-        raise ValueError(msg)
-    project = store.load_project(source)
-    _refuse_source(source, project)
-    admitted, retained = _classify(source, project, cache)
-    entries = {key: (project.works[key].metadata.year, authors, project.works[key].metadata.title) for key, (authors, _) in admitted.items()}
-    # The works whose key fits their data come first, so no changed work takes it; the stable sort keeps both groups in key order.
-    order = sorted(entries, key=lambda old: keys.work_key(*entries[old]) != old)
-    reserved = {key: work.metadata.pdf.name if work.metadata.pdf else None for key, work in project.works.items() if key in retained}
-    bare = {f"{key}.pdf".casefold() for key, name in reserved.items() if name is None}  # what `assign_names` keeps for each
-    if taken := sorted(name for name in reserved.values() if name is not None and name.casefold() in bare):
-        msg = f"{source}: retained works declare {', '.join(taken)}, the bare PDF name of another retained work without PDF"
-        raise ValueError(msg)
-    names = dict(zip(order, keys.assign_names([entries[old] for old in order], reserved), strict=True))
-    work_keys = {old: names[old].key if old in names else old for old in project.works}  # sorted by old key
-    works = list(project.works.values())
-    ids = {
-        implementation.legacy_id: work_keys[work.key] + match[1]
-        for work in works
-        for implementation in work.implementations
-        if (match := re.fullmatch(rf"{re.escape(work.key)}(-i[0-9]+)", implementation.legacy_id))
-    }
-    pdf_names = {pdf.name: names[work.key].pdf_name if work.key in names else pdf.name for work in works if (pdf := work.metadata.pdf) is not None}
-    renames = _Renames(MappingProxyType(work_keys), MappingProxyType(pdf_names), MappingProxyType(ids))
-    pdfs = _pdf_files(source, renames.pdfs)
-    changed = (sum(old != new for old, new in work_keys.items()), sum(old != new for old, new in pdf_names.items()))
-    result = RekeyResult(renames.keys, *changed, MappingProxyType(retained))
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    partial = Path(tempfile.mkdtemp(prefix=f"{resolved.name}.partial-", dir=resolved.parent))
-    try:
-        _write(partial, project, renames, pdfs)
-        _carry(source, partial, project, renames)
-        common.files.write_new_text(partial / _REPORTS[1], _report(source, result))
-        _verify(partial, cache, renames, admitted)
-        _publish(partial, resolved)
-    except BaseException:
-        shutil.rmtree(partial, ignore_errors=True)
-        raise
+    common.locks.require_outside(resolved.parent, cache)  # outside every project, the source included, whose locks are not held
+    common.locks.require_local(source)
+    with common.locks.hold_project(source, _HELD):  # from the load through the publication, so no writer changes the source meanwhile
+        if done := [path for path in _REPORTS if (source / path).exists()]:
+            msg = f"{source}: {done[0]} shows a re-keyed folder; the re-key runs once, on the migration snapshot"
+            raise ValueError(msg)
+        project = store.load_project(source)
+        _refuse_source(source, project)
+        admitted, retained = _classify(source, project, cache)
+        entries = {key: (project.works[key].metadata.year, authors, project.works[key].metadata.title) for key, (authors, _) in admitted.items()}
+        # The works whose key fits their data come first, so no changed work takes it; the stable sort keeps both groups in key order.
+        order = sorted(entries, key=lambda old: keys.work_key(*entries[old]) != old)
+        reserved = {key: work.metadata.pdf.name if work.metadata.pdf else None for key, work in project.works.items() if key in retained}
+        bare = {f"{key}.pdf".casefold() for key, name in reserved.items() if name is None}  # what `assign_names` keeps for each
+        if taken := sorted(name for name in reserved.values() if name is not None and name.casefold() in bare):
+            msg = f"{source}: retained works declare {', '.join(taken)}, the bare PDF name of another retained work without PDF"
+            raise ValueError(msg)
+        names = dict(zip(order, keys.assign_names([entries[old] for old in order], reserved), strict=True))
+        work_keys = {old: names[old].key if old in names else old for old in project.works}  # sorted by old key
+        works = list(project.works.values())
+        ids = {
+            implementation.legacy_id: work_keys[work.key] + match[1]
+            for work in works
+            for implementation in work.implementations
+            if (match := re.fullmatch(rf"{re.escape(work.key)}(-i[0-9]+)", implementation.legacy_id))
+        }
+        pdf_names = {
+            pdf.name: names[work.key].pdf_name if work.key in names else pdf.name for work in works if (pdf := work.metadata.pdf) is not None
+        }
+        renames = _Renames(MappingProxyType(work_keys), MappingProxyType(pdf_names), MappingProxyType(ids))
+        pdfs = _pdf_files(source, renames.pdfs)
+        changed = (sum(old != new for old, new in work_keys.items()), sum(old != new for old, new in pdf_names.items()))
+        result = RekeyResult(renames.keys, *changed, MappingProxyType(retained))
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        partial = Path(tempfile.mkdtemp(prefix=f"{resolved.name}.partial-", dir=resolved.parent))
+        try:
+            _write(partial, project, renames, pdfs)
+            _carry(source, partial, project, renames)
+            common.files.write_new_text(partial / _REPORTS[1], _report(source, result))
+            _verify(partial, cache, renames, admitted)
+            _publish(partial, resolved)
+        except BaseException:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
     return result

@@ -44,7 +44,9 @@ Responsibilities:
     plus the remaining answers
   - Check the refusals (search not allowed, a bad run id, a changed plan, also of a stopped run whose `plan.yaml` is
     missing, a complete or interrupted run whose `plan.yaml` is missing, with the ledger and the run folder unchanged,
-    changed search settings) and the client's refusal of a seventh parameter
+    changed search settings, a `candidates/runs/` that is a symbolic link into another project, before anything is
+    written there, and a cache folder inside another project whose run-named child links out of it, refused by
+    `run_client` before anything is created) and the client's refusal of a seventh parameter
 
 Design principles:
   - The API is a dictionary of answers keyed by `sources_http.request_url`; any other request fails the test, so the
@@ -795,6 +797,7 @@ def test_a_run_syncs_each_folder_of_its_path_into_its_parent_before_it_writes(
 ) -> None:
     project = rounds_project(tmp_path) if kind == "round" else make_project(tmp_path / "project", DEPTH_1)
     runs, synced, sync = project / "candidates" / "runs", [], common.files.sync_folder
+    candidates.create(project)  # the ledger exists before any run folder (a no-op for the round's project)
     if retry:  # an earlier start was killed between `mkdir` and the sync of the run folder's parents
         (runs / "s1").mkdir(parents=True)
 
@@ -807,8 +810,8 @@ def test_a_run_syncs_each_folder_of_its_path_into_its_parent_before_it_writes(
         search.run_round(project, "s1", screened(tmp_path, project, "rq1"), client(tmp_path / "cache" / "s1", Api(ROUND_1)))
     else:
         search.run_search(project, "s1", PLAN_1, client(tmp_path / "cache" / "s1", Api(answers_1())))
-    parents = [project, project / "candidates", runs]  # each holds the entry of a folder of the run path, an existing one too
-    assert synced[: len(parents) + 1] == [*parents, runs / "s1"]  # then the run folder's first file
+    path = [runs / "s1", runs, project / "candidates", project]  # the run folder and each folder holding an entry of its path
+    assert synced[: len(path)] == [folder.resolve() for folder in path]  # deepest first, existing ones too, before any write
 
 
 # ---------------------------------------------------------------- replay and refusals
@@ -931,6 +934,28 @@ def test_a_pending_review_apply_refuses_the_search_before_anything_is_written(tm
     with pytest.raises(common.locks.LockError, match=r"\.review\.pending\.r1.*recover"):
         search.run_search(project, "s1", PLAN_1, client(tmp_path / "cache", api))
     assert (api.calls, (project / "candidates").exists()) == ([], False)
+
+
+def test_a_runs_folder_that_is_a_symbolic_link_into_another_project_refuses_the_search_before_anything_is_written(tmp_path: Path) -> None:
+    other = make_project(tmp_path / "other", DEPTH_1)
+    (other / "candidates" / "runs").mkdir(parents=True)
+    project = make_project(tmp_path / "project", DEPTH_1)
+    candidates.create(project)
+    (project / "candidates" / "runs").symlink_to(other / "candidates" / "runs", target_is_directory=True)  # its lock is not held
+    api = Api(answers_1())
+    with pytest.raises(ValueError, match=r"candidates/runs/: a symbolic link"):
+        search.run_search(project, "s1", PLAN_1, client(tmp_path / "cache", api))
+    assert (api.calls, list((other / "candidates" / "runs").iterdir())) == ([], [])
+
+
+def test_a_cache_folder_inside_another_project_refuses_the_run_client_also_when_its_run_folder_links_out_of_it(tmp_path: Path) -> None:
+    other = make_project(tmp_path / "other", {})  # another project, whose lock the search does not hold
+    (other / "cache").mkdir()
+    (tmp_path / "outside").mkdir()
+    (other / "cache" / "s1").symlink_to(tmp_path / "outside", target_is_directory=True)  # the run's cache folder resolves outside
+    with pytest.raises(common.locks.LockError, match="inside the project folder"):
+        search.run_client(other / "cache", "s1", {})
+    assert list((tmp_path / "outside").iterdir()) == []
 
 
 @pytest.mark.parametrize(

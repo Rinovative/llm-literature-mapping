@@ -31,7 +31,7 @@ from llm_literature_mapping import common, review, sources
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the arguments of `review identify` and its handler to `parser`."""
     parser.add_argument("--project", type=Path, required=True, help="project folder")
-    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside the project folder")
+    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside every project folder")
     parser.add_argument("--works", nargs="+", help="work keys (default: every work)")
     parser.add_argument("--proposals", type=Path, help="identification_proposals.yaml of a review run (accepted identity proposals)")
     parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")

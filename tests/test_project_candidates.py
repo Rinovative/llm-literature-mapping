@@ -13,6 +13,12 @@ Responsibilities:
   - Check that `load_files` reads the named files alone (no ledger-wide rule, no other file) and lists the violations of
     an invalid, a misnamed and a missing one, and refuses an id that is no OpenAlex id (`../W1` beside a valid `W1.yaml`
     above the ledger) before a file is touched
+  - Check that the first write creates `candidates/` with an empty `exclusions.yaml` and leaves no staging folder or
+    slot, that a ledger whose exclusions file is missing, a symbolic link, a folder or malformed is refused (naming its
+    restoration), that a `candidates/` that is a symbolic link, dangling or to a whole ledger, is refused and never
+    read as an unused ledger, as is an unused ledger beside a `works/` that is one, and that a SIGKILL right before or
+    after the rename of the first creation leaves no ledger or a whole empty one and no other entry in the project, on
+    which the next write goes on
   - Check the decisions, criteria digest and exclusions, and that every writer returns the ledger `load` reads after it
     (the given one when it writes nothing) without reading a ledger file; that `appended` composes exactly what
     `decide` writes without touching a file
@@ -24,6 +30,9 @@ This module does NOT:
   - Test the YAML reader, the dump or the atomic write (test_project_store owns them)
 """
 
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -205,6 +214,7 @@ def test_load_checks_each_exclusion_row_on_its_own_and_refuses_a_file_that_is_no
 def test_load_names_a_doi_shared_by_two_files_beside_a_wrong_file_name(tmp_path: Path) -> None:
     folder = tmp_path / "candidates"
     folder.mkdir()
+    (folder / "exclusions.yaml").write_text("[]\n", encoding="utf-8")
     for name in ("W1", "W2"):
         store.write_record(folder / f"{name}.yaml", candidate("W1", "10.1000/beta"))
     assert violations(tmp_path) == [
@@ -291,6 +301,89 @@ def test_exclude_is_written_loaded_and_refused_when_repeated(tmp_path: Path) -> 
     assert candidates.load(tmp_path).exclusions == (schema.CandidateExclusion(candidate="W1", reason="off topic"),)
     with pytest.raises(ValueError, match="excluded already"):
         candidates.exclude(tmp_path, ledger, "W1", "again")
+
+
+def test_the_first_write_creates_the_ledger_with_empty_exclusions_through_the_slot(tmp_path: Path) -> None:
+    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
+    assert ((tmp_path / "candidates" / "exclusions.yaml").read_text(encoding="utf-8"), ledger.exclusions) == ("[]\n", ())
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["candidates"]  # no staging folder and no slot left
+    candidates.create(tmp_path)  # an existing ledger stays as it is
+    assert sorted(path.name for path in (tmp_path / "candidates").iterdir()) == ["W1.yaml", "exclusions.yaml"]
+
+
+@pytest.mark.parametrize("damage", ["missing", "symbolic-link", "folder", "malformed"])
+def test_a_ledger_without_a_regular_valid_exclusions_file_is_refused(tmp_path: Path, damage: str) -> None:
+    _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None), WORKS)
+    candidates.exclude(tmp_path, ledger, "W1", "off topic")
+    owner = tmp_path / "candidates" / "exclusions.yaml"
+    moved = owner.rename(tmp_path / "kept.yaml")
+    {
+        "missing": lambda: None,
+        "symbolic-link": lambda: owner.symlink_to(moved),  # the owner's rows, but not a file of the ledger
+        "folder": owner.mkdir,
+        "malformed": lambda: owner.write_text("[unclosed", encoding="utf-8"),
+    }[damage]()
+    lines = violations(tmp_path)
+    assert len(lines) == 1
+    assert lines[0].startswith("- candidates/exclusions.yaml: ")
+    if damage != "malformed":
+        assert "restore it, or create it holding [] once the owner confirms" in lines[0]
+
+
+@pytest.mark.parametrize("dangling", [True, False], ids=["dangling", "to-a-ledger"])
+def test_a_ledger_folder_that_is_a_symbolic_link_is_refused_and_never_read_as_an_unused_ledger(tmp_path: Path, *, dangling: bool) -> None:
+    backing = tmp_path / "elsewhere"
+    if not dangling:  # a whole ledger, but behind a link
+        backing.mkdir()
+        (backing / "exclusions.yaml").write_text("[]\n", encoding="utf-8")
+    (tmp_path / "candidates").symlink_to(backing, target_is_directory=True)
+    lines = violations(tmp_path)
+    assert len(lines) == 1
+    assert lines[0].startswith("- candidates/: a symbolic link")
+
+
+def test_an_unused_ledger_beside_a_write_folder_that_is_a_symbolic_link_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "works").symlink_to(tmp_path / "elsewhere", target_is_directory=True)  # no `candidates` entry: an unused ledger
+    lines = violations(tmp_path)
+    assert len(lines) == 1
+    assert lines[0].startswith("- works/: a symbolic link")
+
+
+_KILLED_CREATION = """
+import os, signal, sys
+from pathlib import Path
+from llm_literature_mapping.project import project_candidates as candidates
+
+rename = os.rename
+
+def killing(*args):
+    if sys.argv[2] == "after":
+        rename(*args)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+os.rename = killing
+candidates.create(Path(sys.argv[1]))
+"""
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_kill_during_the_first_ledger_creation_leaves_no_ledger_or_a_whole_one_and_no_other_project_entry(tmp_path: Path, when: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    done = subprocess.run(  # noqa: S603 - the test's own interpreter and code
+        [sys.executable, "-c", _KILLED_CREATION, str(project), when],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == -signal.SIGKILL, done.stderr
+    assert candidates.load(project) == candidates.Ledger({}, ())  # an unused ledger, or a whole one without candidates
+    assert sorted(path.name for path in project.iterdir()) == (["candidates"] if when == "after" else [])  # nothing staged inside
+    _, ledger = candidates.record(project, candidates.load(project), candidate("W1", None), WORKS)
+    assert loaded(ledger, project)
 
 
 def test_the_writers_take_the_ledger_and_read_no_ledger_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

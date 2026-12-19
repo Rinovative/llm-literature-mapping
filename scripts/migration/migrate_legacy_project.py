@@ -21,7 +21,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from llm_literature_mapping import migration
+from llm_literature_mapping import common, migration
 
 
 def _arguments() -> argparse.Namespace:
@@ -38,7 +38,7 @@ def main() -> None:
         config = migration.run.load_config(args.config)
         project = migration.run.migrate(config)
         migration.run.write_project(project, args.out, pdf_root=config.pdf_root)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, common.locks.LockError) as error:  # an output inside a project too
         print(f"migration failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     for name, count in migration.report.summarize(project).items():

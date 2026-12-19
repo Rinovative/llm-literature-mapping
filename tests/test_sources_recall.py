@@ -16,7 +16,8 @@ Responsibilities:
     normalised; a reference without a core work, when built and at `score` after its core tiers were emptied; `score`
     with a bad run id, a missing run record, a stopped run or a pending review apply
   - Check the script: `score` end to end (files written, verdict printed, existing files refused), an output inside the
-    input project of either command and a dangling link among the outputs refused before anything is written
+    input project of either command, an export through a dangling link in a project folder that leads out of it, and a
+    dangling link among the outputs refused before anything is written or staged
 
 Design principles:
   - Each project is a small folder in a temporary directory; the search project's chain is run by the search itself
@@ -36,6 +37,7 @@ import re
 import runpy
 import shutil
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -468,22 +470,33 @@ def test_script_score_refuses_a_dangling_link_among_the_outputs_before_writing(
     assert sorted(path.name for path in out.iterdir()) == ["recall.md"]
 
 
-@pytest.mark.parametrize("command", ["export", "score"])
-def test_script_refuses_an_output_inside_the_input_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, command: str
+@pytest.mark.parametrize("case", ["export", "export-dangling", "score", "score-other"])
+def test_script_refuses_an_output_inside_a_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, case: str
 ) -> None:
     ref = make_reference(tmp_path / "ref", REFERENCE_WORKS)
     reference = _dump(tmp_path / "reference.yaml", recall.export_reference(ref))
     folder = make_search(tmp_path / "search", HITS)
     (tmp_path / "link").symlink_to(ref)  # the export's output reaches the reference project through it, seen once resolved
+    (ref / "outputs").mkdir()
+    (ref / "outputs" / "reference.yaml").symlink_to(tmp_path / "outside.yaml")  # dangling, out of the project: its folder is inside
     arguments = {
-        "export": ["--project", str(ref), "--out", str(tmp_path / "link" / "reference.yaml")],
-        "score": ["--project", str(folder), "--run", LAST, "--reference", str(reference), "--out", str(folder)],
+        "export": ["export", "--project", str(ref), "--out", str(tmp_path / "link" / "reference.yaml")],
+        "export-dangling": ["export", "--project", str(ref), "--out", str(ref / "outputs" / "reference.yaml")],
+        "score": ["score", "--project", str(folder), "--run", LAST, "--reference", str(reference), "--out", str(folder)],
+        # an output folder inside another project than the one scored: no writer holds that project's lock
+        "score-other": ["score", "--project", str(folder), "--run", LAST, "--reference", str(reference), "--out", str(ref / "recall")],
     }
-    before = sorted(tmp_path.rglob("*"))
-    monkeypatch.setattr(sys, "argv", ["recall_test.py", command, *arguments[command]])
+    before, staged, named = sorted(tmp_path.rglob("*")), [], tempfile.NamedTemporaryFile
+
+    def staging(*args: Any, **options: Any) -> Any:  # noqa: ANN401 - the arguments and file object of `NamedTemporaryFile`
+        staged.append(options.get("dir"))
+        return named(*args, **options)
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", staging)
+    monkeypatch.setattr(sys, "argv", ["recall_test.py", *arguments[case]])
     with pytest.raises(SystemExit) as raised:
         runpy.run_path(str(SCRIPT), run_name="__main__")
     assert raised.value.code == 1
     assert "inside the project" in capsys.readouterr().err
-    assert sorted(tmp_path.rglob("*")) == before
+    assert (sorted(tmp_path.rglob("*")), staged) == (before, [])  # nothing staged, so a kill could strand nothing in a project

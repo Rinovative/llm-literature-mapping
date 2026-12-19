@@ -10,7 +10,7 @@ Responsibilities:
 Design principles:
   - Thin orchestration: the identification, the intake with its title-page check, the decisions, the records, the
     filed PDFs and the report live in `llm_literature_mapping.sources.importer`
-  - A refusal for the project or the call (a held lock, a given path that does not exist, a cache folder inside the
+  - A refusal for the project or the call (a held lock, a given path that does not exist, a cache folder inside any
     project or missing, a project that does not load, a failed write) exits with status 1 and the error on stderr; an
     existing PDF that cannot be read or fails a request or check is pending with its reason in the report and exits
     with status 0; the key is never printed
@@ -41,7 +41,7 @@ from llm_literature_mapping import sources
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the arguments of `import` and its handler to `parser`."""
     parser.add_argument("--project", type=Path, required=True, help="project folder")
-    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside the project folder")
+    parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside every project folder")
     parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")
     parser.add_argument(
         "paths",

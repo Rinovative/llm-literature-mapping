@@ -25,10 +25,17 @@ Responsibilities:
     of no work or with another work's PDF, keys or PDF names that repeat without regard to case, a retained PDF name that
     is another retained work's bare name, a cache inside the source or missing, a copy whose PDF gives another binding,
     a copy that lost a stamp or does not load, a failed PDF copy or report write, an existing target, a target that
-    resolves into the source, a target that appears during the build) and that a refusal or a failed publication
-    leaves no target, no partial folder and an unchanged source, also for a target written with `..`
+    resolves into the source or into another project, a target that appears during the build) and that a refusal or a
+    failed publication
+    leaves no target, no partial folder and an unchanged source (but for its permanent lock file), also for a target
+    written with `..`
+  - Check that the source's project lock is held through the publication, so a writer of the source refuses then, and
+    that an empty target, what a crash between the claim and the rename leaves, refuses the next re-key
+  - Check that every file and folder of the copy, the PDF copy and the carried sidecar included, is fsynced before its
+    rename, and the target's parent and each new folder above it after the rename (a spy on `os.fsync`)
 
 Design principles:
+  - The mount table names the root as ext4, so the source's lock is taken wherever the tests run
   - Folders are written by `write_record` from validated dictionaries; tests that need another source copy the template
   - Every filed PDF has the same bytes, so one binding, computed once per session into the session's page-text cache, is
     the current binding of every checked work
@@ -40,6 +47,7 @@ This module does NOT:
 
 import dataclasses
 import hashlib
+import os
 import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -257,7 +265,25 @@ def _write_folder(
 
 
 def _files(folder: Path) -> dict[str, bytes]:
-    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
+    """Return the bytes of every file below the folder by path, but of the permanent lock file the re-key holds."""
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and path.name != common.locks.PROJECT_LOCK
+    }
+
+
+def _mount_table(factory: pytest.TempPathFactory) -> Path:
+    """Write a mount table naming the root as ext4 outside the test's folder, so the source's lock is taken wherever tests run."""
+    mounts = factory.mktemp("mounts") / "mounts"
+    mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
+    return mounts
+
+
+@pytest.fixture(autouse=True)
+def local_mounts(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the mount table at `_mount_table`."""
+    monkeypatch.setattr(common.locks, "MOUNTS", _mount_table(tmp_path_factory))
 
 
 @pytest.fixture(scope="session")
@@ -288,7 +314,9 @@ def template(tmp_path_factory: pytest.TempPathFactory, binding: schema.EvidenceB
 def rekeyed(template: Path, cache: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[rekey.RekeyResult, Path]:
     """Return the result and the folder of the re-keyed template."""
     target = tmp_path_factory.mktemp("rekeyed") / "out"
-    return rekey.rekey_project(template, target, cache), target
+    with pytest.MonkeyPatch.context() as patch:  # a session fixture sets up before the autouse one
+        patch.setattr(common.locks, "MOUNTS", _mount_table(tmp_path_factory))
+        return rekey.rekey_project(template, target, cache), target
 
 
 def test_a_changed_year_renames_the_checked_work_with_every_reference(rekeyed: tuple[rekey.RekeyResult, Path]) -> None:
@@ -600,7 +628,8 @@ def test_a_cache_inside_the_source_or_missing_is_refused(template: Path, tmp_pat
     if inside:
         cache.mkdir()
     before = _files(source)
-    with pytest.raises(ValueError, match="must be an existing folder outside the source"):
+    refusal, message = (common.locks.LockError, "inside the project folder") if inside else (ValueError, "must be an existing folder")
+    with pytest.raises(refusal, match=message):
         rekey.rekey_project(source, tmp_path / "out", cache)
     assert _files(source) == before
     assert sorted(path.name for path in tmp_path.iterdir()) == ["project"]
@@ -656,13 +685,21 @@ def test_an_existing_target_is_refused(template: Path, tmp_path: Path, cache: Pa
 
 
 def test_a_target_is_resolved_before_anything_is_written(template: Path, tmp_path: Path, cache: Path) -> None:
-    source = shutil.copytree(template, tmp_path / "project")
+    source = shutil.copytree(template, tmp_path / "project", ignore=shutil.ignore_patterns(common.locks.PROJECT_LOCK))
     before = sorted(source.rglob("*"))
-    with pytest.raises(ValueError, match="inside the source"):
+    with pytest.raises(common.locks.LockError, match="inside the project folder"):
         rekey.rekey_project(source, source / "scratch" / ".." / "out", cache)
     rekey.rekey_project(source, source / "scratch" / ".." / ".." / "out", cache)  # resolves to a sibling of the source
-    assert sorted(source.rglob("*")) == before
+    assert sorted(path for path in source.rglob("*") if path.name != common.locks.PROJECT_LOCK) == before  # but its lock file
     assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "project"]
+
+
+def test_a_target_inside_another_project_is_refused_before_the_partial_tree_is_created(template: Path, tmp_path: Path, cache: Path) -> None:
+    other = shutil.copytree(template, tmp_path / "other")  # another live project, whose lock the re-key does not hold
+    before = sorted(other.rglob("*"))
+    with pytest.raises(common.locks.LockError, match="inside the project folder"):
+        rekey.rekey_project(template, other / "reports" / "rekeyed", cache)
+    assert sorted(other.rglob("*")) == before
 
 
 def test_a_failed_publication_leaves_no_target(template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -674,6 +711,24 @@ def test_a_failed_publication_leaves_no_target(template: Path, tmp_path: Path, c
     with pytest.raises(OSError, match="rename failed"):
         rekey.rekey_project(template, tmp_path / "out", cache)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_published_copy_is_durable_with_every_file_and_folder_and_each_new_folder_above_it(
+    template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, synced, fsync = tmp_path / "new" / "out", [], os.fsync  # `new` is created too
+
+    def noted(descriptor: int) -> None:
+        found = os.fstat(descriptor)
+        synced.append(((found.st_dev, found.st_ino), target.is_dir() and any(target.iterdir())))
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", noted)
+    rekey.rekey_project(template, target, cache)
+    before, after = ({inode for inode, published in synced if published is state} for state in (False, True))
+    tree = [target, *target.rglob("*")]  # the PDF copy and the carried sidecar included; a rename keeps every inode
+    assert all((path.stat().st_dev, path.stat().st_ino) in before for path in tree)
+    assert all((path.stat().st_dev, path.stat().st_ino) in after for path in (target.parent, tmp_path))  # the new entries `out` and `new`
 
 
 def test_a_target_that_appears_during_the_build_is_refused_and_kept(
@@ -691,3 +746,23 @@ def test_a_target_that_appears_during_the_build_is_refused_and_kept(
         rekey.rekey_project(template, target, cache)
     assert [path.name for path in tmp_path.iterdir()] == ["out"]
     assert list(target.iterdir()) == []
+
+
+def test_the_source_is_locked_from_its_load_through_the_publication(
+    template: Path, tmp_path: Path, cache: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer of the source refuses while the copy is verified and published; the next re-key of an empty claim refuses too."""
+    source, publish, refused = shutil.copytree(template, tmp_path / "project"), rekey._publish, []
+
+    def publishing(partial: Path, target: Path) -> None:
+        with pytest.raises(common.locks.LockError, match="is held"), common.locks.hold_project(source, "a writer of the source"):
+            pass
+        refused.append(target)
+        publish(partial, target)
+
+    monkeypatch.setattr(rekey, "_publish", publishing)
+    rekey.rekey_project(source, tmp_path / "out", cache)
+    assert refused == [(tmp_path / "out").resolve()]
+    (tmp_path / "claimed").mkdir()  # what a crash between the claim and the rename leaves
+    with pytest.raises(FileExistsError, match="an empty one is the claim of a re-key that died"):
+        rekey.rekey_project(source, tmp_path / "claimed", cache)

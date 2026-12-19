@@ -10,6 +10,8 @@ Responsibilities:
   - Append a screening decision (`decide`, its composition `appended` without a write, which the review apply stages)
     and an owner exclusion (`exclude`), and select the decision taken under the current inclusion criteria (`current`,
     by the digest `criteria_sha256`)
+  - Create the ledger (`create`): `candidates/` with an empty `exclusions.yaml`, published together, before its first
+    candidate or search run folder
 
 Design principles:
   - A candidate never becomes a work here and never gets a work key; the import is the only way into `works/`
@@ -20,8 +22,12 @@ Design principles:
   - The writers (`record`, `decide`, `exclude`) read no file: each takes the ledger `load` or the previous writer call
     returned and returns the ledger after the call, equal to what `load` reads then; a call that writes nothing returns
     the ledger it was given
-  - Each call writes at most one file, replaced atomically by `project_store.write_record`, so no call leaves two files
-    inconsistent; `record` with nothing new writes nothing
+  - Each call writes at most one file, replaced atomically by `project_store.write_record` through the project's slot
+    (`common.locks.SLOT`), so no call leaves two files inconsistent; `record` with nothing new writes nothing
+  - The owner's exclusions are never lost silently: an existing `candidates/` without a regular `exclusions.yaml`
+    refuses the ledger, and `create` publishes the folder only together with that file; only a missing entry
+    `candidates` is an unused ledger, and a symbolic link there, at `runs/`, at a run folder in it or at another folder
+    writers write into refuses, dangling or not, an unused ledger included (`project_store.linked_folders`)
   - A DOI is compared normalised: a candidate holds it so (the schema refuses another form), a work's DOI is normalised by
     `schema.normalize_doi` for the comparison and stays as stored
   - Fail closed: a stray entry, a file name that is not its candidate's id, a DOI two candidate files share, an exclusion
@@ -39,12 +45,19 @@ Notes:
   Cost:
     `load` reads every file of the ledger; a writer reads none and writes at most one, so a search run that records n hits
     reads the ledger once and writes at most n files.
+  Creation:
+    `create` writes `exclusions.yaml` into a private `.<project name>.candidates.partial-<random>/` beside the
+    project's real path (its parent, which must lie in no project and on the project's file system), renames that
+    folder to `candidates/` and fsyncs the project folder; a kill before the rename leaves no ledger (an unused one)
+    and nothing in the project, only that staging folder beside it, which nothing reads, for removal by hand.
 
 """
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +66,8 @@ from typing import Literal
 
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
+
+from llm_literature_mapping import common
 
 from . import project_schema as schema
 from . import project_store as store
@@ -143,7 +158,8 @@ def load(folder: Path) -> Ledger:
     Parameters
     ----------
     folder : Path
-        Project folder; a folder without `candidates/` holds an empty ledger.
+        Project folder; a folder without an entry `candidates` holds an empty ledger once its write folders hold no
+        symbolic link.
 
     Returns
     -------
@@ -153,27 +169,35 @@ def load(folder: Path) -> Ledger:
     Raises
     ------
     ValueError
-        If an entry of `candidates/` is neither `<id>.yaml`, `exclusions.yaml` nor the folder `runs/`, a file is invalid
-        or its candidate's id is not its file name, two candidate files hold one DOI, `exclusions.yaml` is no list or one
-        of its rows is invalid, or a valid row excludes no candidate or repeats an exclusion; the message lists every
-        violation. A candidate file that did not load still counts as a candidate by its file name for the exclusion check.
+        If `candidates/` is a symbolic link, dangling or not, or another folder writers write into is one
+        (`project_store.linked_folders`), before anything is read; if an entry of `candidates/` is neither `<id>.yaml`,
+        `exclusions.yaml` nor the folder `runs/`, a file is invalid or its candidate's id is not its file name, two
+        candidate files hold one DOI, `exclusions.yaml` is missing, no regular file (a symbolic link included) or no
+        list, or one of its rows is invalid, or a valid row excludes no candidate or repeats an exclusion; the message
+        lists every violation. A candidate file that did not load still counts as a candidate by its file name for the
+        exclusion check.
 
     """
     directory = folder / FOLDER
-    if not directory.exists():
+    if linked := store.linked_folders(folder):  # nothing is read through a link, and no unused ledger lets a writer write through one
+        raise ValueError("\n".join([f"Invalid candidate ledger {directory}:", *(f"- {error}" for error in linked)]))
+    if not os.path.lexists(directory):  # only a missing entry is an unused ledger: a link there, dangling or not, refused above
         return Ledger(MappingProxyType({}), ())
     if not directory.is_dir():
         msg = f"Invalid candidate ledger {directory}:\n- {FOLDER}: not a folder"
         raise ValueError(msg)
     errors: list[str] = []
     files: dict[str, schema.Candidate | None] = {}
-    exclusions: list[tuple[int, schema.CandidateExclusion]] = []
+    owner = directory / EXCLUSIONS
+    if owner.is_file() and not owner.is_symlink():
+        exclusions = _exclusions(owner, errors)
+    else:  # never read as empty: the owner's exclusions would be lost silently
+        exclusions = []
+        errors.append(f"{FOLDER}/{EXCLUSIONS}: missing or no regular file; restore it, or create it holding [] once the owner confirms none is lost")
     for path in sorted(directory.iterdir()):
-        if path.name == RUNS and path.is_dir():
+        if (path.name == RUNS and path.is_dir()) or path == owner:
             continue
-        if path.name == EXCLUSIONS and path.is_file():
-            exclusions = _exclusions(path, errors)
-        elif path.is_file() and path.suffix == ".yaml":
+        if path.is_file() and path.suffix == ".yaml":
             files[path.stem] = _candidate(path, errors)
         else:
             errors.append(f"{FOLDER}/{path.name}: not a ledger entry; only <id>.yaml, {EXCLUSIONS} and {RUNS}/ belong here")
@@ -247,10 +271,37 @@ def criteria_sha256(settings: schema.ProjectSettings) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def create(folder: Path) -> None:
+    """Create `candidates/` holding `exclusions.yaml` with `[]`, by one rename of a folder staged beside the project, unless it exists.
+
+    The first write of the ledger and of a search run folder calls it, under the project lock (not checked); module
+    Notes: creation.
+
+    Raises
+    ------
+    common.locks.LockError
+        If the project's parent lies inside a project folder.
+    ValueError
+        If the project folder is a mount point.
+
+    """
+    if os.path.lexists(folder / FOLDER):
+        return
+    real = Path(os.path.realpath(folder))
+    common.locks.require_outside(real.parent)  # staged beside the project, in no project
+    if real.parent.stat().st_dev != real.stat().st_dev:
+        msg = f"{folder} is a mount point: its ledger is staged in the parent folder, which lies on another file system"
+        raise ValueError(msg)
+    staging = Path(tempfile.mkdtemp(prefix=f".{real.name}.{FOLDER}.partial-", dir=real.parent))
+    common.files.write_new_text(staging / EXCLUSIONS, store.dump_record([]))
+    staging.rename(real / FOLDER)
+    common.files.sync_folder(real)
+
+
 def _write(folder: Path, ledger: Ledger, candidate: schema.Candidate) -> Ledger:
     """Write the candidate's file and return the ledger holding it, the candidates in id order."""
-    (folder / FOLDER).mkdir(exist_ok=True)
-    store.write_record(file(folder, candidate.id), candidate)
+    create(folder)
+    store.write_record(file(folder, candidate.id), candidate, temporary=folder / common.locks.SLOT)
     return Ledger(MappingProxyType(dict(sorted({**ledger.candidates, candidate.id: candidate}.items()))), ledger.exclusions)
 
 
@@ -364,5 +415,5 @@ def exclude(folder: Path, ledger: Ledger, candidate_id: str, reason: str) -> Led
         msg = f"candidate {candidate_id} is excluded already"
         raise ValueError(msg)
     exclusions = (*ledger.exclusions, schema.CandidateExclusion(candidate=candidate_id, reason=reason))
-    store.write_record(folder / FOLDER / EXCLUSIONS, exclusions)
+    store.write_record(folder / FOLDER / EXCLUSIONS, exclusions, temporary=folder / common.locks.SLOT)
     return Ledger(ledger.candidates, exclusions)

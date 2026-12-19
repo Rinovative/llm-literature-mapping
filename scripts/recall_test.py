@@ -8,9 +8,12 @@ Responsibilities:
 
 Design principles:
   - Thin orchestration: the reference, the matching, the counts and the report text live in `llm_literature_mapping.sources.recall`
-  - A refused input, an output inside the `--project` folder (both resolved) or an existing output entry, a dangling
+  - A refused input, an output inside any project folder (resolved, `common.locks.require_outside`) or an existing output entry, a dangling
     link included, and a held project lock or pending review apply exit with status 1 and the error on stderr before
     anything is written; a failed recall is a result (status 0, the verdict printed)
+  - Every output file is written into its folder's real path (`common.locks.resolve_new`), the folder checked before the
+    file, so a link at the file never routes the check out of the project its staging would lie in; the `score` folder
+    is created where missing and synced up to its mount (`common.files.ensure_folders`)
   - `score` reads the search project under its lock (`llm_literature_mapping.sources.recall`, on a local file system), so it runs on the
     login node; it writes nothing into the project it reads but the project's permanent lock file, which the search
     created already
@@ -52,34 +55,33 @@ def _arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _check_outside(out: Path, folder: Path) -> None:
-    """Refuse an output path inside the project folder, both resolved, so the script writes nothing into the project it reads."""
-    if out.resolve().is_relative_to(folder.resolve()):
-        msg = f"output {out} lies inside the project {folder}"
-        raise ValueError(msg)
+def _new(path: Path) -> Path:
+    """Return a new output file's path in its folder's real path (`common.locks.resolve_new`), its folder outside every project."""
+    common.locks.require_outside(path.parent)  # first: an entry there, a dangling link included, never routes the check past it
+    return common.locks.resolve_new(path)[0]
 
 
 def _export(folder: Path, out: Path) -> None:
-    _check_outside(out, folder)
+    target = _new(out)
     reference = sources.recall.export_reference(folder)
-    common.files.write_new_text(out, project.store.dump_record(reference))
-    print(f"reference: {out}")
+    common.files.write_new_text(target, project.store.dump_record(reference))
+    print(f"reference: {target}")
     for tier, count in Counter(work.tier for work in reference.works).items():
         print(f"{tier}: {count}")
-    print(f"sha256: {hashlib.sha256(out.read_bytes()).hexdigest()}")
+    print(f"sha256: {hashlib.sha256(target.read_bytes()).hexdigest()}")
 
 
 def _score(folder: Path, run: str, reference_file: Path, out: Path) -> None:
-    _check_outside(out, folder)
+    common.locks.require_outside(out)
     reference = sources.recall.Reference.model_validate(project.store.read_yaml(reference_file))
     recall = sources.recall.score(folder, run, reference)
     outputs = {out / "recall.yaml": project.store.dump_record(recall), out / "recall.md": sources.recall.render_markdown(recall)}
     if existing := [str(path) for path in outputs if os.path.lexists(path)]:  # a dangling link too, which the publication would refuse
         msg = f"output files exist: {', '.join(existing)}"
         raise FileExistsError(msg)
-    out.mkdir(parents=True, exist_ok=True)
+    common.files.ensure_folders(out)
     for path, text in outputs.items():
-        common.files.write_new_text(path, text)  # refuses a file created since the check
+        common.files.write_new_text(_new(path), text)  # refuses a file created since the check
     print(sources.recall.verdict(recall))
 
 

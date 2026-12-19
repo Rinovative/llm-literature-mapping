@@ -20,7 +20,8 @@ Responsibilities:
     digest against the ledger (`check_result`), a round's link to its pinned predecessor record (`pinned_predecessor`),
     the walk over both from a run back to its query run (`check_chain`) and a round's pinned includes and parents
     against the ledger (`unpinned`)
-  - Build the request client of a run (`run_client`): the cache folder `<cache>/<run>`, outside the project folder
+  - Build the request client of a run (`run_client`): the cache folder `<cache>/<run>`, which like `<cache>` itself lies
+    outside every project folder
 
 Design principles:
   - Deterministic: the same plan or pins, settings and cached answers give the same requests in the same order and the
@@ -365,7 +366,9 @@ class _Run:
             result_sha256=result,
         )
         if not self.pinned():
-            store.write_record(self.folder / candidates.FOLDER / candidates.RUNS / self.run / RUN_FILE, record)
+            store.write_record(
+                self.folder / candidates.FOLDER / candidates.RUNS / self.run / RUN_FILE, record, temporary=self.folder / common.locks.SLOT
+            )
         return record
 
     def get(self, kind: _Kind, path: str, params: Mapping[str, str] | None = None) -> dict[str, Any] | None:
@@ -654,13 +657,14 @@ def _check_pins(folder: Path, run: str, screening: Path, pinned: schema.Snowball
 
 
 def _create(folder: Path, directory: Path) -> None:
-    """Create a run folder and the missing folders above it, then sync the entry of each folder of its path into its parent, existing ones too.
+    """Create a run folder and the missing folders above it, then sync each folder of its path up to the mount, existing ones too.
 
-    So no discovery outlives the run folder in a crash, also after a kill between an earlier `mkdir` and its sync.
+    So no discovery outlives the run folder in a crash, also after a kill between an earlier `mkdir` and its sync
+    (`common.files.ensure_folders`). A missing ledger is created first, with its empty exclusions
+    (`project_candidates.create`).
     """
-    directory.mkdir(parents=True, exist_ok=True)
-    for parent in (folder, folder / candidates.FOLDER, directory.parent):
-        common.files.sync_folder(parent)
+    candidates.create(folder)
+    common.files.ensure_folders(directory)
 
 
 def _open(folder: Path, run: str) -> tuple[store.Project, candidates.Ledger, Path, schema.SearchRun | None]:
@@ -744,28 +748,30 @@ def load_plan(folder: Path, path: Path) -> schema.SearchPlan:
     return plan
 
 
-def run_client(folder: Path, cache: Path, run: str, env: Mapping[str, str]) -> http.JsonClient:
-    """Return the request client of a run, its cache folder `<cache>/<run>` created when missing.
+def run_client(cache: Path, run: str, env: Mapping[str, str]) -> http.JsonClient:
+    """Return the request client of a run, its cache folder `<cache>/<run>` created when missing and synced (`common.files.ensure_folders`).
 
     `env` may hold `OPENALEX_API_KEY`.
 
     Raises
     ------
     ValueError
-        If the run id does not match `schema.SEARCH_RUN_PATTERN` or the cache folder lies inside the project folder.
+        If the run id does not match `schema.SEARCH_RUN_PATTERN`.
     FileNotFoundError
         If the cache folder is missing.
+    common.locks.LockError
+        If the cache folder itself, `<cache>/<run>` or a host folder in it lies inside any project folder (the latter two
+        by `sources_http.JsonClient`), before anything is created; `<cache>/<run>` resolving outside does not exempt it.
 
     """
     _check_run(run)
     if not cache.is_dir():
         msg = f"cache folder {cache} does not exist"
         raise FileNotFoundError(msg)
-    if cache.resolve().is_relative_to(folder.resolve()):
-        msg = f"cache folder {cache} must lie outside the project folder {folder}"
-        raise ValueError(msg)
-    (cache / run).mkdir(exist_ok=True)
-    return http.JsonClient(cache / run, api_key=env.get(http.KEY_VARIABLE) or None)
+    common.locks.require_outside(cache)  # the supplied folder too: its run-named child may link out of the project it lies in
+    client = http.JsonClient(cache / run, api_key=env.get(http.KEY_VARIABLE) or None)  # refuses a folder of it inside a project
+    common.files.ensure_folders(cache / run)  # in the existing cache folder, synced up to its mount
+    return client
 
 
 def run_search(folder: Path, run: str, plan: schema.SearchPlan, client: http.JsonClient) -> schema.SearchRun:
@@ -824,7 +830,7 @@ def run_search(folder: Path, run: str, plan: schema.SearchPlan, client: http.Jso
             raise ValueError(msg)
         else:
             _create(folder, directory)
-            store.write_record(directory / PLAN_FILE, plan)
+            store.write_record(directory / PLAN_FILE, plan, temporary=folder / common.locks.SLOT)
         state = _Run(folder, run, digest, None, project.settings.search, client, project.works, ledger, stored)
 
         def search() -> None:

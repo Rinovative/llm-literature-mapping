@@ -15,8 +15,10 @@ Responsibilities:
     redirect to one, before any request to it
   - Check the byte checks (not `%PDF-`, encrypted, unreadable, no usable text, another title, no title: each rejected
     with its reason; the right title fetched) and the publication (file name and receipt with the sha256, a crash between
-    file and receipt recovered by a rerun that keeps the file, another file of that name refused, an invalid receipt and
-    an output folder that is a symbolic link or a file refused before any request)
+    file and receipt recovered by a rerun that keeps the file, the project folder synced on every run once both output
+    folders exist and before the first publication, another file of that name refused, an invalid receipt, an output
+    folder that is a symbolic link or a file and a process temporary folder (TMPDIR) inside another project refused
+    before any request)
   - Check the report (manual line with the doi.org link and the inbox, retryable mark with a `fetch` command that
     parses, also for a project path that needs quoting, import command with the fetched paths) and the script's exit
     codes (refusal 1, three 503 answers 0 with the retryable mark)
@@ -35,6 +37,7 @@ import hashlib
 import http.client
 import itertools
 import shlex
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -174,7 +177,7 @@ def add_candidate(project: Path, candidate_id: str, locations: list[dict[str, An
         "decisions": [decision("include")],
         **fields,
     }
-    (project / "candidates").mkdir(exist_ok=True)
+    candidates.create(project)
     store.write_record(project / "candidates" / f"{candidate_id}.yaml", schema.Candidate.model_validate(data))
 
 
@@ -491,11 +494,11 @@ def test_the_pdf_and_its_receipt_are_published_and_a_crash_between_them_is_recov
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
     write_record = store.write_record
 
-    def crash(path: Path, record: Any) -> None:  # noqa: ANN401 - the record of any writer
+    def crash(path: Path, record: Any, **options: Path | None) -> None:  # noqa: ANN401 - the record of any writer
         if path.parent.name == "fetched":
             msg = "killed before the receipt"
             raise RuntimeError(msg)
-        write_record(path, record)
+        write_record(path, record, **options)
 
     monkeypatch.setattr(store, "write_record", crash)
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok(), ok()]})
@@ -511,6 +514,32 @@ def test_the_pdf_and_its_receipt_are_published_and_a_crash_between_them_is_recov
     (attempt,) = receipt(project, "W1").attempts
     assert (attempt.sha256, attempt.size) == (hashlib.sha256(GOOD).hexdigest(), len(GOOD))
     assert receipt(project, "W1").pdf == published.name
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first-run", "retry"])
+def test_every_run_syncs_the_project_folder_once_its_output_folders_exist_before_it_publishes(
+    project: Path, monkeypatch: pytest.MonkeyPatch, *, first: bool
+) -> None:
+    add_candidate(project, "W1", [location("https://a.org/1.pdf")])
+    if not first:  # an earlier run created both and may have died before their entries were synced
+        (project / "fetched").mkdir()
+        (project / "reports").mkdir()
+    events, sync, publish = [], common.files.sync_folder, common.files.write_new_bytes
+
+    def noted(folder: Path) -> None:
+        events.append((folder, (project / "fetched").is_dir() and (project / "reports").is_dir()))
+        sync(folder)
+
+    def published(path: Path, data: bytes, **options: Path | None) -> None:
+        events.append((path, None))
+        publish(path, data, **options)
+
+    monkeypatch.setattr(common.files, "sync_folder", noted)
+    monkeypatch.setattr(common.files, "write_new_bytes", published)
+    loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
+    fetch.run_fetch(project, loader)
+    first = next(index for index, (_, ready) in enumerate(events) if ready is None)
+    assert (project.resolve(), True) in events[:first]  # the new entries `fetched` and `reports` are durable before the first publication
 
 
 def test_another_file_under_the_pdf_name_is_refused(project: Path) -> None:
@@ -545,6 +574,20 @@ def test_an_invalid_receipt_refuses_the_run_before_any_request(project: Path, at
     with pytest.raises(ValueError, match=field):
         fetch.run_fetch(project, loader)
     assert net.urls() == []
+
+
+def test_a_process_temporary_folder_inside_a_project_refuses_the_run_before_any_request(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_candidate(project, "W1", [location("https://a.org/1.pdf")])
+    other = tmp_path / "other"  # another project, whose lock the fetch does not hold
+    (other / "works").mkdir(parents=True)
+    (other / common.locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+    monkeypatch.setattr(tempfile, "tempdir", str(other / "works"))  # TMPDIR: the downloaded bytes would wait there for PDFium
+    loader, net = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
+    with pytest.raises(common.locks.LockError, match="inside the project folder"):
+        fetch.run_fetch(project, loader)
+    assert (net.urls(), list((other / "works").iterdir()), (project / "fetched").exists()) == ([], [], False)
 
 
 def test_a_pending_review_apply_refuses_the_run_before_any_request(project: Path) -> None:
