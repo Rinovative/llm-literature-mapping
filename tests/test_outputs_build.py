@@ -1,10 +1,13 @@
-"""Tests of `build`: the page, the workbook and the deck written as new dated files under the project lock.
+"""Tests of `build`: the page, the workbook, the deck and the `.bib` written as new dated files under the project lock.
 
 Responsibilities:
-  - Check that a build writes the three outputs as `<name>_<YYYY-MM-DD_HHMM>.<kind>` into `outputs/` (created when
-    missing) and the check report as `reports/build-<YYYY-MM-DD_HHMM>.md`, the page with the PDF base `../pdfs/`, from
-    one load of the project, holding the project lock from the load to every publication and publishing through the
-    project's slot
+  - Check that a build writes the three outputs and the `.bib` as `<name>_<YYYY-MM-DD_HHMM>.<kind>` into `outputs/`
+    (created when missing) and the check report as `reports/build-<YYYY-MM-DD_HHMM>.md`, the page with the PDF base
+    `../pdfs/`, from one load of the project, holding the project lock from the load to every publication and
+    publishing through the project's slot
+  - Check that a build of a project listing no output still writes the `.bib`, without the excluded works, and its
+    section in the report, and that an existing `.bib` of the same minute refuses the build before anything is
+    published
   - Check that the build passes each builder its theme, dark unless the project lists the output light (each output
     listed in turn), and the deck the real path of the project's slide template of the deck's theme, and that a slide
     template whose real path leaves the project refuses the build
@@ -25,7 +28,7 @@ from typing import Any
 
 import pytest
 from test_common_locks import held
-from test_outputs_xlsx import SETTINGS, _write_project
+from test_outputs_xlsx import ALPHA, BETA, SETTINGS, _write_project
 
 from llm_literature_mapping.common import common_files
 from llm_literature_mapping.common import common_locks as locks
@@ -34,7 +37,7 @@ from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 NOW = dt.datetime(2026, 12, 19, 14, 5, 59, tzinfo=dt.UTC)
-NAMES = ["demo_2026-12-19_1405.html", "demo_2026-12-19_1405.xlsx", "demo_2026-12-19_1405.pptx"]
+NAMES = ["demo_2026-12-19_1405.html", "demo_2026-12-19_1405.xlsx", "demo_2026-12-19_1405.pptx", "demo_2026-12-19_1405.bib"]
 
 
 @pytest.fixture
@@ -79,7 +82,7 @@ def test_a_build_writes_the_dated_outputs_under_the_lock_through_the_slot(projec
     outputs = project.resolve() / "outputs"
     assert loads == [project.resolve()]  # one load, the report's counts included
     assert result.files == tuple(outputs / name for name in NAMES)
-    assert slots == [project.resolve() / locks.SLOT] * 4  # the three outputs and the report
+    assert slots == [project.resolve() / locks.SLOT] * 5  # the three outputs, the .bib and the report
     assert sorted(path.name for path in outputs.iterdir()) == sorted(NAMES)
     assert result.report == project.resolve() / "reports" / "build-2026-12-19_1405.md"
     assert result.report.read_text(encoding="utf-8").startswith("# Build check report 2026-12-19_1405\n")
@@ -139,6 +142,28 @@ def test_a_second_build_in_the_same_minute_refuses_and_keeps_the_first_files(pro
         _build(project)
     kept = [*(project.resolve() / "outputs").iterdir(), *(project.resolve() / "reports").iterdir()]
     assert {path: path.read_bytes() for path in kept} == first
+
+
+def test_every_build_writes_the_bib_without_the_excluded_works(project: Path) -> None:
+    settings = store.load_project(project).settings
+    store.write_record(project / "project.yaml", settings.model_copy(update={"outputs": [], "exclusions": [BETA]}))
+    result = _build(project)
+    assert result.files == (project.resolve() / "outputs" / NAMES[3],)
+    text = result.files[0].read_text(encoding="utf-8")
+    assert f"@misc{{{ALPHA}," in text
+    assert BETA not in text
+    assert f"## BibTeX\n- publication data: from the database, not checked against the PDF\n- without publication data (1): {ALPHA}\n" in (
+        result.report.read_text(encoding="utf-8")
+    )
+
+
+def test_an_existing_bib_of_the_same_minute_refuses_before_anything_is_published(project: Path) -> None:
+    (project / "outputs").mkdir()
+    (project / "outputs" / NAMES[3]).write_bytes(b"earlier")
+    with pytest.raises(FileExistsError, match="exists"):
+        _build(project)
+    assert [path.name for path in (project / "outputs").iterdir()] == [NAMES[3]]
+    assert not (project / "reports").exists()
 
 
 def test_a_lock_another_process_holds_refuses_the_build(project: Path) -> None:

@@ -1,4 +1,4 @@
-"""Build of a project's outputs: the literature-network page, the workbook and the deck, written into `<project>/outputs/`.
+"""Build of a project's outputs: the literature-network page, the workbook, the deck and the `.bib`, written into `<project>/outputs/`.
 
 Responsibilities:
   - Hold the project lock (`common.locks.hold_project`, on a local file system) from the one load of the project to the
@@ -6,11 +6,14 @@ Responsibilities:
   - Build the outputs `settings.outputs` names, each in memory: the page (`outputs_graph_data.project_graph`,
     `outputs_graph_layout.compute_overview`, `outputs_graph_page.render_page` with the PDF base `../pdfs/`), the
     workbook (`outputs_xlsx.build_xlsx`) and the deck (`outputs_slides.build_slides`), each dark unless
-    `settings.light_outputs` names it, the deck on the project's slide template of its theme when one is set
-  - Render the check report (`outputs_report.render_report`) from the same load
-  - Publish each under the new name `<name>_<YYYY-MM-DD_HHMM>.<html|xlsx|pptx>` in `outputs/` and the report as
+    `settings.light_outputs` names it, the deck on the project's slide template of its theme when one is set; and on
+    every build, whatever `settings.outputs` lists, the `.bib` of the shown works (`outputs_bib.render`)
+  - Render the check report (`outputs_report.render_report`) from the same load, with the `.bib` diagnostics
+  - Publish each under the new name `<name>_<YYYY-MM-DD_HHMM>.<html|xlsx|pptx|bib>` in `outputs/` and the report as
     `reports/build-<YYYY-MM-DD_HHMM>.md` (both folders created when missing) through the project's write slot
     (`common.locks.SLOT`), and return the written paths with each output's summary
+  - Give the new path of a file in a project's own folder (`new_target`) and the stamp format (`STAMP`), which
+    `outputs_bib_subset` shares
 
 Design principles:
   - A build never replaces a file: every name, the report's included, is checked before anything is built, so a second
@@ -32,6 +35,8 @@ from pathlib import Path
 from llm_literature_mapping import common
 from llm_literature_mapping.project import project_store as store
 
+from . import outputs_bib as bib
+from . import outputs_checks as checks
 from . import outputs_graph_data as graph_data
 from . import outputs_graph_layout as graph_layout
 from . import outputs_graph_page as graph_page
@@ -40,14 +45,15 @@ from . import outputs_slides as slides
 from . import outputs_xlsx as xlsx
 
 FOLDER = "outputs"  # `<project>/outputs/`, beside `pdfs/`, so the relative PDF links `../pdfs/<name>` reach the PDFs
+STAMP = "%Y-%m-%d_%H%M"  # the build time in every file name a build or a subset writes
+HELD = "another writer of the project runs"
 _PDF_BASE = "../pdfs/"  # from `outputs/` to the project's PDFs, as the workbook links them
-_HELD = "another writer of the project runs"
-_ORDER = ("html", "xlsx", "pptx")
+_ORDER = ("html", "xlsx", "pptx", "bib")  # the `.bib` is written by every build
 
 
 @dataclass(frozen=True, slots=True)
 class BuildResult:
-    """The written output files in output order, the written check report and the summary of each output (None when not listed)."""
+    """The written output files in output order (the `.bib` last), the written check report and the summary of each output (None when not listed)."""
 
     files: tuple[Path, ...]
     report: Path
@@ -56,7 +62,7 @@ class BuildResult:
     slides: slides.SlidesSummary | None
 
 
-def _new(folder: Path, subfolder: str, file_name: str) -> Path:
+def new_target(folder: Path, subfolder: str, file_name: str) -> Path:
     """Return the new path of `file_name` in the project's own `subfolder` (created); refuse an existing file or a path leaving the project."""
     target = folder / subfolder
     if target.is_symlink() or (target.exists() and not target.is_dir()):
@@ -71,11 +77,11 @@ def _new(folder: Path, subfolder: str, file_name: str) -> Path:
 
 
 def _targets(folder: Path, name: str, outputs: Collection[str], stamp: str) -> dict[str, Path]:
-    """Return the new path of each listed output in `outputs/`, creating that folder; refuse any that exists or leaves the project."""
+    """Return the new path of each listed output and the `.bib` in `outputs/`, creating that folder; refuse any that exists or leaves the project."""
     if name in {"", ".", ".."} or "/" in name:
         msg = f"project name {name!r} is no file name; the outputs are named after it"
         raise ValueError(msg)
-    return {kind: _new(folder, FOLDER, f"{name}_{stamp}.{kind}") for kind in _ORDER if kind in outputs}
+    return {kind: new_target(folder, FOLDER, f"{name}_{stamp}.{kind}") for kind in _ORDER if kind in outputs or kind == "bib"}
 
 
 def _template(folder: Path, name: str | None) -> Path | None:
@@ -90,7 +96,7 @@ def _template(folder: Path, name: str | None) -> Path | None:
 
 
 def build_outputs(project: Path, cache: Path, *, now: dt.datetime, date: dt.date) -> BuildResult:
-    """Build the outputs a project lists and write them as new files into its `outputs/` under the project lock.
+    """Build the outputs a project lists and its `.bib` and write them as new files into its `outputs/` under the project lock.
 
     Parameters
     ----------
@@ -122,12 +128,12 @@ def build_outputs(project: Path, cache: Path, *, now: dt.datetime, date: dt.date
     """
     folder = Path(os.path.realpath(project))
     common.locks.require_local(folder)
-    with common.locks.hold_project(folder, _HELD):
+    with common.locks.hold_project(folder, HELD):
         loaded = store.load_project(folder)
         settings = loaded.settings
-        stamp = now.strftime("%Y-%m-%d_%H%M")
+        stamp = now.strftime(STAMP)
         paths = _targets(folder, settings.name, settings.outputs, stamp)
-        report = _new(folder, report_module.FOLDER, report_module.report_name(stamp))
+        report = new_target(folder, report_module.FOLDER, report_module.report_name(stamp))
         built: dict[str, bytes] = {}
         page = workbook = deck = None
         dark = {kind: kind not in settings.light_outputs for kind in _ORDER}
@@ -140,7 +146,8 @@ def build_outputs(project: Path, cache: Path, *, now: dt.datetime, date: dt.date
         if "pptx" in paths:
             template = _template(folder, settings.slide_templates.get("dark" if dark["pptx"] else "light"))
             built["pptx"], deck = slides.build_slides(loaded, folder, cache, date=date, dark=dark["pptx"], template=template)
-        built["report"] = report_module.render_report(folder, loaded, stamp).encode("utf-8")
+        built["bib"], diagnostics = bib.render(checks.shown_project(loaded).works, settings.language)
+        built["report"] = report_module.render_report(folder, loaded, stamp, bib=diagnostics).encode("utf-8")
         for kind, path in (*paths.items(), ("report", report)):
             common.files.write_new_bytes(path, built[kind], temporary=folder / common.locks.SLOT)
     return BuildResult(tuple(paths.values()), report, page, workbook, deck)

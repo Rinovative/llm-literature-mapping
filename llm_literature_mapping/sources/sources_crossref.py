@@ -16,7 +16,8 @@ This module does NOT:
 
 Notes:
   Answer fields read: `message.DOI`, `message.title[0]`, `message.author[].given|family|name`, `message.issued.date-parts[0]`,
-  `message.container-title[0]`, `message.type`, `message.URL`.
+  `message.container-title[0]`, `message.type`, `message.URL`, and the publication data `message.volume|issue|page|
+  article-number|publisher`.
 
 """
 
@@ -28,6 +29,7 @@ from . import sources_http as http
 from . import sources_openalex as openalex
 
 HOST = "api.crossref.org"
+_TEXTS = ("type", "volume", "issue", "page", "article-number", "publisher")  # the string fields of a message read as given
 
 
 def _numbers(date: object) -> list[int]:
@@ -95,6 +97,7 @@ def _work(message: dict[str, Any], normalized: str) -> openalex.SourceWork:
     """Return the `SourceWork` of a Crossref message object for the normalised DOI."""
     year, date = _date(message)
     authors, url = message.get("author"), message.get("URL")
+    text = {name: value for name in _TEXTS if isinstance(value := message.get(name), str)}
     return openalex.SourceWork(
         source="crossref",
         id=None,
@@ -106,6 +109,11 @@ def _work(message: dict[str, Any], normalized: str) -> openalex.SourceWork:
         open_access=None,
         referenced_ids=(),
         venue=_first(message.get("container-title")),
-        type=message.get("type") if isinstance(message.get("type"), str) else None,
+        type=text.get("type"),
         locations=(url,) if isinstance(url, str) else (),
+        volume=text.get("volume"),
+        issue=text.get("issue"),
+        pages=text.get("page"),
+        article_number=text.get("article-number"),
+        publisher=text.get("publisher"),
     )

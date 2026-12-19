@@ -14,6 +14,8 @@ Responsibilities:
     only for a bibliographic field of a work with a bibliography, a binding of both kinds' fields refused, and a work
     checked on page texts, as the store wrote it before page images were evidence, written back through the store
     byte for byte) and that audit entries need not resolve
+  - Check the optional publication data: absent in a record written back byte for byte, a work with it round trips,
+    providers other than Crossref first refused and numbering only as a string
   - Check a classification's `method_short` locator: refused without its name, required beside a checked name, not
     beside a legacy unchecked one
   - Check that no model coerces types, accepts unknown fields or holds a non-finite number
@@ -668,6 +670,19 @@ def test_a_work_checked_on_page_texts_is_written_back_byte_for_byte(tmp_path: Pa
     assert (tmp_path / "work.yaml").read_bytes() == CHECKED_BY_CODE.encode()
     with pytest.raises(ValidationError):  # a binding of both kinds' fields is neither
         schema.Check.model_validate(check_data("relations") | {"evidence": check_data("relations")["evidence"] | {"pages": [1]}})
+
+
+def test_publication_data_is_optional_and_names_its_providers_crossref_first(tmp_path: Path) -> None:
+    assert "publication:" not in CHECKED_BY_CODE  # the record above holds none and is written back byte for byte
+    publication = {"providers": ["crossref", "openalex"], "type": "journal-article", "container": "J. Flow", "pages": "7"}
+    work = schema.Work.model_validate(with_value(work_data, ("metadata", "publication"), publication))
+    store.write_record(tmp_path / "work.yaml", work)
+    assert schema.Work.model_validate(store.read_yaml(tmp_path / "work.yaml")) == work
+    for providers in (["openalex", "crossref"], [], ["crossref", "crossref"]):
+        with pytest.raises(ValidationError, match="providers"):
+            schema.Publication.model_validate(publication | {"providers": providers})
+    with pytest.raises(ValidationError):  # numbering is a string, as the providers give it
+        schema.Publication.model_validate(publication | {"volume": 12})
 
 
 def test_audit_entries_are_history_that_need_not_resolve() -> None:

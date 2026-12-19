@@ -7,8 +7,10 @@ Responsibilities:
     hint; a quote on a PDF without usable text `no_text` before its length is judged
   - Check that a replaced section drops the stored checks and alternatives of its paths and keeps the others
   - Check a new work by DOI and by OpenAlex id (metadata as OpenAlex gives it, key and PDF name from that record, the
-    given PDF filed with its sha256), a new work no provider resolves (stored with title and year, unidentified) and
-    one without title or without author refused
+    given PDF filed with its sha256, its publication data from Crossref with the agreeing OpenAlex supplement, the
+    found OpenAlex answer reused), one whose publication lookup times out (stored without publication data, with a
+    warning), a new work no provider resolves (stored with title and year, unidentified) and one without title or
+    without author refused
   - Check a PDF given with the key of a work without PDF (filed under `<key>.pdf` with its sha256, a statement located
     in it), its refusal for a work with a PDF, and the title warning the command prints for a PDF whose title is not on
     its first pages (none when it is)
@@ -59,6 +61,7 @@ TAXONOMY = ("guiding_questions", "method_groups", "building_blocks", "method_fam
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "edges/1"}}
 NEW_DOI = "https://api.openalex.org/works/doi:10.1000/new"
 NEW_ID = "https://api.openalex.org/works/W5"
+NEW_CROSSREF = "https://api.crossref.org/works/10.1000/new"
 
 
 def _pdf(page_texts: list[str]) -> bytes:
@@ -212,11 +215,20 @@ def test_a_new_work_by_doi_or_openalex_id_takes_the_provider_metadata_its_key_an
         "title": "Particle Dynamics with Graph Networks",
         "publication_year": 2022,
         "authorships": [{"author": {"display_name": "Ann Kim"}}],
+        "type": "article",
+        "primary_location": {"source": {"display_name": "J. Flow", "type": "journal", "host_organization_name": "Flow Press"}},
     }
+    registered = {"message": {"DOI": "10.1000/new", "type": "journal-article", "container-title": ["J. Flow"], "volume": "5"}}
     entry = {"new": new, "pdf": "kim.pdf", "claims": {"result": {"text": "t", "quote": QUOTE, "page": 2}}}
-    stored = _store(project, {"works": [entry]}, {NEW_DOI: answer, NEW_ID: answer})
+    api = FakeApi({NEW_DOI: answer, NEW_ID: answer, NEW_CROSSREF: registered})
+    stored = update.store_files(project, project.parent / "cache", [_file(project, {"works": [entry]})], env={}, transport=api)
     key = "2022_Kim_Particle_Dynamics"
     work = store.load_project(project).works[key]
+    assert work.metadata.publication == schema.Publication(
+        providers=["crossref", "openalex"], type="journal-article", container="J. Flow", container_kind="journal", volume="5", publisher="Flow Press"
+    )
+    assert sum(call.startswith("https://api.openalex.org") for call in api.calls) == 1  # the found answer is reused
+    assert stored.warnings == ()
     assert (work.metadata.title, work.metadata.authors, work.metadata.year, work.metadata.doi) == (answer["title"], ["Ann Kim"], 2022, "10.1000/new")
     assert work.metadata.identified_from == schema.SourceRef(artifact="openalex", ref="W5")
     assert work.metadata.pdf is not None
@@ -225,6 +237,25 @@ def test_a_new_work_by_doi_or_openalex_id_takes_the_provider_metadata_its_key_an
     assert work.claims.result is not None
     assert work.claims.result.locator.status == "verified"
     assert stored.lines == (f"new {key} (identified from openalex)",)
+
+
+def test_a_new_work_whose_publication_lookup_times_out_is_stored_without_it_and_with_a_warning(project: Path) -> None:
+    answer = {"id": "https://openalex.org/W5", "doi": "https://doi.org/10.1000/new", "title": "Particle Dynamics with Graph Networks"}
+    api = FakeApi({NEW_DOI: answer | {"publication_year": 2022, "authorships": [{"author": {"display_name": "Ann Kim"}}]}})
+
+    def timing_out(url: str) -> tuple[int, bytes]:
+        if url == NEW_CROSSREF:  # identification answers from OpenAlex; only the publication lookup asks Crossref
+            raise TimeoutError(url)
+        return api(url)
+
+    path = _file(project, {"works": [{"new": {"doi": "10.1000/new"}}]})
+    stored = update.store_files(project, project.parent / "cache", [path], env={}, transport=timing_out)
+    key = "2022_Kim_Particle_Dynamics"
+    assert stored.lines == (f"new {key} (identified from openalex)",)
+    assert store.load_project(project).works[key].metadata.publication is None
+    (warning,) = stored.warnings
+    assert warning.startswith(f"{key}: no publication data, the lookup failed: ")
+    assert "TimeoutError" in warning
 
 
 def test_a_pdf_given_with_the_key_of_a_work_without_pdf_is_attached_and_one_with_a_pdf_refused(project: Path) -> None:

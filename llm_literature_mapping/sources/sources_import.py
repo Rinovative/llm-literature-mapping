@@ -11,7 +11,9 @@ Responsibilities:
     least `sources_identify.PDF_TITLE_SIMILARITY`, else `mismatch`); attach the PDF to the one work that holds the found
     OpenAlex id or DOI and declares no PDF, under the bare name `<key>.pdf` (`attached_name`, which `store` shares with
     the title check `title_problem`), or file it as a new work with the metadata
-    as the provider gives it (`sources_identify.identified_metadata`), its key and PDF name by the re-key's family rule
+    as the provider gives it (`sources_identify.identified_metadata`) and its publication data
+    (`sources_publication.enrich`; a failed lookup leaves it out with the warning as the reason of the `created`
+    PDF), its key and PDF name by the re-key's family rule
     (`project_keys.display_families`, `citation_authors`, `assign_names` next to the keys, legacy ids, PDF names and the
     files in `pdfs/`); a PDF whose filing is refused (several holders, a holder with a PDF, a held name, a record that
     gives no key or does not validate, an original path no source row can hold) is `refused`
@@ -51,6 +53,7 @@ Notes:
 
 """
 
+import dataclasses
 import hashlib
 import os
 import shlex
@@ -68,6 +71,7 @@ from llm_literature_mapping.project import project_store as store
 from . import sources_http as http
 from . import sources_identify as identify
 from . import sources_openalex as openalex
+from . import sources_publication as publication
 
 Outcome = Literal["duplicate", "attached", "created", "no_text", "unidentified", "mismatch", "refused"]
 _REPORT = Path("reports") / "import.md"
@@ -93,7 +97,8 @@ class PdfResult:
     pdf_name : str | None
         The PDF name in `<project>/pdfs/` of a duplicate, attached or created PDF; None otherwise.
     reason : str
-        Why the PDF stays where it is; empty otherwise.
+        Why the PDF stays where it is, or for a `created` work why it has no publication data (a failed lookup); empty
+        otherwise.
 
     """
 
@@ -267,11 +272,11 @@ def _import(filing: _Filing, client: http.JsonClient, path: Path, source: str) -
         return _left(result, "unidentified", str(error))
     if found is None:
         return _left(result, "unidentified", f"{why} ({doi})" if doi else why)
-    return _place(filing, result, found, {value for value in (doi, found.doi) if value}, head, data)
+    return _place(filing, client, result, found, {value for value in (doi, found.doi) if value}, head, data)
 
 
-def _place(  # noqa: PLR0913 - the project, the PDF's result, its found work and DOIs, its first pages and bytes
-    filing: _Filing, result: PdfResult, found: openalex.SourceWork, dois: set[str], head: Sequence[str], data: bytes
+def _place(  # noqa: PLR0913 - the project, the client, the PDF's result, its found work and DOIs, its first pages and bytes
+    filing: _Filing, client: http.JsonClient, result: PdfResult, found: openalex.SourceWork, dois: set[str], head: Sequence[str], data: bytes
 ) -> PdfResult:
     """Attach an identified PDF to the one work that holds its OpenAlex id or a DOI, else file it as a new work, guarded by its title."""
     holders = [
@@ -291,7 +296,9 @@ def _place(  # noqa: PLR0913 - the project, the PDF's result, its found work and
     metadata = identify.identified_metadata(found)
     if problem := title_problem(metadata["title"], head):
         return _left(result, "mismatch", f"identified as {found.id or found.doi}, but its {problem}")
-    return filing.create(result, metadata, data)
+    metadata["publication"], warning = publication.enrich(client, found)
+    created = filing.create(result, metadata, data)
+    return dataclasses.replace(created, reason=warning) if warning and created.outcome == "created" else created
 
 
 def _commands(project: Path, cache: Path, results: Sequence[PdfResult]) -> tuple[str, ...]:

@@ -3,6 +3,9 @@
 Responsibilities:
   - Check the headings, the counts, a drawn statement with its quote and page, and the record list of the report of the
     two-work project of test_outputs_xlsx, in English and in German, and that the same input and stamp give the same text
+  - Check the BibTeX section (the mark in both languages, works without publication data, a `@misc` fallback with its
+    intended type and missing fields and one with its unsupported type, works from OpenAlex alone) before the record
+    section, which stays last
   - Check that the report shows every count `status` prints (works without PDF, candidates and those a work holds, PDFs
     waiting in `inbox/` and `fetched/`), that a stored slide text is an open item and can be drawn like every statement,
     and that the draw takes every quoted statement under its own slot (an implementation's transfer)
@@ -22,6 +25,8 @@ import pytest
 from test_outputs_status import _add_candidates_and_inbox
 from test_outputs_xlsx import ALPHA, BETA, SOURCE, UNVERIFIED, _edit_work, _write_project
 
+from llm_literature_mapping.outputs import outputs_bib as bib
+from llm_literature_mapping.outputs import outputs_checks as checks
 from llm_literature_mapping.outputs import outputs_report as report
 from llm_literature_mapping.project import project_store as store
 
@@ -29,7 +34,9 @@ FIRST, SECOND = "2026-12-19_1405", "2026-12-19_1406"
 
 
 def _render(folder: Path, stamp: str) -> str:
-    return report.render_report(folder, store.load_project(folder), stamp)
+    loaded = store.load_project(folder)
+    diagnostics = bib.render(checks.shown_project(loaded).works, loaded.settings.language)[1]
+    return report.render_report(folder, loaded, stamp, bib=diagnostics)
 
 
 def _keep(folder: Path, stamp: str) -> str:
@@ -92,6 +99,23 @@ def test_the_draw_takes_every_quoted_statement_under_its_own_slot(tmp_path: Path
     _edit_work(folder, ALPHA, lambda work: work["implementations"][1].update(transfer=transfer))  # I2, whose how has no quote
     text = _render(folder, FIRST)
     assert f". `{ALPHA}` · `implementations[I2].transfer` · unverified · page 7\n   - text: Transfers.\n   - quote: It transfers.\n" in text
+
+
+def test_the_bibtex_section_lists_the_works_without_data_on_the_fallback_and_from_openalex_alone(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    chapter = {"providers": ["openalex"], "type": "book-chapter", "container": "Book"}
+    _edit_work(folder, ALPHA, lambda work: work["metadata"].update(publication=chapter))
+    _edit_work(folder, BETA, lambda work: work["metadata"].update(publication={"providers": ["crossref"], "type": "dissertation"}))
+    text = _render(folder, FIRST)
+    section = (
+        "## BibTeX\n- publication data: from the database, not checked against the PDF\n- without publication data (0): none\n"
+        f"- @misc instead of the intended type (2): {ALPHA} (@incollection: author, publisher), {BETA} (dissertation)\n"
+        f"- from OpenAlex alone (1): {ALPHA}\n"
+    )
+    assert section in text
+    assert text.rpartition("\n## ")[2].startswith("Records\n")  # the record section stays last
+    german = _render(_write_project(tmp_path / "de", language="de"), FIRST)
+    assert "- Publikationsdaten: aus der Datenbank, nicht gegen das PDF geprüft\n- ohne Publikationsdaten (2): " in german
 
 
 def test_a_changed_work_is_listed_against_the_previous_report(tmp_path: Path) -> None:

@@ -7,7 +7,8 @@ Responsibilities:
     (`evidence.quotes.verify_quote`), `unverified` without a quote and `no_text` without a PDF or usable text
   - Resolve a `new` work with OpenAlex by id or DOI, Crossref as the DOI fallback (an arXiv id by its DataCite DOI),
     name it by `project_keys.assign_names` next to the project's keys, legacy ids and PDF names, and file its given PDF
-    under that name with its sha256
+    under that name with its sha256; a resolved new work gets its publication data (`sources_publication.enrich`), a
+    failed lookup only a warning
   - File a PDF given with an existing work without PDF under the import's attached name
     (`sources_import.attached_name`), with the same checks as a new work's PDF; a work with a PDF refuses one
   - Check the title of every given PDF on its first pages (`sources_import.title_problem`) and return a warning for
@@ -23,7 +24,8 @@ Design principles:
     first write; a refused call writes nothing
   - The record models are the one validator: an update file declares only what `store` turns into record data itself
     (targets, ids, locators, a given PDF), every other value reaches `schema.Work` as given
-  - No agent call and no retry: a quote's status is what the quote check gives; a failed request fails the call
+  - No agent call and no retry: a quote's status is what the quote check gives; a failed request fails the call, but
+    for the optional publication data of a new work
   - Never writes `checks`, `audit` or review files, and a locator status comes only from the quote check: the checks
     and alternatives of a replaced section go with it, since they bound its old values; all others stay as they are
   - A given section replaces the stored one whole; a section not given stays; `slide: null` removes the stored slide; a
@@ -63,6 +65,7 @@ from llm_literature_mapping.sources import sources_http as http
 from llm_literature_mapping.sources import sources_identify as identify
 from llm_literature_mapping.sources import sources_import as importer
 from llm_literature_mapping.sources import sources_openalex as openalex
+from llm_literature_mapping.sources import sources_publication as publication
 from llm_literature_mapping.sources import sources_typography as typography
 
 from . import project_candidates as candidates
@@ -180,7 +183,7 @@ class UpdateFile(_In):
 
 @dataclass(frozen=True, slots=True)
 class Stored:
-    """What a call stored: one line per work, the counts of the quote statuses, the exclusions and the title warnings of filed PDFs."""
+    """What a call stored: one line per work, the quote status counts, the exclusions and the warnings (failed publication lookups, PDF titles)."""
 
     lines: tuple[str, ...]
     statuses: Mapping[str, int]
@@ -506,6 +509,11 @@ def store_files(folder: Path, cache: Path, paths: Sequence[Path], *, env: Mappin
                     errors.append(f"{entry.where}: {key!r} is no work of the project")
         found = {index: _found(client, entry.given.new) for index, entry in enumerate(entries) if entry.given.new is not None}
         _plan_new(entries, project, folder, found, errors)
+        lookups: list[str] = []
+        for index, resolved in found.items():
+            if resolved is not None and (data := entries[index].data):
+                data["metadata"]["publication"], warning = publication.enrich(client, resolved)
+                lookups += [f"{data['key']}: {warning}"] if warning else []
         works, statuses, warnings = _plan_works(entries, project, folder, cache, errors)
         excluded = _exclusions(files, project, ledger, errors)
         try:
@@ -526,4 +534,4 @@ def store_files(folder: Path, cache: Path, paths: Sequence[Path], *, env: Mappin
         if excluded[1]:
             settings = project.settings.model_copy(update={"exclusions": [*project.settings.exclusions, *excluded[1]]})
             store.write_record(folder / "project.yaml", settings, temporary=slot)
-    return Stored(tuple(entry.line for entry in entries), dict(sorted(statuses.items())), (*excluded[0], *excluded[1]), tuple(warnings))
+    return Stored(tuple(entry.line for entry in entries), dict(sorted(statuses.items())), (*excluded[0], *excluded[1]), (*lookups, *warnings))

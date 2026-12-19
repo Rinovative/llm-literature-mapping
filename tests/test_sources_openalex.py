@@ -9,6 +9,9 @@ Responsibilities:
     answer that echoes it, also JSON-escaped or from the cache, is refused
   - Check that an OpenAlex work object becomes a `SourceWork` with short ids, a normalised DOI, authors and open access,
     and that a lookup by id answers that record, None for an id OpenAlex does not know
+  - Check the publication data of an OpenAlex work: venue, its kind (another source type none), volume, publisher and
+    pages as a range, a lone first page or none without a first page; a repository source with its venue and kind but
+    without publisher
 
 Design principles:
   - The fake transport answers from a dictionary by URL and records every URL it receives; sleep and clock are fakes too
@@ -189,6 +192,36 @@ def test_an_openalex_work_becomes_a_source_work(tmp_path: Path) -> None:
         open_access=openalex.schema.OpenAccess(is_oa=True, url="https://arxiv.org/pdf/1"),
         referenced_ids=("W12",),
     )
+
+
+@pytest.mark.parametrize(
+    ("source_type", "given", "kind", "pages"),
+    [("journal", ("12", "30"), "journal", "12-30"), ("conference", ("e7", None), "proceedings", "e7"), ("ebook platform", (None, "9"), None, None)],
+    ids=["journal-range", "conference-lone-page", "other-kind-no-first-page"],
+)
+def test_an_openalex_work_gives_its_publication_data_as_strings(
+    tmp_path: Path, source_type: str, given: tuple[str | None, str | None], kind: str | None, pages: str | None
+) -> None:
+    source = {"display_name": "Flow Letters", "type": source_type, "host_organization_name": "Fluid Press"}
+    answer = work_object(primary_location={"source": source}, biblio={"volume": "4", "issue": None, "first_page": given[0], "last_page": given[1]})
+    work = openalex.work_by_doi(client(tmp_path, FakeTransport({DOI_URL: [(200, answer)]})), "10.1000/alpha")
+    assert work is not None
+    assert (work.venue, work.venue_kind, work.volume, work.issue, work.pages, work.publisher) == (
+        "Flow Letters",
+        kind,
+        "4",
+        None,
+        pages,
+        "Fluid Press",
+    )
+
+
+def test_a_repository_source_keeps_its_container_and_kind_but_names_no_publisher(tmp_path: Path) -> None:
+    source = {"display_name": "arXiv (Cornell University)", "type": "repository", "host_organization_name": "Cornell University"}
+    answer = work_object(doi=None, primary_location={"source": source})
+    work = openalex.work_by_id(client(tmp_path, FakeTransport({"https://api.openalex.org/works/W11": [(200, answer)]})), "W11")
+    assert work is not None
+    assert (work.venue, work.venue_kind, work.publisher) == ("arXiv (Cornell University)", "repository", None)
 
 
 def test_a_lookup_by_id_answers_the_source_work_and_none_for_an_unknown_id(tmp_path: Path) -> None:

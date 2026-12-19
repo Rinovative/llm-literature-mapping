@@ -1,8 +1,8 @@
 """Build the parser tree of `llm-literature-mapping` and run the chosen subcommand.
 
 Responsibilities:
-  - Register `init`, `status`, `import`, `search`, `fetch`, `store`, `build` and `recover-texts` with the arguments
-    their command modules add
+  - Register `init`, `status`, `import`, `search`, `fetch`, `store`, `build`, `recover-texts`, `bib-refresh` and
+    `bib-subset` with the arguments their command modules add
   - Parse the arguments and return the exit status of the chosen subcommand's handler
 
 Design principles:
@@ -15,7 +15,7 @@ This module does NOT:
 import argparse
 from collections.abc import Sequence
 
-from . import cli_build, cli_fetch, cli_import, cli_init, cli_recover_texts, cli_search, cli_status, cli_store
+from . import cli_bib_refresh, cli_bib_subset, cli_build, cli_fetch, cli_import, cli_init, cli_recover_texts, cli_search, cli_status, cli_store
 
 PROGRAM = "llm-literature-mapping"
 
@@ -30,10 +30,12 @@ def build_parser() -> argparse.ArgumentParser:
     cli_search.add_arguments(commands.add_parser("search", help="search a project in OpenAlex and record the hits as candidates"))
     cli_fetch.add_arguments(commands.add_parser("fetch", help="fetch open-access PDFs of named candidates or works, or of every work without PDF"))
     cli_store.add_arguments(commands.add_parser("store", help="store the agent's findings (works, sections, exclusions) in a project"))
-    cli_build.add_arguments(commands.add_parser("build", help="build the literature-network page, the workbook and the deck into outputs/"))
+    cli_build.add_arguments(commands.add_parser("build", help="build the literature-network page, the workbook, the deck and the .bib into outputs/"))
     cli_recover_texts.add_arguments(
         commands.add_parser("recover-texts", help="recover the page texts of PDFs without a usable text layer by repair, else OCR")
     )
+    cli_bib_refresh.add_arguments(commands.add_parser("bib-refresh", help="refresh the publication data of every work from Crossref and OpenAlex"))
+    cli_bib_subset.add_arguments(commands.add_parser("bib-subset", help="cut a built .bib down to the entries a .aux, .tex or key list cites"))
     return parser
 
 

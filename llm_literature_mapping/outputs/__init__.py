@@ -2,8 +2,12 @@
 Rendered outputs of a literature project (docs/PLAN.md sections 4.6 and 4.11).
 
 Provides:
-- build: `build_outputs`, the page, the workbook and the deck of a project written as new dated files into its
-  `outputs/`, with the check report in `reports/`, under the project lock
+- bib: `render` and `select`, the `.bib` of a project's shown works with its diagnostics, and the verbatim selection of
+  its entries by key
+- bib_subset: `write_subset`, a built `.bib` cut down to the entries a paper cites, as a new dated file in `outputs/`
+- build: `build_outputs`, the page, the workbook, the deck and the `.bib` of a project written as new dated files into
+  its `outputs/`, with the check report in `reports/`, under the project lock
+- citations: `read_keys`, the keys a LaTeX `.aux` or `.tex` file or a key list cites
 - checks: `item_status` and `bibliography_found` with `STATUS_LABELS` and `BIBLIOGRAPHY_LABELS`, the one rule by which
   the outputs mark what the code could not confirm («ungeprüft», «fehlt») and a bibliography not found in OpenAlex or Crossref
 - graph_data: `project_graph` and `to_json`, the projection of a project onto the nodes, edges, relation records and
@@ -29,8 +33,11 @@ Provides:
 - xlsx: `build_xlsx`, the workbook of a project with its six views and unverified items marked (D2)
 """
 
+from . import outputs_bib as bib
+from . import outputs_bib_subset as bib_subset
 from . import outputs_build as build
 from . import outputs_checks as checks
+from . import outputs_citations as citations
 from . import outputs_graph_data as graph_data
 from . import outputs_graph_layout as graph_layout
 from . import outputs_graph_page as graph_page
@@ -48,8 +55,11 @@ from . import outputs_status as status
 from . import outputs_xlsx as xlsx
 
 __all__ = [
+    "bib",
+    "bib_subset",
     "build",
     "checks",
+    "citations",
     "graph_data",
     "graph_layout",
     "graph_page",

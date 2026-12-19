@@ -14,6 +14,8 @@ Provides:
   `load_texts`, `pdf_title_score`, `table`, `literal`)
 - importer: import of PDFs, each attached to the work its own DOI identifies or filed as a new work with the provider's
   metadata (`import_pdfs`)
+- publication: the publication data of a work from Crossref, supplemented or on a miss replaced by OpenAlex (`lookup`,
+  `enrich`)
 - search: OpenAlex search of a project as a tool, query pages or a snowball over the references and citations of given
   works, every hit recorded in the candidate ledger, and the builder of a candidate from an OpenAlex work object, which
   the fetch's lookup uses too (`run_queries`, `run_snowball`, `run_client`, `openalex_candidate`)
@@ -28,8 +30,9 @@ from . import sources_http as http
 from . import sources_identify as identify
 from . import sources_import as importer
 from . import sources_openalex as openalex
+from . import sources_publication as publication
 from . import sources_recall as recall
 from . import sources_search as search
 from . import sources_typography as typography
 
-__all__ = ["crossref", "fetch", "http", "identify", "importer", "openalex", "recall", "search", "typography"]
+__all__ = ["crossref", "fetch", "http", "identify", "importer", "openalex", "publication", "recall", "search", "typography"]

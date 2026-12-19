@@ -2,9 +2,11 @@
 
 Responsibilities:
   - Check each outcome of one import over the project's inbox (a subfolder and a non-PDF file included): a PDF of a
-    work without PDF is attached, a PDF of a new work is filed under names from its record, a PDF a work holds is a
-    duplicate, a PDF without an own DOI and one whose title does not match its identified work stay where they are with
-    the reason, and a PDF without a usable text layer is listed with the text recovery command
+    work without PDF is attached, a PDF of a new work is filed under names from its record with its publication data
+    (Crossref's; OpenAlex names no venue to agree on), or without it and the warning as its reported reason when the
+    lookup times out, a PDF a work holds is a duplicate, a PDF without an own DOI and one whose title does not match its
+    identified work stay where they are with the reason, and a PDF without a usable text layer is listed with the text
+    recovery command
   - Check the records, the copied PDFs, the PDF source list (its earlier rows kept) and the report of that import
 
 Design principles:
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_sources_identify import OPENALEX, SETTINGS, TAXONOMY, FakeApi, _pdf, _work, oa_work
+from test_sources_identify import CROSSREF, OPENALEX, SETTINGS, TAXONOMY, FakeApi, _pdf, _work, oa_work
 
 from llm_literature_mapping import common
 from llm_literature_mapping.project import project_schema as schema
@@ -54,6 +56,7 @@ ANSWERS = {
     f"{OPENALEX}/doi:10.1000/new": _answer(
         8, "Neural  Operators for <jats:italic>Fluid</jats:italic> Flow", 2023, ("Annabelle Lin", "Bonifacio Su", "Cyprian Wu"), "10.1000/new"
     ),
+    f"{CROSSREF}/10.1000/new": (200, {"message": {"DOI": "10.1000/new", "type": "journal-article", "container-title": ["J. Flow"], "volume": "5"}}),
 }
 
 
@@ -131,10 +134,29 @@ def test_a_pdf_of_a_new_work_is_filed_under_names_from_its_record(project: Path)
         "Lin, Su et al. (2023)",
     )
     assert (metadata.identified_from, metadata.pdf) == (schema.SourceRef(artifact="openalex", ref="W8"), schema.PdfFile(name=NEW_PDF, sha256=sha256))
+    assert metadata.publication == schema.Publication(providers=["crossref"], type="journal-article", container="J. Flow", volume="5")
+    assert result.reason == ""
     assert (project / "pdfs" / NEW_PDF).read_bytes() == (project / "inbox" / "new.pdf").read_bytes()
     rows = _rows(project)
     assert rows[:2] == [HEADER, f"{ALPHA}\t{ALPHA}.pdf\tlegacy/alpha.pdf\t{_sha(project, 'a_filed.pdf')}\n"]  # earlier rows kept
     assert f"{NEW_KEY}\t{NEW_PDF}\t{result.source}\t{sha256}\n" in rows
+
+
+def test_a_new_work_whose_publication_lookup_times_out_is_filed_without_it_and_the_warning_reported(project: Path) -> None:
+    api = FakeApi(ANSWERS)
+
+    def timing_out(url: str) -> tuple[int, bytes]:
+        if url == f"{CROSSREF}/10.1000/new":  # identification answers from OpenAlex; only the publication lookup asks Crossref
+            raise TimeoutError(url)
+        return api(url)
+
+    report = importer.import_pdfs(project, [project / "inbox" / "new.pdf"], project.parent / "cache", env={}, transport=timing_out)
+    (result,) = report.pdfs
+    assert (result.outcome, result.key, result.pdf_name) == ("created", NEW_KEY, NEW_PDF)
+    assert store.load_project(project).works[NEW_KEY].metadata.publication is None
+    assert result.reason.startswith("no publication data, the lookup failed: ")
+    assert "TimeoutError" in result.reason
+    assert result.reason in report.path.read_text(encoding="utf-8")
 
 
 def test_a_pdf_a_work_holds_is_a_duplicate_and_nothing_is_written_for_it(project: Path) -> None:

@@ -9,8 +9,10 @@ Command modules:
 - cli_search: `search`, a query run or a snowball over the references and citations of given works in OpenAlex
 - cli_fetch: `fetch`, the open-access PDFs of named candidates or works, or of every work without PDF
 - cli_store: `store`, the operating agent's findings validated and written into a project
-- cli_build: `build`, the literature-network page, the workbook and the deck as new dated files in `outputs/`
+- cli_build: `build`, the literature-network page, the workbook, the deck and the `.bib` as new dated files in `outputs/`
 - cli_recover_texts: `recover-texts`, the OCR of PDFs without a usable text layer
+- cli_bib_refresh: `bib-refresh`, the publication data of every work refreshed from Crossref and OpenAlex
+- cli_bib_subset: `bib-subset`, a built `.bib` cut down to the entries a paper cites, as a new dated file in `outputs/`
 """
 
 from collections.abc import Sequence

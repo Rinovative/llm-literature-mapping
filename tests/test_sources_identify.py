@@ -9,8 +9,8 @@ Responsibilities:
     with text is rejected, one unknown to OpenAlex and Crossref is unknown, an answer whose own DOI OpenAlex resolves to
     no work and a Crossref answer for another DOI are refused, and a DOI holding an e-mail address is never requested;
     the work found is the provider's answer as given, its year included: OpenAlex's without a Crossref request,
-    Crossref's where OpenAlex does not know the DOI, and for an answer under another DOI that OpenAlex confirms (an
-    alias) the answer of that DOI
+    Crossref's where OpenAlex does not know the DOI (its publication data as given), and for an answer under another
+    DOI that OpenAlex confirms (an alias) the answer of that DOI
   - Check the metadata of a first identification (`identified_metadata`): title and author names cleaned, an empty or
     blank source value left out, a blank open-access URL as None, and the source in `identified_from`
   - Check that a cache folder inside a project is refused before its `pages/` is created, and the code span of `literal`
@@ -221,6 +221,7 @@ def test_the_pdf_doi_identifies_the_work_as_the_provider_gives_it(cache: Path) -
 
 def test_a_pdf_doi_openalex_does_not_know_identifies_the_work_as_crossref_gives_it(cache: Path) -> None:
     message = {"DOI": "10.1000/BETA", "title": ["Beta Method"], "author": [{"given": "Cy", "family": "Brown"}], "issued": {"date-parts": [[2022, 5]]}}
+    message |= {"type": "journal-article", "container-title": ["J. Beta"], "volume": "3", "page": "1-9", "article-number": "42", "publisher": "ACM"}
     api = FakeApi({f"{CROSSREF}/10.1000/beta": (200, {"message": message})})  # OpenAlex answers 404
     doi, found, reason = identify.identify_by_pdf_doi(identify.cache_client(cache, {}, api), [BETA_PAGE])
     given = openalex.SourceWork(
@@ -233,6 +234,12 @@ def test_a_pdf_doi_openalex_does_not_know_identifies_the_work_as_crossref_gives_
         publication_date="2022-05",
         open_access=None,
         referenced_ids=(),
+        venue="J. Beta",
+        type="journal-article",
+        volume="3",
+        pages="1-9",
+        article_number="42",
+        publisher="ACM",
     )
     assert (doi, found, reason) == ("10.1000/beta", given, "")
 

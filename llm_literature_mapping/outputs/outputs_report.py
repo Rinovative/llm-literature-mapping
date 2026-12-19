@@ -4,8 +4,11 @@ Responsibilities:
   - Render `reports/build-<stamp>.md` of a loaded project in its language (`render_report`): every count `status`
     prints, from its own calculation on the caller's load (`outputs_status.project_status`); the shown works with an
     «unverified» or «missing» item, a stored slide text included (`outputs_checks.slide_statements`), and those whose
-    bibliography was not found; 10 statements drawn with a quote for the owner to check against the PDF; and the works
-    new or changed since the previous report
+    bibliography was not found; 10 statements drawn with a quote for the owner to check against the PDF; the `.bib`
+    section (its values from the database, not checked against the PDF, and the build's `outputs_bib.BibDiagnostics`,
+    the works without publication data, the `@misc` fallbacks with intended type and missing fields or with the
+    unsupported publication type and the works from OpenAlex alone); and the works new or changed since the previous
+    report
   - Name the report (`report_name`) and read the previous one, the newest earlier `build-*.md` of the folder
 
 Design principles:
@@ -40,6 +43,7 @@ from llm_literature_mapping.project import project_checks
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
+from . import outputs_bib as bib_module
 from . import outputs_checks as checks
 from . import outputs_graph_data as graph_data
 from . import outputs_status as status
@@ -71,6 +75,10 @@ _WORDS: Mapping[str, tuple[str, str]] = MappingProxyType(  # key: (German, Engli
         "page": ("Seite", "page"),
         "text": ("Text", "text"),
         "quote": ("Zitat", "quote"),
+        "bib_values": ("Publikationsdaten", "publication data"),
+        "no_publication": ("ohne Publikationsdaten", "without publication data"),
+        "fallback": ("@misc statt des vorgesehenen Typs", "@misc instead of the intended type"),
+        "openalex_only": ("nur aus OpenAlex", "from OpenAlex alone"),
         "changes": ("Seit dem letzten Bericht neue oder geänderte Werke", "Works new or changed since the previous report"),
         "all_new": (
             "Kein früherer Bericht gefunden oder lesbar: alle Werke gelten als neu.",
@@ -126,7 +134,7 @@ def _keys(keys: list[str], none: str) -> str:
     return ", ".join(keys) or none
 
 
-def render_report(folder: Path, loaded: store.Project, stamp: str) -> str:
+def render_report(folder: Path, loaded: store.Project, stamp: str, *, bib: bib_module.BibDiagnostics) -> str:
     """Return the check report of the loaded project `folder` holds, for the build with this stamp.
 
     Parameters
@@ -137,6 +145,8 @@ def render_report(folder: Path, loaded: store.Project, stamp: str) -> str:
         The project as `store.load_project(folder)` returned it, also the load of the counts.
     stamp : str
         The build stamp (`<YYYY-MM-DD_HHMM>`), which names the report and seeds the draw.
+    bib : bib_module.BibDiagnostics
+        The diagnostics of the build's `.bib`, rendered from the same load.
 
     Returns
     -------
@@ -185,6 +195,10 @@ def render_report(folder: Path, loaded: store.Project, stamp: str) -> str:
             f"   - {words['text']}: {_flat(said)}",
             f"   - {words['quote']}: {_flat(locator.quote)}",
         ]
+    lines += ["", "## BibTeX", f"- {words['bib_values']}: {bib_module.MARK[language]}"]
+    fallbacks = [f"{key} (@{kind}: {', '.join(missing)})" if missing else f"{key} ({kind})" for key, kind, missing in bib.fallbacks]
+    for word, keys in (("no_publication", list(bib.without_publication)), ("fallback", fallbacks), ("openalex_only", list(bib.openalex_only))):
+        lines.append(f"- {words[word]} ({len(keys)}): {_keys(keys, words['none'])}")
     records = {key: _hash(loaded.works[key]) for key in works}
     previous = _previous(folder, report_name(stamp))
     lines += ["", f"## {words['changes']}"]

@@ -8,6 +8,8 @@ Design principles:
   - Ids are kept in their short form (`W` and digits); a work id of another form is refused, a reference of another
     form skipped
   - A field the answer lacks or holds in another type is empty, never guessed
+  - A repository source (arXiv, an institutional repository) keeps its container and kind but names no publisher: its
+    host organisation runs the repository and publishes nothing
   - A lookup by DOI may answer with another DOI of the same work, because OpenAlex merges a preprint with its published
     version; that DOI is kept as answered, an alias of the queried one
   - A lookup by DOI or id is free
@@ -18,7 +20,8 @@ This module does NOT:
 Notes:
   Answer fields read (OpenAlex work object):
     `id`, `doi`, `title` (else `display_name`), `publication_year`, `publication_date`, `authorships[].author.display_name`,
-    `open_access.is_oa`, `open_access.oa_url`, `referenced_works`, `type`, `primary_location.source.display_name` and
+    `open_access.is_oa`, `open_access.oa_url`, `referenced_works`, `type`,
+    `primary_location.source.display_name|type|host_organization_name`, `biblio.volume|issue|first_page|last_page` and
     `locations[].landing_page_url|pdf_url`.
 
 """
@@ -34,6 +37,8 @@ from . import sources_http as http
 
 HOST = "api.openalex.org"
 _ID_PREFIX = "https://openalex.org/"
+# the source types of OpenAlex that name a container kind (`schema.Publication.container_kind`); any other names none
+_VENUE_KINDS = {"journal": "journal", "conference": "proceedings", "book series": "book", "repository": "repository"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +63,11 @@ class SourceWork:
         The journal or proceedings of the primary location and the work type, as the source names them.
     locations : tuple[str, ...]
         The landing-page and PDF URLs of every location, in source order (a repository copy among them).
+    venue_kind : str | None
+        The kind of the venue (`schema.Publication.container_kind`); OpenAlex only.
+    volume, issue, pages, article_number, publisher : str | None
+        The publication data as the source gives it: `pages` a range `first-last` or a lone page; `article_number`
+        Crossref only; `publisher` none for an OpenAlex repository (module Design principles).
 
     """
 
@@ -73,6 +83,12 @@ class SourceWork:
     venue: str | None = None
     type: str | None = None
     locations: tuple[str, ...] = ()
+    venue_kind: str | None = None
+    volume: str | None = None
+    issue: str | None = None
+    pages: str | None = None
+    article_number: str | None = None
+    publisher: str | None = None
 
 
 def short_id(value: object) -> str | None:
@@ -84,6 +100,11 @@ def short_id(value: object) -> str | None:
 def _text(value: object) -> str | None:
     """Return a string value, None for anything else."""
     return value if isinstance(value, str) else None
+
+
+def _pages(first: str | None, last: str | None) -> str | None:
+    """Return `first-last`, a lone first page when the last is missing or the same, None without a first page."""
+    return first if first is None or last is None or last == first else f"{first}-{last}"
 
 
 def _work(data: Mapping[str, Any]) -> SourceWork:
@@ -99,6 +120,8 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
     year = data.get("publication_year")
     primary, locations = data.get("primary_location"), data.get("locations")
     venue = primary.get("source") if isinstance(primary, dict) else None
+    venue = venue if isinstance(venue, dict) else {}
+    biblio = given if isinstance(given := data.get("biblio"), dict) else {}
     return SourceWork(
         source="openalex",
         id=work_id,
@@ -113,7 +136,7 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
         publication_date=_text(data.get("publication_date")),
         open_access=schema.OpenAccess(is_oa=is_oa, url=_text(access.get("oa_url"))) if isinstance(is_oa, bool) and isinstance(access, dict) else None,
         referenced_ids=tuple(short for reference in (references if isinstance(references, list) else []) if (short := short_id(reference))),
-        venue=_text(venue.get("display_name")) if isinstance(venue, dict) else None,
+        venue=_text(venue.get("display_name")),
         type=_text(data.get("type")),
         locations=tuple(
             url
@@ -122,6 +145,11 @@ def _work(data: Mapping[str, Any]) -> SourceWork:
             for url in (_text(location.get("landing_page_url")), _text(location.get("pdf_url")))
             if url
         ),
+        venue_kind=_VENUE_KINDS.get(_text(venue.get("type")) or ""),
+        volume=_text(biblio.get("volume")),
+        issue=_text(biblio.get("issue")),
+        pages=_pages(_text(biblio.get("first_page")), _text(biblio.get("last_page"))),
+        publisher=None if venue.get("type") == "repository" else _text(venue.get("host_organization_name")),
     )
 
 

@@ -13,6 +13,8 @@ Responsibilities:
   - Hold a work's checked title-page bibliography (structured author names, the PDF version, the title, byline and year
     locators) and refuse authors and a citation label that differ from it (`project_keys.citation_label`), a missing
     PDF and a locator that cites anything but the declared PDF
+  - Hold a work's publication data from Crossref and OpenAlex (`Publication`: one merged set of string values, the
+    providers that supplied them), optional so a record without it loads and dumps unchanged
   - Hold the review's records of a work or resource: one check per item path (who checked it and the digest binding the
     item and the PDF text, or for a bibliographic field verified by agent the PDF's page images, `ImageBinding`) and
     the append-only audit of what a correction replaced
@@ -598,6 +600,36 @@ class OpenAccess(_Record):
     url: str | None = None
 
 
+class Publication(_Record):
+    """The publication data of a work as the databases give it, not checked against the PDF (`sources_publication`).
+
+    `providers` names the providers that supplied at least one value: `["crossref"]` (Crossref alone),
+    `["crossref", "openalex"]` (OpenAlex filled fields Crossref left empty) or `["openalex"]` (OpenAlex alone). `type`
+    is the work type in the vocabulary of the first provider (Crossref `journal-article`, `proceedings-article`,
+    `book-chapter`, ...; OpenAlex `article`, `book-chapter`, ...). `container` is the journal, proceedings or book title
+    and `container_kind` its kind as OpenAlex reports it. Numbering is kept as given, as strings: `pages` is a range
+    `first-last` or a lone page.
+    """
+
+    providers: list[Literal["crossref", "openalex"]]
+    type: NonBlank | None = None
+    container: NonBlank | None = None
+    container_kind: Literal["journal", "proceedings", "book", "repository"] | None = None
+    volume: NonBlank | None = None
+    issue: NonBlank | None = None
+    pages: NonBlank | None = None
+    article_number: NonBlank | None = None
+    publisher: NonBlank | None = None
+
+    @field_validator("providers")
+    @classmethod
+    def _check_providers(cls, value: list[str]) -> list[str]:
+        if value not in (["crossref"], ["openalex"], ["crossref", "openalex"]):
+            msg = "providers is ['crossref'], ['openalex'] or ['crossref', 'openalex']"
+            raise ValueError(msg)
+        return value
+
+
 class AuthorName(_Record):
     """An author's name split into family and given parts (after `typography.clean_name`); the family forms the citation label."""
 
@@ -718,7 +750,8 @@ class Metadata(_Record):
     a work not identified yet with a filed PDF (cleared by its identification), `looked_up` the refs of the completed
     lookups those inputs held, which their identification keeps so a lookup's proposal stays consumed, and `identity`
     the PDF evidence of an identification by an accepted identity proposal; each is left out of the file when None. A
-    work identified from its PDF alone names the PDF in `identified_from` (artifact `pdf`).
+    work identified from its PDF alone names the PDF in `identified_from` (artifact `pdf`). `publication` holds the
+    publication data from the databases (`Publication`), left out of the file when None: not looked up or nothing found.
     """
 
     title: str
@@ -733,6 +766,7 @@ class Metadata(_Record):
     pdf: PdfFile | None = None
     identified_from: SourceRef | None = None
     bibliography: BibliographicEvidence | None = None
+    publication: Publication | None = Field(default=None, exclude_if=_unset)
     identification: Identification | None = Field(default=None, exclude_if=_unset)
     looked_up: list[Sha256] | None = Field(default=None, exclude_if=_unset)
     identity: IdentityEvidence | None = Field(default=None, exclude_if=_unset)
