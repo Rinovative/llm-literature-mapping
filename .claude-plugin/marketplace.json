@@ -1,0 +1,12 @@
+{
+  "name": "llm-literature-mapping",
+  "description": "Agent-operated literature mapping with the llm-literature-mapping toolbox.",
+  "owner": { "name": "Rino M. Albertin" },
+  "plugins": [
+    {
+      "name": "literature-mapping",
+      "source": "./plugins/literature-mapping",
+      "description": "Agent-operated literature mapping with the llm-literature-mapping toolbox."
+    }
+  ]
+}

@@ -21,38 +21,53 @@ with page, place and a supporting quote for every statement. The tool takes over
 
 Agents carry the quality in one pass per work. The code checks only what it can check cheaply and unambiguously: a quote stands verbatim in the PDF text (and the page where it stands is recorded), a PDF's title stands on its first pages (`import` and `fetch` leave a PDF with another title unfiled; `store` files it and prints a warning, since it trusts the agent). What it cannot confirm is marked «ungeprüft» (unverified) in all three outputs (REFERENCE.md section 7). The outputs are a first overview, not a citation basis: before works go into a paper, they are checked with external tools and by hand.
 
-The user decides order and scope in the chat; the tool is a toolbox, and no command enforces an order. The agent tells the user which tool step it uses and why, and how it splits the work across agents. The terms, the binding requirements (D1–D11) and the contracts of the project folders, commands, data model, outputs, map layout and recall test are in [REFERENCE.md](.claude/skills/literature-mapping/REFERENCE.md), beside the skill.
+The user decides order and scope in the chat; the tool is a toolbox, and no command enforces an order. The agent tells the user which tool step it uses and why, and how it splits the work across agents. The terms, the binding requirements (D1–D11) and the contracts of the project folders, commands, data model, outputs, map layout and recall test are in [REFERENCE.md](plugins/literature-mapping/skills/literature-mapping/REFERENCE.md), beside the skill.
 
 **Status:** built and in use on the two reference projects. Built: the commands below; the data model, work keys, the new-project template and the `store` update (`llm_literature_mapping/project/`); quote verification against PDF text (`llm_literature_mapping/evidence/`); the deterministic map layout (`llm_literature_mapping/layout/`); the one output template for network page, workbook and deck with the «ungeprüft» marking, the project status, the `.bib` of every build with its cut to a paper's citations, and the optional architecture tab of the page (`llm_literature_mapping/outputs/`, `llm_literature_mapping/project/project_architecture.py`); the migration of a legacy project into the data model with a contradiction report (`llm_literature_mapping/migration/`) and its one-time re-key; and the revision of a legacy literature-network page with its browser steps (`llm_literature_mapping/outputs/`, `scripts/migration/`).
 
-## ⚙️ Setup
+## ⚙️ Use
 
-The tool is one installation, separate from the literature projects it works on: each project is a folder of its own, which every command that works on a project takes as `--project`; `recover-texts` takes a page-text cache and PDFs instead (REFERENCE.md sections 3 and 4). Install the command `llm-literature-mapping` with Python 3.12 and uv from a checkout:
+The tool is one installation, separate from the literature projects it works on: each project is a folder of its own, which every command that works on a project takes as `--project`; `recover-texts` takes a page-text cache and PDFs instead (REFERENCE.md sections 3 and 4). You work with it through Claude Code and the plugin of this repository, which brings the skill with everything the agent needs.
+
+**What you need:** Linux or WSL, [Claude Code](https://claude.com/claude-code), access to this repository while it is private (the commands below use your GitHub credentials) and, optionally, a free OpenAlex API key.
+
+**Installation**, once, in the workspace folder where you start every literature session:
 
 ```bash
-uv tool install .
-llm-literature-mapping --help
+mkdir ~/literatur && cd ~/literatur
+claude plugin marketplace add Rinovative/llm-literature-mapping --scope project && claude plugin install literature-mapping --scope project
 ```
 
-If the shell does not find the command, run `uv tool update-shell` once and open a new shell.
+Then start `claude` in that folder. On first use the agent checks `llm-literature-mapping --version` and, after your yes, installs the command from the matching release tag with uv (uv fetches Python 3.12 itself). To have the plugin in every folder, use `--scope user` instead of `--scope project`. On ICE the agent follows the site rules of the skill, `sites/ice.md`.
 
-An agent uses the tool through its subcommands, following `AGENTS.md` and the skill `.claude/skills/literature-mapping/SKILL.md`. The OpenAlex key (`OPENALEX_API_KEY`) comes from the environment or from `--env-file`.
+**The workspace** is the folder you start in:
+
+```text
+~/literatur/
+├── .cache/            # one cache for all projects: API answers and page texts, outside every project; the agent creates it
+├── .secrets/api.env   # optional: OPENALEX_API_KEY=<your key>, never printed or copied by the agent
+└── <project>/         # one folder per literature project, created by init (layout below)
+```
+
+A free OpenAlex key is recommended: without one OpenAlex serves only the first page of each query or citation list, so the agent sets `pages_per_query` and `citation_pages_per_parent` to 1 in the project's `project.yaml`.
+
+**Updates:** a new version of the tool is a new release tag `v<version>`; a release is available once its plugin files are on the repository's default branch, since the marketplace is added without a ref. `claude plugin update literature-mapping` brings the skill of the newest release; the skill names the version it belongs to, and when the installed command reports another one the agent offers to install the matching one.
 
 ### Working with the agent
 
-You do not run the commands yourself. Open an agent session in the checkout (Claude Code finds the skill in `.claude/skills/`; ask the agent to read `AGENTS.md` and the skill first, as in the example below) and describe the project: its topic and language, the folder it goes into, and what you already have, an idea, an earlier conversation, a list of works or PDFs. The agent creates the project with `init`, talks the scope through with you in rounds, searches and files works, and builds the outputs; it names each tool step it uses and asks you at every open choice with a recommendation. A first message could read (the parts in angle brackets are yours to fill in):
+You do not run the commands yourself. Open a session in the workspace and describe the project: its topic and language, and what you already have, an idea, an earlier conversation, a list of works or PDFs. The agent creates the project folder with `init`, talks the scope through with you in rounds, searches and files works, and builds the outputs; it names each tool step it uses and asks you at every open choice with a recommendation. A first message could read (the parts in angle brackets are yours to fill in):
 
 ```text
-Start a new literature project on <topic>, in German, in the folder <projects>/<name>/.
-Read AGENTS.md and the skill first and work as «Starting a project» says.
+Start a new literature project on <topic>, in German.
 Continue from our earlier conversation in <conversation>.jsonl.
 ```
 
-The outputs land in the project's `outputs/` and the check report of each build in `reports/`; `status` shows what is still open. On ICE, the agent reads `ice/AGENTS.md` first, which says where each command runs.
+The outputs land in the project's `outputs/` and the check report of each build in `reports/`; `status` shows what is still open.
 
 | Command | Step |
 | --- | --- |
 | `init` | `--project P --title T --language de\|en`: a new project folder from the one template (`project.yaml` with all three outputs and search allowed, empty taxonomy files, the empty working folders) |
+| `install-vocabulary` | `--project P --vocabulary FILE`: installs an approved area and method list (`areas:` and `methods:`, each a list of `{name, description}`) into the project's `taxonomy/`, under the project lock; an entry the file no longer names stays retired; `store` needs the lists before it accepts a new area or method |
 | `status` | `--project P`: checks a project (an invalid one is reported with every error, exit 1) and prints what is filled and what is still open: works with and without PDF, excluded works, resources, evidence items by status, and the counts of works whose bibliography was not found, of stored classifications the project would refuse and of core works without slide texts (each with its keys), of candidates and of PDFs waiting in `inbox/` and `fetched/` (counts only); read only |
 | `import` | PDFs from the inbox, `fetched/` or given paths: attached to the work their own DOI identifies, filed as a new work, or left with the reason in `reports/import.md` |
 | `search` | OpenAlex: `--query TEXT` pages or `--snowball [ID ...]` over references and citations; hits go to the candidate list `candidates/`, a report to `reports/` |
@@ -63,11 +78,7 @@ The outputs land in the project's `outputs/` and the check report of each build 
 | `bib-refresh` | `--project P --cache C [--env-file F]`: refreshes the publication data (container, volume, issue, pages, article number, publisher) of every work from Crossref and OpenAlex by its stored DOI or OpenAlex id, under the project lock |
 | `bib-subset` | `--project P FULL.bib PAPER.aux\|PAPER.tex\|KEYS.txt`: the entries of a built `.bib` that a paper cites (BibTeX or biblatex `.aux`, the `\cite` family of a `.tex` with its `\input` and `\include` files, or a list of keys), copied verbatim into the new file `outputs/<full-stem>-<input-stem>-cited_<YYYY-MM-DD_HHMM>.bib`; unknown keys are listed on stderr (exit 1, the known ones written), a wildcard (`\nocite{*}`) is refused |
 
-There is no separate project check: `status` reports an invalid project first. The repository utilities in `scripts/` are not part of the installed command: `scripts/install_vocabulary.py` installs an approved area and method list into a project, `scripts/recall_test.py` runs the recall test (REFERENCE.md section 9) and `scripts/migration/` holds the utilities of the legacy cutover of projects A and B. Run them from the checkout in its locked environment and read their options with `--help`:
-
-```bash
-uv run --locked python scripts/install_vocabulary.py --help
-```
+There is no separate project check: `status` reports an invalid project first. `llm-literature-mapping --version` prints the installed version.
 
 The `store` file format (works by `key` or `new`, sections, statements with quotes, slide texts, exclusions) is in REFERENCE.md section 5; the skill has an example.
 
@@ -91,9 +102,28 @@ A literature project is a folder, created by `init`:
 
 The tool runs on Linux, and on Windows through WSL with the project folders inside the WSL file system (not tested there); macOS is not supported yet. The project lock needs a local Linux file system (the allowlist `LOCAL_TYPES` in `llm_literature_mapping/common/common_locks.py`): a writer on another node of a network file system is not excluded, and a project folder on a Windows drive under `/mnt/` is refused.
 
+## 🛠️ Develop
+
+**Checkout.** To work on the code, install the command from a checkout with Python 3.12 and uv, and read `AGENTS.md`, which holds the boundaries and invariants for agents working on the code:
+
+```bash
+uv tool install .
+llm-literature-mapping --help
+```
+
+If the shell does not find the command, run `uv tool update-shell` once and open a new shell.
+
+**Releases.** A release is a Git tag `v<version>` whose version equals `version` in `pyproject.toml` and in `plugins/literature-mapping/.claude-plugin/plugin.json`; the skill names the same version, and the agent installs the command from that tag. `tests/test_cli_release.py` checks that they agree. Release steps, in this order: set the same version in `pyproject.toml`, `plugin.json`, the skill's version sentence and the two install commands (`SKILL.md`, `sites/ice.md`); bring that commit to the default branch; tag it `v<version>`; push the branch and the tag in one atomic push (`git push --atomic origin <default branch> v<version>`), so the skill never names a missing tag.
+
+**Repository utilities.** The scripts in `scripts/` are not part of the installed command: `scripts/recall_test.py` runs the recall test (REFERENCE.md section 9) and `scripts/migration/` holds the utilities of the legacy cutover of projects A and B. Run them from the checkout in its locked environment and read their options with `--help`:
+
+```bash
+uv run --locked python scripts/recall_test.py --help
+```
+
 ### ICE
 
-On the OST ICE cluster the checkout `repo/` has the sibling folders `../storage` for durable files (PDFs, handed-over packages, literature projects, built outputs) and `../runtime` for the Python environment, caches, logs and API keys; `ice/AGENTS.md` holds the site rules for agents.
+The rules for users of the installed command (which commands run on the login node and why, how the OCR and the installation run in Slurm) are in `plugins/literature-mapping/skills/literature-mapping/sites/ice.md`, the one place for them. For development, the checkout `repo/` has the sibling folders `../storage` for durable files (PDFs, handed-over packages, literature projects, built outputs) and `../runtime` for the Python environment, caches, logs and API keys; `ice/AGENTS.md` holds the developers' site rules.
 
 The Python 3.12 environment `../runtime/venvs/native` is built from `pyproject.toml` and `uv.lock` with the command below. It requires the sibling folder `../runtime` to exist already and uv 0.11.7, either as `../runtime/bin/uv` or as the ICE installation `/zfspool/software/uv/uv`, which the script copies there on first use. It runs only inside a Slurm job on a compute node, from a batch script or as an srun step (2 CPUs and 4 GB suffice); the script refuses to run outside a Slurm job and in an `salloc` shell on the login node.
 
@@ -101,9 +131,9 @@ The Python 3.12 environment `../runtime/venvs/native` is built from `pyproject.t
 ice/provision_native.sh
 ```
 
-After a change of the dependencies in `pyproject.toml`, add `--lock` to re-resolve `uv.lock` first. On ICE the repository utilities run with this environment's interpreter instead of `uv run`, for example `../runtime/venvs/native/bin/python scripts/install_vocabulary.py --help`.
+After a change of the dependencies in `pyproject.toml`, add `--lock` to re-resolve `uv.lock` first. On ICE the repository utilities run with this environment's interpreter instead of `uv run`, for example `../runtime/venvs/native/bin/python scripts/recall_test.py --help`.
 
-The project commands `init`, `import`, `search`, `fetch`, `store`, `build`, `bib-refresh` and `bib-subset` run on the login node, never through Slurm, and so does the read-only `status`: `import`, `search`, `fetch`, `store` and `bib-refresh` call the scholarly APIs or download open-access PDFs, and every command that writes into an existing project holds the project lock, which does not exclude a writer on a compute node, since compute nodes see the project over NFS. The vocabulary installation and the re-key (which locks the project it copies) take the same lock and run on the login node too; page-text caches lie outside every project folder. The OCR and the test suites run only in Slurm; the OCR through `python ice/recover_texts.py --cache <page-text folder> <PDF> ...` in a job step, which refuses elsewhere.
+Which project commands run on the login node and why is in `sites/ice.md`; the re-key of a migrated project takes the same project lock and runs on the login node too. The OCR and the test suites run only in Slurm; from a checkout the OCR runs through `python ice/recover_texts.py --cache <page-text folder> <PDF> ...` in a job step, which refuses elsewhere.
 
 The browser steps use playwright 1.49.1 (development dependency) with its Chromium build. Install it once inside a Slurm job with `PLAYWRIGHT_BROWSERS_PATH` pointing to `../runtime/playwright` (as an absolute path) and `../runtime/venvs/native/bin/python -m playwright install chromium`, and set the same variable in every job that runs a browser step or the browser tests. Without the variable, playwright uses its default browser folder.
 
@@ -112,12 +142,17 @@ The browser steps use playwright 1.49.1 (development dependency) with its Chromi
 ```text
 .
 ├── .github/workflows/quality.yml   # CI: refuses PDF, xlsx, pptx, env and secrets paths in the history; lint, format, type checks, tests
-├── .claude/skills/literature-mapping/
-│   ├── SKILL.md                    # the agent's guide to the toolbox
-│   └── REFERENCE.md                # terms, binding requirements D1–D11, contracts of folders, commands, data model, outputs, layout, recall test, legacy cutover
-├── AGENTS.md                       # project boundaries, authority and invariants for agents
+├── .claude-plugin/
+│   └── marketplace.json            # the plugin marketplace of this repository
+├── plugins/literature-mapping/     # the Claude Code plugin: the skill with everything the agent needs
+│   ├── .claude-plugin/plugin.json  # plugin manifest (name, version)
+│   └── skills/literature-mapping/
+│       ├── SKILL.md                # the agent's guide to the toolbox
+│       ├── REFERENCE.md            # terms, binding requirements D1–D11, contracts of folders, commands, data model, outputs, layout, recall test, legacy cutover
+│       └── sites/ice.md            # where the commands run on the OST ICE cluster
+├── AGENTS.md                       # project boundaries, authority and invariants for agents working on the code
 ├── ice/                            # ICE deployment: site rules, provisioning, Slurm-guarded OCR launcher
-│   ├── AGENTS.md                   # login-node and Slurm placement, environment, caches and secrets on ICE
+│   ├── AGENTS.md                   # developers' ICE notes: folders, environment, browser steps, caches and secrets
 │   ├── provision_native.sh         # builds the locked environment inside Slurm
 │   └── recover_texts.py            # runs `recover-texts` only inside a Slurm job step
 ├── llm_literature_mapping/         # importable package
@@ -131,7 +166,6 @@ The browser steps use playwright 1.49.1 (development dependency) with its Chromi
 │   ├── project/                    # data model, work keys, candidate list, new-project template, `store` update and re-key of a literature project (REFERENCE.md sections 3, 5)
 │   └── sources/                    # OpenAlex and Crossref lookups, search, fetch and import (REFERENCE.md section 4)
 ├── scripts/
-│   ├── install_vocabulary.py       # installs an approved area and method vocabulary into a project, under the project lock
 │   ├── recall_test.py              # exports the reference of project A and scores a search project against it (D1)
 │   └── migration/                  # utilities of the legacy cutover of projects A and B
 │       ├── build_legacy_graph.py   # writes a migrated project's records into the revised legacy page, with round-trip report

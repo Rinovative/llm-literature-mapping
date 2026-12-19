@@ -1,10 +1,9 @@
 # ================================
 # Local agent and project-view files
 # ================================
-# The human project views and local agent settings stay local; the agent skills are versioned.
+# The human project views and local agent settings stay local; the plugin with the agent skill is versioned.
 /.project/
-/.claude/*
-!/.claude/skills/
+/.claude/
 /.codex/
 
 # ================================

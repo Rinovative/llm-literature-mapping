@@ -4,6 +4,7 @@ Command line of llm-literature-mapping: one program, `llm-literature-mapping`, w
 Command modules:
 - cli_main: the parser tree and the dispatcher behind `main`
 - cli_init: `init`, a new project folder from the empty template
+- cli_install_vocabulary: `install-vocabulary`, an approved area and method list installed into a project
 - cli_status: `status`, the check of a project and what is filled and what is open
 - cli_import: `import`, PDFs that no work names into a project
 - cli_search: `search`, a query run or a snowball over the references and citations of given works in OpenAlex
