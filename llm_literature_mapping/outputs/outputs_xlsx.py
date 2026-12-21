@@ -1,16 +1,19 @@
-"""Workbook output of a literature project: overview, implementations and three views of the method tree (REFERENCE.md section 7).
+"""Workbook output of a literature project: overview, implementations and three views of the method tree (REFERENCE.md section 6).
 
 Responsibilities:
-  - Project the records of the shown works (`outputs_checks.shown_project`, no excluded work) onto six sheets:
+  - Project the records of the shown works (`outputs_checks.shown_project`, no excluded work) onto up to six sheets:
     overview (a row per work), implementations (a row per implementation), method tree and approach comparison (a row
-    per building-block assignment), research questions and original physics (a row per implementation)
+    per building-block assignment), research questions and the project's aspects (a row per implementation with aspects,
+    titled by `aspects_label`); every sheet but the overview that has no rows is left out, and a project without aspect
+    codes gets no aspect columns
   - Give the overview the key, then the project's `presentation.xlsx_columns` in their order (citation, year, tier only
-    for a project with tiers, cluster, method, area, contribution and the mechanism, the first sentence of the
-    description as on the slides, `outputs_slides.mechanism`), then title, DOI, PDF, code, weights, implementations and
-    unchecked statements
+    for a project with tiers, cluster as its section's text (`project_sorting.Section.text`), method, area,
+    contribution and the mechanism, the first sentence of the description as on the slides, `outputs_slides.mechanism`),
+    then title, DOI, PDF (linked to its percent-encoded path below `pdfs/`, the name alone without a filed file), code,
+    weights, implementations and unchecked statements
   - Style the sheets light (Excel's look) or dark (`_DARK`: a dark fill with light text on the legend row, the header
     and every row cell, links and markings in colours that read on it)
-  - Mark every statement whose item is not `verified` (`outputs_checks.item_status`, D2): italic grey text; the next
+  - Mark every statement whose item is not `verified` (`outputs_checks.item_status`): italic grey text; the next
     column shows the status word of `outputs_checks.STATUS_LABELS`; a legend row at the top of each sheet explains it
   - Mark the overview title of every work whose bibliography was not found in OpenAlex or Crossref
     (`outputs_checks.bibliography_found`) the same way, followed by the label of `outputs_checks.BIBLIOGRAPHY_LABELS`
@@ -25,15 +28,18 @@ Design principles:
   - Texts and link targets lose the characters XML 1.0 cannot hold (control characters other than tab and line breaks,
     surrogates, U+FFFE and U+FFFF); a text longer than an Excel cell holds (32,767 UTF-16 code units) refuses the build
     instead of being cut, and the error names the sheet, the cell and the work or implementation of its row
-  - Headers, sheet names, status words and group labels come from one table per project language
-  - Rows follow the file order of works, implementations and taxonomy, so the same project gives the same sheets
+  - Headers, sheet names, status words and group labels come from one table per project language; the aspects' name
+    (`aspects_label`, else «Aspekte» or «Aspects») fills the `{name}` of their texts
+  - The overview's rows follow the sorting's one order, the deck's (`project_sorting.works_by_section`: the sections in
+    order, then the works without cluster; inside a group by tier order, citation label and key); the other sheets'
+    rows follow the file order of works, implementations and taxonomy; so the same project gives the same sheets
 
 This module does NOT:
   - Show alternatives, issues or relations, verify quotes, load the project, take its lock or write a file
     (`outputs_build` does)
 
 Notes:
-  The D2 marker by the item path whose status decides: `how` and `transfer` by `implementations[<legacy_id>]`; the
+  The marker by the item path whose status decides: `how` and `transfer` by `implementations[<legacy_id>]`; the
   overview counts the claims (`claims.<name>`), the scope (`matrix.scope`) and every `how` and `transfer` whose item is
   not `verified`; the build summary counts each of these items once (an implementation's `how` and `transfer` as one),
   not the other evidence items of the graph projection (matrix cells, relations, application evidence, the items of
@@ -49,6 +55,7 @@ from datetime import datetime
 from io import BytesIO
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
+from urllib.parse import quote
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
@@ -59,6 +66,7 @@ from openpyxl.writer.excel import ExcelWriter
 
 from llm_literature_mapping import common
 from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_sorting as sorting
 from llm_literature_mapping.project import project_store as store
 
 from . import outputs_checks as checks
@@ -72,7 +80,9 @@ _MAX_TEXT = 32_767  # UTF-16 code units in an Excel cell; openpyxl would cut a l
 _NOT_XML = re.compile(r"[^\t\n\r\x20-\U0000D7FF\U0000E000-\U0000FFFD\U00010000-\U0010FFFF]")  # a character outside XML 1.0
 _FIRST_ROW = 3  # the legend takes row 1 and the header row 2
 _DEFAULT_WIDTH = 20.0
-_SHEETS = ("overview", "implementations", "tree", "comparison", "questions", "physics")
+_SHEETS = ("overview", "implementations", "tree", "comparison", "questions", "aspects")
+_ASPECT_COLUMNS = ("aspects", "transfer_aspects")  # left out when the project has no aspect codes
+_ASPECTS = ("Aspekte", "Aspects")  # the project's name for its aspects when it sets no `aspects_label`
 _OVERVIEW_TAIL = ("title", "doi", "pdf", "code", "weights", "implementations", "unchecked")  # after the key and the chosen columns
 _COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(  # the sheets but the overview (`_View.overview_columns`)
     {
@@ -86,14 +96,14 @@ _COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(  # the sheets but th
             "how_status",
             "transfer",
             "transfer_status",
-            "physics",
+            "aspects",
             "place",
             "page",
         ),
         "tree": ("question", "group", "block", "work", "implementation", "how", "how_status"),
-        "comparison": ("block", "work", "implementation", "task", "how", "how_status", "transfer", "transfer_status", "physics", "transfer_physics"),
+        "comparison": ("block", "work", "implementation", "task", "how", "how_status", "transfer", "transfer_status", "aspects", "transfer_aspects"),
         "questions": ("question", "question_text", "work", "implementation", "block", "how", "how_status"),
-        "physics": ("tag", "work", "implementation", "place", "how", "how_status"),
+        "aspects": ("tag", "work", "implementation", "place", "how", "how_status"),
     },
 )
 _WIDTHS: Mapping[str, float] = MappingProxyType(
@@ -106,13 +116,13 @@ _WIDTHS: Mapping[str, float] = MappingProxyType(
         "transfer": 60,
         "task": 30,
         "blocks": 34,
-        "physics": 30,
+        "aspects": 30,
         "tag": 30,
         "pdf": 30,
         "mechanism": 60,
     },
 )
-# Texts as (German, English) pairs: sheet names, column headers and status words.
+# Texts as (German, English) pairs: sheet names and column headers; `{name}` is the project's name for its aspects.
 _SHEET_NAMES: Mapping[str, tuple[str, str]] = MappingProxyType(
     {
         "overview": ("Übersicht", "Overview"),
@@ -120,7 +130,7 @@ _SHEET_NAMES: Mapping[str, tuple[str, str]] = MappingProxyType(
         "tree": ("Methodenbaum", "Method tree"),
         "comparison": ("Ansatzvergleich", "Approach comparison"),
         "questions": ("Forschungsfragen", "Research questions"),
-        "physics": ("Originalphysik", "Original physics"),
+        "aspects": ("{name}", "{name}"),
     },
 )
 _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
@@ -148,8 +158,8 @@ _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "how_status": ("Status Wie", "How status"),
         "transfer": ("Transfer", "Transfer"),
         "transfer_status": ("Status Transfer", "Transfer status"),
-        "physics": ("Physik", "Physics"),
-        "transfer_physics": ("Physik im Transfer", "Transfer physics"),
+        "aspects": ("{name}", "{name}"),
+        "transfer_aspects": ("{name} im Transfer", "{name} in transfer"),
         "place": ("Ort", "Place"),
         "page": ("Seite", "Page"),
         "question": ("Frage", "Question"),
@@ -159,7 +169,7 @@ _HEADERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "work": ("Werk", "Work"),
         "implementation": ("Umsetzung", "Implementation"),
         "task": ("Aufgabe", "Task"),
-        "tag": ("Physik-Tag", "Physics tag"),
+        "tag": ("{name}-Tag", "{name} tag"),
     },
 )
 _LEGEND = (
@@ -187,11 +197,12 @@ class _Words:
     no_group: str
 
 
-def _words(language: str) -> _Words:
+def _words(language: str, aspects: str | None) -> _Words:
     index, code = (0, "de") if language == "de" else (1, "en")
+    name = aspects or _ASPECTS[index]
     return _Words(
-        {key: pair[index] for key, pair in _SHEET_NAMES.items()},
-        {key: pair[index] for key, pair in _HEADERS.items()},
+        {key: pair[index].format(name=name) for key, pair in _SHEET_NAMES.items()},
+        {key: pair[index].format(name=name) for key, pair in _HEADERS.items()},
         checks.STATUS_LABELS[code],
         checks.BIBLIOGRAPHY_LABELS[code],
         _LEGEND[index],
@@ -267,14 +278,22 @@ def _urls(links: list[schema.Link]) -> _Link | None:
 class _View:
     """The row projections of one project."""
 
-    def __init__(self, project: store.Project) -> None:
-        self.project = project
-        self.words = _words(project.settings.language)
+    def __init__(self, project: store.Project, pdf_paths: Mapping[str, str]) -> None:
+        self.project, self.pdf_paths = project, pdf_paths
+        self.words = _words(project.settings.language, project.settings.aspects_label)
         taxonomy = project.taxonomy
         self._blocks = {block.id: block.name for block in taxonomy.building_blocks}
-        self._physics = {entry.code: entry.label for entry in taxonomy.physics}
-        self._clusters = {cluster.key: cluster.label for cluster in taxonomy.topic_clusters}
+        self._aspects = {entry.code: entry.label for entry in taxonomy.aspects}
+        self.coded = bool(self._aspects)  # whether the project has aspect codes: else no implementation holds an aspect (the store refuses it)
+        self._clusters = {section.key: section.text for section in sorting.sections(taxonomy)}
         self._tiers = {tier.key: tier.label for tier in project.settings.tiers}
+
+    def pdf(self, pdf: schema.PdfFile | None) -> _Cell:
+        """Return the PDF cell: its name linked to `../pdfs/<path below pdfs/>` (percent-encoded, `/` kept), the name alone without a filed file."""
+        if pdf is None:
+            return None
+        path = self.pdf_paths.get(pdf.name)
+        return pdf.name if path is None else _Link(pdf.name, f"../{common.paths.PDFS.as_posix()}/{quote(path, safe='/')}")
 
     def implementations(self) -> Iterator[tuple[schema.Work, schema.Implementation]]:
         """Yield every implementation with its work, in file order."""
@@ -315,8 +334,18 @@ class _View:
         blocks = dict.fromkeys(item.block for item in implementation.assignments)  # a block assigned for two tasks shows once
         return "; ".join(self._blocks.get(block, block) for block in blocks)
 
-    def physics(self, codes: list[str]) -> str:
-        return "; ".join(self._physics.get(code, code) for code in codes)
+    def aspects(self, codes: list[str]) -> str:
+        return "; ".join(self._aspects.get(code, code) for code in codes)
+
+    def aspect_cells(self, *lists: list[str]) -> list[_Cell]:
+        """Return the cell of each code list, none for a project without aspect codes (its sheets have no aspect columns)."""
+        return [self.aspects(codes) for codes in lists] if self.coded else []
+
+    def columns(self, sheet: str) -> tuple[str, ...]:
+        """Return the columns of a sheet, the overview's from the project's choice, without the aspect columns when the project has no codes."""
+        if sheet == "overview":
+            return self.overview_columns()
+        return tuple(column for column in _COLUMNS[sheet] if self.coded or column not in _ASPECT_COLUMNS)
 
     def overview_columns(self) -> tuple[str, ...]:
         """Return the overview columns: the key, the project's `xlsx_columns` (the tier only with tiers), then `_OVERVIEW_TAIL`."""
@@ -327,8 +356,9 @@ class _View:
     def overview(self) -> list[_Row]:
         columns, contributions = self.overview_columns(), schema.CONTRIBUTION_LABELS[self.project.settings.language]
         rows: list[_Row] = []
-        for key, work in self.project.works.items():
-            metadata, classification, links = work.metadata, work.classification, work.links
+        ordered = [work for _, works in sorting.works_by_section(self.project) for work in works]  # the deck's order
+        for work in ordered:
+            key, metadata, classification, links = work.key, work.metadata, work.classification, work.links
             doi, contribution = metadata.doi, classification.contribution
             values: dict[str, _Cell] = {
                 "key": key,
@@ -342,7 +372,7 @@ class _View:
                 "contribution": contributions[contribution] if contribution else None,
                 "mechanism": slides.mechanism(work) or None,
                 "doi": _Link(doi, doi if doi.startswith("http") else f"https://doi.org/{doi}") if doi else None,
-                "pdf": _Link(metadata.pdf.name, f"../pdfs/{metadata.pdf.name}") if metadata.pdf else None,
+                "pdf": self.pdf(metadata.pdf),
                 "code": _urls(links.code),
                 "weights": _urls(links.weights),
                 "implementations": len(work.implementations),
@@ -363,7 +393,7 @@ class _View:
                     self.blocks(implementation),
                     *self.statement(implementation.how, work, implementation),
                     *self.statement(implementation.transfer, work, implementation),
-                    self.physics(implementation.physics),
+                    *self.aspect_cells(implementation.aspects),
                     implementation.how.locator.place,
                     implementation.how.locator.page,
                 ],
@@ -413,8 +443,7 @@ class _View:
                     assignment.task,
                     *self.statement(implementation.how, work, implementation),
                     *self.statement(implementation.transfer, work, implementation),
-                    self.physics(implementation.physics),
-                    self.physics(implementation.transfer_physics),
+                    *self.aspect_cells(implementation.aspects, implementation.transfer_aspects),
                 ],
             )
             for block in self.project.taxonomy.building_blocks
@@ -447,12 +476,12 @@ class _View:
                     )
         return rows
 
-    def physics_rows(self) -> list[_Row]:
+    def aspect_rows(self) -> list[_Row]:
         return [
             (
                 _origin(work, implementation),
                 [
-                    self.physics(implementation.physics),
+                    self.aspects(implementation.aspects),
                     work.metadata.citation_label,
                     implementation.name,
                     implementation.how.locator.place,
@@ -460,7 +489,7 @@ class _View:
                 ],
             )
             for work, implementation in self.implementations()
-            if implementation.physics
+            if implementation.aspects
         ]
 
 
@@ -488,7 +517,9 @@ def _fill(sheet: Worksheet, columns: tuple[str, ...], rows: list[_Row], words: _
     """
     _paint(cast("Cell", sheet.cell(1, 1, _text(words.legend))), look, look.mark)
     for index, column in enumerate(columns, start=1):
-        _paint(cast("Cell", sheet.cell(2, index, words.headers[column])), look, look.header)
+        header = cast("Cell", sheet.cell(2, index, words.headers[column]))
+        header.data_type = "s"  # a header holding the project's name for its aspects stays a string, as the cells below
+        _paint(header, look, look.header)
         sheet.column_dimensions[get_column_letter(index)].width = _WIDTHS.get(column, _DEFAULT_WIDTH)
         if look.fill is not None and index > 1:  # the legend row filled across the table, under the legend's overflow
             _paint(cast("Cell", sheet.cell(1, index)), look, None)
@@ -529,13 +560,16 @@ def _serialize(workbook: Workbook) -> bytes:
     return common.files.fix_zip_times(buffer.getvalue())
 
 
-def build_xlsx(project: store.Project, *, dark: bool) -> tuple[bytes, XlsxSummary]:
+def build_xlsx(project: store.Project, pdf_paths: Mapping[str, str], *, dark: bool) -> tuple[bytes, XlsxSummary]:
     """Build the workbook of a loaded project and return its xlsx bytes with the summary.
 
     Parameters
     ----------
     project : store.Project
-        The loaded project; its PDF links `../pdfs/<name>` reach the PDFs from the project's `outputs/`.
+        The loaded project.
+    pdf_paths : Mapping[str, str]
+        Each filed PDF's path below `pdfs/` by its name (`project_pdfs.pdf_files`); the PDF links
+        `../pdfs/<path>`, the path percent-encoded with `/` kept, reach the PDFs from the project's `outputs/`.
     dark : bool
         Whether every table cell gets a dark fill with light text, links and markings; else Excel's look.
 
@@ -557,7 +591,7 @@ def build_xlsx(project: store.Project, *, dark: bool) -> tuple[bytes, XlsxSummar
     """
     common.locks.temporary_folder()
     project = checks.shown_project(project)
-    view = _View(project)
+    view = _View(project, pdf_paths)
     words = view.words
     sheets = {
         "overview": view.overview(),
@@ -565,17 +599,17 @@ def build_xlsx(project: store.Project, *, dark: bool) -> tuple[bytes, XlsxSummar
         "tree": view.tree(),
         "comparison": view.comparison(),
         "questions": view.questions(),
-        "physics": view.physics_rows(),
+        "aspects": view.aspect_rows(),
     }
+    built = [name for name in _SHEETS if name == "overview" or sheets[name]]  # the overview always stays, so a workbook has a sheet
     workbook = Workbook()
     if workbook.active is not None:
         workbook.remove(workbook.active)
     workbook.properties.created = workbook.properties.modified = _FIXED_TIME
     marked = 0
-    for name in _SHEETS:
-        columns = view.overview_columns() if name == "overview" else _COLUMNS[name]
-        marked += _fill(workbook.create_sheet(words.sheets[name]), columns, sheets[name], words, _DARK if dark else _LIGHT)
-    rows = MappingProxyType({words.sheets[name]: len(sheets[name]) for name in _SHEETS})
+    for name in built:
+        marked += _fill(workbook.create_sheet(words.sheets[name]), view.columns(name), sheets[name], words, _DARK if dark else _LIGHT)
+    rows = MappingProxyType({words.sheets[name]: len(sheets[name]) for name in built})
     works = project.works.values()
     statuses = Counter(checks.item_status(work, path) for work in works for path in dict.fromkeys(path for path, _ in view.shown(work)))
     not_found = tuple(work.key for work in works if not checks.bibliography_found(work))

@@ -28,6 +28,8 @@ Responsibilities:
   - Check the report (manual line with the doi.org link and the inbox, retryable mark with a `fetch` command for the
     candidate that parses, also for a project path that needs quoting, import command with the fetched paths) and the
     script's exit codes (refusal 1, three 503 answers 0 with the retryable mark)
+  - Check the script's `--env-file`: its OpenAlex key goes with each lookup and the report's import command names the
+    file; without one no key is sent, the command names none and the script warns in one line
 
 Design principles:
   - The network is a fake transport keyed by URL that fails the test on any other URL, the OpenAlex lookups a fake
@@ -64,17 +66,17 @@ from llm_literature_mapping.sources import sources_fetch as fetch
 from llm_literature_mapping.sources import sources_http as http_source
 from llm_literature_mapping.sources import sources_search as search
 
-TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")
+TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 SETTINGS: dict[str, Any] = {
     "schema_version": 2,
     "name": "demo",
     "title": "Demo",
     "language": "de",
     "search_allowed": True,
-    "inclusion_criteria": ["Neural operators"],
+    "inclusion_criteria": ["Diffusion models"],
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
 }
-TITLE = "Conserving Neural Operators"
+TITLE = "Guided Diffusion Models"
 KNOWN, NO_CANDIDATE = "2020_Known_Work", "2022_No_Candidate"  # the works with OpenAlex ids W11 and W13, neither with a PDF
 API = "https://api.openalex.org/works/"
 
@@ -211,27 +213,27 @@ def add_candidate(project: Path, candidate_id: str, locations: list[dict[str, An
         "authors": ["Ada Lovelace"],
         "year": 2021,
         "locations": locations,
-        "discoveries": [{"run": "s1", "route": "query", "query": "neural operator", "rank": 1}],
+        "discoveries": [{"run": "s1", "route": "query", "query": "diffusion model", "rank": 1}],
         **fields,
     }
     candidates.create(project)
-    store.write_record(project / "candidates" / f"{candidate_id}.yaml", schema.Candidate.model_validate(data))
+    store.write_record(project / "records" / "candidates" / f"{candidate_id}.yaml", schema.Candidate.model_validate(data))
 
 
 def add_work(folder: Path, key: str, openalex_id: str | None = None, doi: str | None = None, *, pdf: bool = False) -> None:
     """Write a work with the OpenAlex id and DOI, and with a PDF record when `pdf`."""
     metadata = {"title": key, "citation_label": key, "openalex_id": openalex_id, "doi": doi, "pdf": {"name": f"{key}.pdf"} if pdf else None}
     record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": True}, "display": {"title": key}}
-    store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+    store.write_record(folder / "records" / "works" / f"{key}.yaml", schema.Work.model_validate(record))
 
 
 def make_project(folder: Path) -> Path:
     """Write a project with four works: W11 and W13 without PDF, W12 with one, and one without OpenAlex id or DOI; no candidates."""
     for name in ("taxonomy", "works", "resources"):
-        (folder / name).mkdir(parents=True)
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+        (folder / "records" / name).mkdir(parents=True)
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for key, openalex_id in ((KNOWN, "W11"), (NO_CANDIDATE, "W13"), ("2019_No_Id", None)):
         add_work(folder, key, openalex_id)
     add_work(folder, "2021_Has_Pdf", "W12", pdf=True)
@@ -239,7 +241,7 @@ def make_project(folder: Path) -> Path:
 
 
 def receipt(project: Path, candidate_id: str) -> schema.FetchReceipt:
-    return schema.FetchReceipt.model_validate(store.read_yaml(project / "fetched" / f"{candidate_id}.yaml"))
+    return schema.FetchReceipt.model_validate(store.read_yaml(project / "records" / "fetched" / f"{candidate_id}.yaml"))
 
 
 def name_of(candidate_id: str, data: bytes = GOOD) -> str:
@@ -285,9 +287,9 @@ def test_named_candidates_and_work_keys_are_fetched_and_a_work_without_candidate
     assert list(report.without) == [NO_CANDIDATE, "2019_No_Id", "2025_Untitled"]
     assert len(set(report.without.values())) == 3  # not known, neither id nor DOI, an unusable answer: each its own reason
     assert report.counts() == {"chosen": 2, "fetched": 2, "manual": 0, "retryable": 0, "without_candidate": 3}
-    assert sorted(path.name for path in (project / "fetched").iterdir()) == sorted(["W1.yaml", name_of("W1"), "W11.yaml", name_of("W11")])
-    text = (project / "reports" / "fetch.md").read_text(encoding="utf-8")
-    assert [f"- {key}: kein Kandidat (" in text for key in report.without] == [True, True, True]
+    assert sorted(path.name for path in (project / "records" / "fetched").iterdir()) == sorted(["W1.yaml", name_of("W1"), "W11.yaml", name_of("W11")])
+    text = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
+    assert [f"- {key}: no candidate (" in text for key in report.without] == [True, True, True]
     assert "W2" not in text
 
 
@@ -326,7 +328,7 @@ def test_a_name_that_is_neither_a_candidate_nor_a_work_key_refuses_the_run_befor
     lookups = Lookups({})
     with pytest.raises(ValueError, match=r"W99, nope$"):  # a work key, with or without OpenAlex id, is no refusal
         fetch.run_fetch(project, loader, ["W1", "W99", "nope", "2019_No_Id"], lookup=lookups)
-    assert (net.urls(), lookups.calls, (project / "fetched").exists()) == ([], [], False)
+    assert (net.urls(), lookups.calls, (project / "records" / "fetched").exists()) == ([], [], False)
 
 
 def test_locations_are_tried_in_order_skipping_unusable_ones_and_a_rerun_skips_done_and_rejected(project: Path) -> None:
@@ -353,7 +355,7 @@ def test_locations_are_tried_in_order_skipping_unusable_ones_and_a_rerun_skips_d
     fetch.run_fetch(project, loader, ["W1"])  # the receipt's PDF verifies: no request
     assert net.urls() == []
     assert receipt(project, "W1") == first
-    (project / "fetched" / name_of("W1")).unlink()
+    (project / "records" / "fetched" / name_of("W1")).unlink()
     loader, net = downloader(clock, {"https://b.org/good.pdf": [ok()]})
     fetch.run_fetch(project, loader, ["W1"])  # the rejected location is not tried again, the fetched one is
     assert net.urls() == ["https://b.org/good.pdf"]
@@ -400,11 +402,11 @@ def test_each_attempt_is_recorded_before_the_next_location_so_an_interrupted_run
 
 def test_a_pdf_whose_size_differs_from_its_receipt_does_not_verify(project: Path) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
-    (project / "fetched").mkdir()
-    (project / "fetched" / name_of("W1")).write_bytes(GOOD)
+    (project / "records" / "fetched").mkdir()
+    (project / "records" / "fetched" / name_of("W1")).write_bytes(GOOD)
     attempt = {"url": "https://a.org/1.pdf", "outcome": "fetched", "status": 200, "sha256": hashlib.sha256(GOOD).hexdigest(), "size": len(GOOD) + 1}
     stored = schema.FetchReceipt.model_validate({"candidate": "W1", "attempts": [attempt], "pdf": name_of("W1")})
-    store.write_record(project / "fetched" / "W1.yaml", stored)
+    store.write_record(project / "records" / "fetched" / "W1.yaml", stored)
     loader, net = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
     fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == ["https://a.org/1.pdf"]
@@ -525,7 +527,7 @@ def test_a_body_that_ends_early_after_a_200_is_failed_with_that_status(project: 
     assert (attempt.outcome, attempt.status) == ("failed", 200)
     assert reason in (attempt.reason or "")
     assert len(net.calls) == 3
-    assert sorted(path.name for path in (project / "fetched").iterdir()) == ["W1.yaml"]
+    assert sorted(path.name for path in (project / "records" / "fetched").iterdir()) == ["W1.yaml"]
 
 
 @pytest.mark.parametrize(
@@ -573,7 +575,7 @@ def test_bytes_that_fail_a_check_are_rejected_with_the_reason_and_the_next_locat
     assert (bad.outcome, bad.status, bad.sha256) == ("rejected", 200, None)
     assert reason in (bad.reason or "")
     assert good.outcome == "fetched"
-    assert sorted(path.name for path in (project / "fetched").iterdir()) == sorted(["W1.yaml", name_of("W1")])
+    assert sorted(path.name for path in (project / "records" / "fetched").iterdir()) == sorted(["W1.yaml", name_of("W1")])
 
 
 def test_a_candidate_without_a_title_is_rejected_without_scoring(project: Path) -> None:
@@ -599,9 +601,9 @@ def test_the_pdf_and_its_receipt_are_published_and_a_crash_between_them_is_recov
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok(), ok()]})
     with pytest.raises(RuntimeError, match="killed"):
         fetch.run_fetch(project, loader, ["W1"])
-    published = project / "fetched" / name_of("W1")
+    published = project / "records" / "fetched" / name_of("W1")
     assert published.read_bytes() == GOOD
-    assert not (project / "fetched" / "W1.yaml").exists()
+    assert not (project / "records" / "fetched" / "W1.yaml").exists()
     inode = published.stat().st_ino
     monkeypatch.setattr(store, "write_record", write_record)
     fetch.run_fetch(project, loader, ["W1"])
@@ -617,12 +619,12 @@ def test_every_run_syncs_the_project_folder_once_its_output_folders_exist_before
 ) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
     if not first:  # an earlier run created both and may have died before their entries were synced
-        (project / "fetched").mkdir()
-        (project / "reports").mkdir()
+        (project / "records" / "fetched").mkdir()
+        (project / "records" / "reports").mkdir()
     events, sync, publish = [], common.files.sync_folder, common.files.write_new_bytes
 
     def noted(folder: Path) -> None:
-        events.append((folder, (project / "fetched").is_dir() and (project / "reports").is_dir()))
+        events.append((folder, (project / "records" / "fetched").is_dir() and (project / "records" / "reports").is_dir()))
         sync(folder)
 
     def published(path: Path, data: bytes, **options: Path | None) -> None:
@@ -639,13 +641,13 @@ def test_every_run_syncs_the_project_folder_once_its_output_folders_exist_before
 
 def test_another_file_under_the_pdf_name_is_refused(project: Path) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
-    (project / "fetched").mkdir()
-    (project / "fetched" / name_of("W1")).write_bytes(b"other bytes")
+    (project / "records" / "fetched").mkdir()
+    (project / "records" / "fetched" / name_of("W1")).write_bytes(b"other bytes")
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
     with pytest.raises(ValueError, match="exists with other content"):
         fetch.run_fetch(project, loader, ["W1"])
-    assert (project / "fetched" / name_of("W1")).read_bytes() == b"other bytes"
-    assert not (project / "fetched" / "W1.yaml").exists()
+    assert (project / "records" / "fetched" / name_of("W1")).read_bytes() == b"other bytes"
+    assert not (project / "records" / "fetched" / "W1.yaml").exists()
 
 
 FETCHED = {"url": "https://a.org/1.pdf", "outcome": "fetched", "status": 200, "sha256": "a" * 64, "size": 3}
@@ -663,8 +665,8 @@ FETCHED = {"url": "https://a.org/1.pdf", "outcome": "fetched", "status": 200, "s
 )
 def test_an_invalid_receipt_refuses_the_run_before_any_request(project: Path, attempt: dict[str, Any], pdf: str | None, field: str) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
-    (project / "fetched").mkdir()
-    (project / "fetched" / "W1.yaml").write_text(yaml.safe_dump({"candidate": "W1", "attempts": [attempt], "pdf": pdf}), encoding="utf-8")
+    (project / "records" / "fetched").mkdir()
+    (project / "records" / "fetched" / "W1.yaml").write_text(yaml.safe_dump({"candidate": "W1", "attempts": [attempt], "pdf": pdf}), encoding="utf-8")
     loader, net = downloader(Clock(), {})
     with pytest.raises(ValueError, match=field):
         fetch.run_fetch(project, loader, ["W1"])
@@ -676,13 +678,13 @@ def test_a_process_temporary_folder_inside_a_project_refuses_the_run_before_any_
 ) -> None:
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
     other = tmp_path / "other"  # another project, whose lock the fetch does not hold
-    (other / "works").mkdir(parents=True)
-    (other / common.locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
-    monkeypatch.setattr(tempfile, "tempdir", str(other / "works"))  # TMPDIR: the downloaded bytes would wait there for PDFium
+    (other / "records" / "works").mkdir(parents=True)
+    (other / common.paths.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+    monkeypatch.setattr(tempfile, "tempdir", str(other / "records" / "works"))  # TMPDIR: the downloaded bytes would wait there for PDFium
     loader, net = downloader(Clock(), {"https://a.org/1.pdf": [ok()]})
     with pytest.raises(common.locks.LockError, match="inside the project folder"):
         fetch.run_fetch(project, loader, ["W1"])
-    assert (net.urls(), list((other / "works").iterdir()), (project / "fetched").exists()) == ([], [], False)
+    assert (net.urls(), list((other / "records" / "works").iterdir()), (project / "records" / "fetched").exists()) == ([], [], False)
 
 
 @pytest.mark.parametrize(("name", "kind"), [("fetched", "link"), ("reports", "link"), ("fetched", "file")])
@@ -693,15 +695,15 @@ def test_an_output_folder_that_is_a_symbolic_link_or_a_file_refuses_the_run_befo
     outside = tmp_path / "outside"
     outside.mkdir()
     if kind == "link":
-        (project / name).symlink_to(outside, target_is_directory=True)
+        (project / "records" / name).symlink_to(outside, target_is_directory=True)
     else:
-        (project / name).write_text("no folder\n", encoding="utf-8")
+        (project / "records" / name).write_text("no folder\n", encoding="utf-8")
     loader, net = downloader(Clock(), {})
     with pytest.raises(ValueError, match=name):
         fetch.run_fetch(project, loader, ["W1"])
     assert net.urls() == []
     assert list(outside.iterdir()) == []
-    assert not (project / ("reports" if name == "fetched" else "fetched")).exists()  # nothing written
+    assert not (project / "records" / ("reports" if name == "fetched" else "fetched")).exists()  # nothing written
 
 
 # ---------------------------------------------------------------- report and script
@@ -711,29 +713,38 @@ def test_the_report_lists_the_import_command_and_the_manual_lines(project: Path)
     add_candidate(project, "W3", [location("https://a.org/3.pdf", landing="https://a.org/landing")])
     loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [ok()], "https://a.org/3.pdf": [status(500)] * 3})
     report = fetch.run_fetch(project, loader, ["W1", "W2", "W3"])
-    text = (project / "reports" / "fetch.md").read_text(encoding="utf-8")
-    assert report.path == project / "reports" / "fetch.md"
-    assert f"fetched/{name_of('W1')}" in text
-    assert f"llm-literature-mapping import --project {project} --cache <cache> {project / 'fetched' / name_of('W1')}" in text
+    text = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
+    assert report.path == project / "records" / "reports" / "fetch.md"
+    assert f"records/fetched/{name_of('W1')}" in text
+    assert f"llm-literature-mapping import --project {project} --cache <cache> {project / 'records' / 'fetched' / name_of('W1')}" in text
     (manual_doi,) = [line for line in text.splitlines() if "W2" in line]
     assert "https://doi.org/10.1000/manual" in manual_doi
-    assert "keine Open-Access-PDF-Adresse" in manual_doi
+    assert "no open-access PDF address" in manual_doi
     (manual_landing,) = [line for line in text.splitlines() if "W3" in line]
     assert "https://a.org/landing" in manual_landing
     assert "HTTP 500" in manual_landing
-    assert "erneut versuchbar" in manual_landing
+    assert "retryable" in manual_landing
     assert f"{project / 'inbox'}" in text
 
 
-def test_the_retry_hint_is_a_fetch_command_for_the_project(tmp_path: Path) -> None:
-    project = make_project(tmp_path / "my project")  # a folder name the command must quote
+@pytest.mark.parametrize("given", [True, False], ids=["env-file", "none"])
+def test_the_report_commands_name_the_runs_env_file_as_an_absolute_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, given: bool) -> None:
+    project = make_project(tmp_path / "my project")  # a folder name the commands must quote
+    monkeypatch.chdir(tmp_path)
+    expected = Path.cwd() / "my keys.env" if given else None
     add_candidate(project, "W1", [location("https://a.org/1.pdf")])
-    loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [status(500)] * 3})
-    fetch.run_fetch(project, loader, ["W1"])
-    (line,) = [line for line in (project / "reports" / "fetch.md").read_text(encoding="utf-8").splitlines() if line.startswith("- W1 ")]
-    program, *argv = shlex.split(line.split("erneut versuchbar: `")[1].split("`")[0])
+    add_candidate(project, "W2", [location("https://a.org/2.pdf")])
+    loader, _ = downloader(Clock(), {"https://a.org/1.pdf": [status(500)] * 3, "https://a.org/2.pdf": [ok()]})
+    fetch.run_fetch(project, loader, ["W1", "W2"], env_file=Path("my keys.env") if given else None)  # relative to the working directory
+    lines = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8").splitlines()
+    (retry,) = [line for line in lines if line.startswith("- W1 ")]
+    (rerun,) = [line for line in lines if line.startswith("llm-literature-mapping import ")]
+    program, *argv = shlex.split(retry.split("retryable: repeat `")[1].split("`")[0])
     args = cli_main.build_parser().parse_args(argv)
-    assert (program, args.command, args.project, args.names) == ("llm-literature-mapping", "fetch", project, ["W1"])
+    assert (program, args.command, args.project, args.env_file, args.names) == ("llm-literature-mapping", "fetch", project, expected, ["W1"])
+    program, *argv = shlex.split(rerun)
+    args = cli_main.build_parser().parse_args(argv)
+    assert (program, args.command, args.project, args.env_file) == ("llm-literature-mapping", "import", project, expected)
 
 
 def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
@@ -743,7 +754,7 @@ def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
         cli.main(["fetch", "--project", str(project.parent / "missing")])
     assert raised.value.code == 1
     assert "fetch failed" in capsys.readouterr().err
-    with common.locks.hold(project / common.locks.PROJECT_LOCK, "test"), pytest.raises(SystemExit) as held:
+    with common.locks.hold(project / common.paths.LOCK, "test"), pytest.raises(SystemExit) as held:
         cli.main(["fetch", "--project", str(project)])
     assert held.value.code == 1
     assert "is held" in capsys.readouterr().err
@@ -755,5 +766,38 @@ def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
     assert cli.main(["fetch", "--project", str(project), "W1"]) == 0
     out = capsys.readouterr().out
     assert "retryable: 1" in out
-    assert str(project / "reports" / "fetch.md") in out
-    assert "erneut versuchbar" in (project / "reports" / "fetch.md").read_text(encoding="utf-8")
+    assert str(project / "records" / "reports" / "fetch.md") in out
+    assert "retryable" in (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "keys",  # the key of the environment file and the key of the environment
+    [("key-file-1", None), (None, "key-env-2"), ("key-file-1", "key-env-2"), (None, None)],
+    ids=["file-only", "environment-only", "file-wins", "none"],
+)
+def test_the_script_sends_the_file_overlaid_key_with_each_lookup_and_discloses_none_of_the_keys(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], keys: tuple[str | None, str | None]
+) -> None:
+    (file_key, env_key), sent = keys, keys[0] or keys[1]
+    monkeypatch.chdir(project.parent)
+    if env_key is None:
+        monkeypatch.delenv(http_source.KEY_VARIABLE, raising=False)
+    else:
+        monkeypatch.setenv(http_source.KEY_VARIABLE, env_key)
+    if file_key is not None:
+        Path("keys.env").write_text(f"{http_source.KEY_VARIABLE}={file_key}\n", encoding="utf-8")
+    add_candidate(project, "W1", [location("https://a.org/1.pdf")])
+    clock = Clock()
+    net = Net(clock, {"https://a.org/1.pdf": [ok()]})
+    downloading, run, lookups = fetch.Downloader, fetch.run_fetch, Lookups({})
+    monkeypatch.setattr(fetch, "Downloader", lambda: downloading(transport=net, sleep=clock.sleep, clock=clock.time))
+    monkeypatch.setattr(fetch, "run_fetch", lambda *args, **kwargs: run(*args, lookup=lookups, **kwargs))
+    assert cli.main(["fetch", "--project", str(project), *(["--env-file", "keys.env"] if file_key else []), "W1", NO_CANDIDATE]) == 0
+    assert lookups.calls == [lookup_url("W13") + (f"&api_key={sent}" if sent else "")]
+    text = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
+    option = f" --env-file {Path.cwd() / 'keys.env'} " if file_key else " "
+    assert f"llm-literature-mapping import --project {project}{option}--cache <cache> {project / 'records' / 'fetched' / name_of('W1')}" in text
+    captured = capsys.readouterr()
+    assert ("warning: OPENALEX_API_KEY is not set" in captured.err) is (sent is None)
+    for key in (file_key, env_key):
+        assert key is None or key not in text + captured.out + captured.err

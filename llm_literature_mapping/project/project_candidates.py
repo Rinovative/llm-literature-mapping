@@ -1,7 +1,7 @@
-"""The candidate ledger of a literature project: works a search found, with their provenance, and the owner's exclusions (REFERENCE.md sections 3, 5).
+"""The candidate ledger of a literature project: works a search found, with their provenance, and the owner's exclusions (REFERENCE.md sections 2, 4).
 
 Responsibilities:
-  - Load and validate `<project>/candidates/` (`load`): one `<id>.yaml` per candidate and the owner's `exclusions.yaml`,
+  - Load and validate `<project>/records/candidates/` (`load`): one `<id>.yaml` per candidate and the owner's `exclusions.yaml`,
     each of its rows validated on its own, refused with one error that lists every violation
   - Tell which work of the project holds a candidate (`holder`: by OpenAlex id or normalised DOI), the one comparison
     of the search's report
@@ -21,7 +21,7 @@ Design principles:
     and returns the ledger after the call, equal to what `load` reads then; a call that writes nothing returns the
     ledger it was given
   - Each call writes at most one file, replaced atomically by `project_store.write_record` through the project's slot
-    (`common.locks.SLOT`), so no call leaves two files inconsistent; `record` with nothing new writes nothing
+    (`common.paths.SLOT`), so no call leaves two files inconsistent; `record` with nothing new writes nothing
   - The owner's exclusions are never lost silently: an existing `candidates/` without a regular `exclusions.yaml`
     refuses the ledger, and `create` publishes the folder only together with that file; only a missing entry
     `candidates` is an unused ledger, and a symbolic link there or at another folder writers write into refuses,
@@ -35,7 +35,7 @@ Design principles:
 
 This module does NOT:
   - Take the project lock or check that a ledger it is given is current: the commands that call it hold
-    `common.locks.PROJECT_LOCK` for their whole run, as the import does, and pass the ledger `load` or the previous writer
+    the project lock (`common.locks.hold_project`) for their whole run, as the import does, and pass the ledger `load` or the previous writer
     call returned
   - Query an API or decide on inclusion
 
@@ -46,7 +46,7 @@ Notes:
   Creation:
     `create` writes `exclusions.yaml` into a private `.<project name>.candidates.partial-<random>/` beside the
     project's real path (its parent, which must lie in no project and on the project's file system), renames that
-    folder to `candidates/` and fsyncs the project folder; a kill before the rename leaves no ledger (an unused one)
+    folder to `records/candidates/` and fsyncs `records/`; a kill before the rename leaves no ledger (an unused one)
     and nothing in the project, only that staging folder beside it, which nothing reads, for removal by hand.
 
 """
@@ -68,7 +68,6 @@ from llm_literature_mapping import common
 from . import project_schema as schema
 from . import project_store as store
 
-FOLDER = "candidates"  # `<project>/candidates/`
 EXCLUSIONS = "exclusions.yaml"
 
 Outcome = Literal["conflict", "new", "seen"]
@@ -102,7 +101,7 @@ def _valid[T](adapter: TypeAdapter[T], data: object, label: str, errors: list[st
 
 def _read[T](path: Path, adapter: TypeAdapter[T], errors: list[str]) -> T | None:
     """Return the validated content of a ledger file, or None after appending its violations to the errors."""
-    label = f"{FOLDER}/{path.name}"
+    label = f"{common.paths.CANDIDATES}/{path.name}"
     try:
         data = store.read_yaml(path)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
@@ -118,14 +117,14 @@ def _candidate(path: Path, errors: list[str]) -> schema.Candidate | None:
     """Return the validated candidate file, after appending its violations and a candidate id that is not the file name."""
     candidate = _read(path, _CANDIDATE, errors)
     if candidate is not None and candidate.id != path.stem:
-        errors.append(f"{FOLDER}/{path.name}: id {candidate.id!r} differs from the file name")
+        errors.append(f"{common.paths.CANDIDATES}/{path.name}: id {candidate.id!r} differs from the file name")
     return candidate
 
 
 def _exclusions(path: Path, errors: list[str]) -> list[tuple[int, schema.CandidateExclusion]]:
     """Return the valid rows of `exclusions.yaml` with their indexes, after appending the violations of the file and its rows."""
     rows = _read(path, _ROWS, errors) or []
-    checked = [(index, _valid(_EXCLUSION, data, f"{FOLDER}/{path.name}", errors, (index,))) for index, data in enumerate(rows)]
+    checked = [(index, _valid(_EXCLUSION, data, f"{common.paths.CANDIDATES}/{path.name}", errors, (index,))) for index, data in enumerate(rows)]
     return [(index, row) for index, row in checked if row is not None]
 
 
@@ -133,13 +132,13 @@ def _check(files: Mapping[str, schema.Candidate | None], exclusions: Iterable[tu
     """Append a violation for every DOI an earlier file holds, every exclusion of no candidate file and every repeated one."""
     owners: dict[str, str] = {}
     errors.extend(
-        f"{FOLDER}/{name}.yaml: doi {candidate.doi!r} is also the doi of {FOLDER}/{owner}.yaml"
+        f"{common.paths.CANDIDATES}/{name}.yaml: doi {candidate.doi!r} is also the doi of {common.paths.CANDIDATES}/{owner}.yaml"
         for name, candidate in files.items()
         if candidate is not None and candidate.doi is not None and (owner := owners.setdefault(candidate.doi, name)) != name
     )
     excluded: set[str] = set()
     for index, exclusion in exclusions:
-        where = f"{FOLDER}/{EXCLUSIONS}: [{index}].candidate: {exclusion.candidate!r}"
+        where = f"{common.paths.CANDIDATES}/{EXCLUSIONS}: [{index}].candidate: {exclusion.candidate!r}"
         if exclusion.candidate not in files:
             errors.append(f"{where} is no candidate")
         if exclusion.candidate in excluded:
@@ -173,13 +172,13 @@ def load(folder: Path) -> Ledger:
         exclusion check.
 
     """
-    directory = folder / FOLDER
+    directory = folder / common.paths.CANDIDATES
     if linked := store.linked_folders(folder):  # nothing is read through a link, and no unused ledger lets a writer write through one
         raise ValueError("\n".join([f"Invalid candidate ledger {directory}:", *(f"- {error}" for error in linked)]))
     if not os.path.lexists(directory):  # only a missing entry is an unused ledger: a link there, dangling or not, refused above
         return Ledger(MappingProxyType({}), ())
     if not directory.is_dir():
-        msg = f"Invalid candidate ledger {directory}:\n- {FOLDER}: not a folder"
+        msg = f"Invalid candidate ledger {directory}:\n- {common.paths.CANDIDATES}: not a folder"
         raise ValueError(msg)
     errors: list[str] = []
     files: dict[str, schema.Candidate | None] = {}
@@ -188,14 +187,17 @@ def load(folder: Path) -> Ledger:
         exclusions = _exclusions(owner, errors)
     else:  # never read as empty: the owner's exclusions would be lost silently
         exclusions = []
-        errors.append(f"{FOLDER}/{EXCLUSIONS}: missing or no regular file; restore it, or create it holding [] once the owner confirms none is lost")
+        errors.append(
+            f"{common.paths.CANDIDATES}/{EXCLUSIONS}: missing or no regular file; "
+            "restore it, or create it holding [] once the owner confirms none is lost"
+        )
     for path in sorted(directory.iterdir()):
         if path == owner:
             continue
         if path.is_file() and path.suffix == ".yaml":
             files[path.stem] = _candidate(path, errors)
         else:
-            errors.append(f"{FOLDER}/{path.name}: not a ledger entry; only <id>.yaml and {EXCLUSIONS} belong here")
+            errors.append(f"{common.paths.CANDIDATES}/{path.name}: not a ledger entry; only <id>.yaml and {EXCLUSIONS} belong here")
     _check(files, exclusions, errors)
     if errors:
         raise ValueError("\n".join([f"Invalid candidate ledger {directory}:", *(f"- {error}" for error in errors)]))
@@ -204,7 +206,7 @@ def load(folder: Path) -> Ledger:
 
 
 def file(folder: Path, candidate_id: str) -> Path:
-    """Return the file `<folder>/candidates/<id>.yaml` of a candidate id, the one place that builds it.
+    """Return the file `<folder>/records/candidates/<id>.yaml` of a candidate id, the one place that builds it.
 
     Raises
     ------
@@ -215,53 +217,11 @@ def file(folder: Path, candidate_id: str) -> Path:
     if not re.fullmatch(schema.OPENALEX_ID_PATTERN, candidate_id):
         msg = f"candidate id {candidate_id!r} does not match {schema.OPENALEX_ID_PATTERN}"
         raise ValueError(msg)
-    return folder / FOLDER / f"{candidate_id}.yaml"
-
-
-def load_files(folder: Path, ids: Iterable[str]) -> Mapping[str, schema.Candidate]:
-    """Load and validate exactly the named candidate files of a project folder, for a stage that works on a few candidates.
-
-    Each file gets the validation `load` applies to it. The ledger-wide rules (a DOI held by two files, the exclusions)
-    are not applied, `exclusions.yaml` and the other files are not read.
-
-    Parameters
-    ----------
-    folder : Path
-        Project folder.
-    ids : Iterable[str]
-        The candidate ids, which name the files `<id>.yaml` (`file`).
-
-    Returns
-    -------
-    Mapping[str, schema.Candidate]
-        The candidates by id, every named one.
-
-    Raises
-    ------
-    ValueError
-        If an id is no OpenAlex id (`file`), before any file is touched; or if a named file is missing or invalid or its
-        candidate's id is not its file name, the message listing every violation.
-
-    """
-    names = list(dict.fromkeys(ids))
-    if invalid := [name for name in names if not re.fullmatch(schema.OPENALEX_ID_PATTERN, name)]:  # all named before a file is touched
-        msg = f"candidate ids {invalid} do not match {schema.OPENALEX_ID_PATTERN}"
-        raise ValueError(msg)
-    paths = {name: file(folder, name) for name in names}
-    errors: list[str] = []
-    found: dict[str, schema.Candidate] = {}
-    for name, path in paths.items():
-        if not path.is_file():
-            errors.append(f"{FOLDER}/{path.name}: no candidate file")
-        elif (candidate := _candidate(path, errors)) is not None:  # a misnamed one has its error: nothing is left out silently
-            found[name] = candidate
-    if errors:
-        raise ValueError("\n".join([f"Invalid candidate files of {folder / FOLDER}:", *(f"- {error}" for error in errors)]))
-    return MappingProxyType(found)
+    return folder / common.paths.CANDIDATES / f"{candidate_id}.yaml"
 
 
 def create(folder: Path) -> None:
-    """Create `candidates/` holding `exclusions.yaml` with `[]`, by one rename of a folder staged beside the project, unless it exists.
+    """Create `records/candidates/` holding `exclusions.yaml` with `[]`, by one rename of a folder staged beside the project, unless it exists.
 
     The first write of the ledger calls it, under the project lock (not checked); module Notes: creation.
 
@@ -273,23 +233,23 @@ def create(folder: Path) -> None:
         If the project folder is a mount point.
 
     """
-    if os.path.lexists(folder / FOLDER):
+    if os.path.lexists(folder / common.paths.CANDIDATES):
         return
     real = Path(os.path.realpath(folder))
     common.locks.require_outside(real.parent)  # staged beside the project, in no project
     if real.parent.stat().st_dev != real.stat().st_dev:
         msg = f"{folder} is a mount point: its ledger is staged in the parent folder, which lies on another file system"
         raise ValueError(msg)
-    staging = Path(tempfile.mkdtemp(prefix=f".{real.name}.{FOLDER}.partial-", dir=real.parent))
+    staging = Path(tempfile.mkdtemp(prefix=f".{real.name}.{common.paths.CANDIDATES.name}.partial-", dir=real.parent))
     common.files.write_new_text(staging / EXCLUSIONS, store.dump_record([]))
-    staging.rename(real / FOLDER)
-    common.files.sync_folder(real)
+    staging.rename(real / common.paths.CANDIDATES)
+    common.files.sync_folder(real / common.paths.RECORDS)
 
 
 def _write(folder: Path, ledger: Ledger, candidate: schema.Candidate) -> Ledger:
     """Write the candidate's file and return the ledger holding it, the candidates in id order."""
     create(folder)
-    store.write_record(file(folder, candidate.id), candidate, temporary=folder / common.locks.SLOT)
+    store.write_record(file(folder, candidate.id), candidate, temporary=folder / common.paths.SLOT)
     return Ledger(MappingProxyType(dict(sorted({**ledger.candidates, candidate.id: candidate}.items()))), ledger.exclusions)
 
 
@@ -347,7 +307,7 @@ def record(folder: Path, ledger: Ledger, found: schema.Candidate) -> tuple[Outco
 
 
 def exclude(folder: Path, ledger: Ledger, candidate_id: str, reason: str) -> Ledger:
-    """Append an owner exclusion of a candidate to `candidates/exclusions.yaml` and return the ledger after the call.
+    """Append an owner exclusion of a candidate to `records/candidates/exclusions.yaml` and return the ledger after the call.
 
     `ledger` is the one `load` or the previous writer call returned, while the caller holds the project lock for its run
     (not checked).
@@ -365,5 +325,5 @@ def exclude(folder: Path, ledger: Ledger, candidate_id: str, reason: str) -> Led
         msg = f"candidate {candidate_id} is excluded already"
         raise ValueError(msg)
     exclusions = (*ledger.exclusions, schema.CandidateExclusion(candidate=candidate_id, reason=reason))
-    store.write_record(folder / FOLDER / EXCLUSIONS, exclusions, temporary=folder / common.locks.SLOT)
+    store.write_record(folder / common.paths.CANDIDATES / EXCLUSIONS, exclusions, temporary=folder / common.paths.SLOT)
     return Ledger(ledger.candidates, exclusions)

@@ -62,6 +62,6 @@ def write_subset(project: Path, full: Path, cited: Path, *, now: dt.datetime) ->
     folder = Path(os.path.realpath(project))
     common.locks.require_local(folder)
     with common.locks.hold_project(folder, build.HELD):
-        path = build.new_target(folder, build.FOLDER, f"{full.stem}-{cited.stem}-cited_{now.strftime(build.STAMP)}.bib")
-        common.files.write_new_bytes(path, selected, temporary=folder / common.locks.SLOT)
+        path = build.new_target(folder, common.paths.OUTPUTS, f"{full.stem}-{cited.stem}-cited_{now.strftime(build.STAMP)}.bib")
+        common.files.write_new_bytes(path, selected, temporary=folder / common.paths.SLOT)
     return path, unknown

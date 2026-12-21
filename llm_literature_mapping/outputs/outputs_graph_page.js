@@ -1,10 +1,10 @@
-/* Renderer of the literature-network page, ported from the page accepted for project A. The page data is the one
-   JSON script element `graph-data`: `dataset` (the payload shapes of the legacy page), `atlas` (topic clusters with
+/* Renderer of the literature-network page. The page data is the one
+   JSON script element `graph-data`: `dataset` (the rows and tables of the payload adapter), `atlas` (topic clusters with
    the build-time regions and positions), `paths` (the build-time routes of the overview), `webAccess`, `ui` (the
    project's vocabulary and labels) and `base` (the extent of the overview). Dataset text reaches the DOM through
    `esc` or text APIs only. */
 const GRAPH=JSON.parse(document.getElementById('graph-data').textContent);
-/* Coordinates are in SVG-world units. Edges are routed against particle nodes
+/* Coordinates are in SVG-world units. Edges are routed against the nodes
    and visible labels; a shared grid keeps re-routing cheap during exploration. */
 const NetLayout = (() => {
   const base = GRAPH.base;
@@ -628,7 +628,7 @@ function clusterOf(id){return clusterAtlas.of[id]||'other'}
 function clusterInfo(id){return clusterAtlas.groups[clusterOf(id)]||{key:'other',label:U.unassigned,short:U.unassigned,color:'var(--graph-cluster-other)'}}
 
 const topicLabel=()=> 'Methodische Leitfrage';
-const topics=new Map(),topicsForGroup=new Map(),legacyQuestions=new Map();
+const topics=new Map(),topicsForGroup=new Map();
 const guideData=D.guides;
 const guideForTask=new Map(guideData.map(row=>[row.task,row.id]));
 for(const row of guideData){
@@ -645,14 +645,11 @@ for(const [item,entries] of Object.entries(D.comparisons)){
   if(ideas[item].question)topic.aliases.add(ideas[item].question);
  }
 }
-[...new Set(D.ideas.map(i=>i.question).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'de')).forEach((q,i)=>{
- legacyQuestions.set('Q'+String(i+1).padStart(3,'0'),q);
-});
 function activateTopic(){S.topic=null;coordinates=getMapCoordinates()}
 // The matrix of the project: column key -> label, and code -> label with the empty cell last.
-const conservationNames=Object.fromEntries(U.matrixColumns);
+const matrixNames=Object.fromEntries(U.matrixColumns);
 const evidenceNames=Object.fromEntries(U.legend);
-const conservationSelection=new Map(),keywordSelection=new Set(),availabilitySelection=new Set();
+const matrixSelection=new Map(),keywordSelection=new Set(),availabilitySelection=new Set();
 let retainedFacetFocus=null,facetOutsideId=null;
 const keywordPapers=new Map(),accessUsers=new Map();
 for(const [pid,label] of Object.entries(D.paperLabels))for(const k of label.keywords){
@@ -663,14 +660,14 @@ for(const e of resourceEdges){
  if(!accessUsers.has(e.resourceId))accessUsers.set(e.resourceId,new Set());
  accessUsers.get(e.resourceId).add(e.workId);
 }
-const facetEnabled=()=>conservationSelection.size>0||keywordSelection.size>0||availabilitySelection.size>0;
-function paperFits(pid,ignoreQuantity=null,ignoreKeyword=null,ignoreAvailability=null){
+const facetEnabled=()=>matrixSelection.size>0||keywordSelection.size>0||availabilitySelection.size>0;
+function paperFits(pid,ignoreColumn=null,ignoreKeyword=null,ignoreAvailability=null){
  const p=originalWorks[pid];if(!p)return false;
  if(S.tags.size&&!p.tags.some(tag=>S.tags.has(tag)))return false;
  for(const key of availabilitySelection){
   if(key!==ignoreAvailability&&!D.availability[pid][key].length)return false;
  }
- for(const [q,codes] of conservationSelection){if(q!==ignoreQuantity&&!p.conservation[q].split('+').some(code=>codes.has(code)))return false}
+ for(const [column,codes] of matrixSelection){if(column!==ignoreColumn&&!p.matrix[column].split('+').some(code=>codes.has(code)))return false}
  const terms=D.paperLabels[pid].keywords;
  for(const k of keywordSelection){if(k!==ignoreKeyword&&!terms.includes(k))return false}
  return true;
@@ -681,13 +678,13 @@ function tagMatches(pid){
  return paperFits(pid);
 }
 function resetPaperFacets(){
- conservationSelection.clear();keywordSelection.clear();availabilitySelection.clear();
+ matrixSelection.clear();keywordSelection.clear();availabilitySelection.clear();
  const text=$('#keywordQuery');if(text)text.value='';
 }
 function paintFacetControls(){
  const result=D.papers.filter(p=>paperFits(p.id));
  const message=result.length+' '+(result.length===1?'passende Arbeit':'passende Arbeiten');
- const counts=[['#conserveTitle',U.matrixLabel,conservationSelection.size],['#keywordTitle','Schlagwörter',keywordSelection.size],['#availabilityTitle','Code & Gewichte',availabilitySelection.size]];
+ const counts=[['#matrixTitle',U.matrixLabel,matrixSelection.size],['#keywordTitle','Schlagwörter',keywordSelection.size],['#availabilityTitle','Code & Gewichte',availabilitySelection.size]];
  for(const [id,title,n] of counts){
   const el=$(id);el.textContent=n?title+' ('+n+')':title;el.classList.toggle('facetOn',!!n);
  }
@@ -699,19 +696,19 @@ function paintFacetControls(){
   const count=D.papers.filter(p=>D.availability[p.id][key].length&&paperFits(p.id,null,null,key)).length;
   input.closest('label').querySelector('small').textContent=count;
  }
- $('#clearConservation').disabled=!conservationSelection.size;$('#clearKeywords').disabled=!keywordSelection.size;
- for(const row of $('#conserveChoices').querySelectorAll('[data-quantity]')){
-  const key=row.dataset.quantity,counts=new Map();
+ $('#clearMatrix').disabled=!matrixSelection.size;$('#clearKeywords').disabled=!keywordSelection.size;
+ for(const row of $('#matrixChoices').querySelectorAll('[data-matrix-row]')){
+  const key=row.dataset.matrixRow,counts=new Map();
   for(const paper of D.papers){
    if(paperFits(paper.id,key)){
-    for(const code of paper.conservation[key].split('+'))counts.set(code,(counts.get(code)||0)+1);
+    for(const code of paper.matrix[key].split('+'))counts.set(code,(counts.get(code)||0)+1);
    }
   }
   for(const input of row.querySelectorAll('input')){
-   const code=input.value,selected=conservationSelection.get(key)?.has(code)||false;
+   const code=input.value,selected=matrixSelection.get(key)?.has(code)||false;
    input.checked=selected;
    const label=input.closest('label'),n=counts.get(code)||0;
-   label.title=conservationNames[key]+' · '+evidenceNames[code]+' · '+n+' '+(n===1?'Arbeit':'Arbeiten');
+   label.title=matrixNames[key]+' · '+evidenceNames[code]+' · '+n+' '+(n===1?'Arbeit':'Arbeiten');
    label.classList.toggle('zero',!n);
    input.setAttribute('aria-label',label.title);
   }
@@ -756,18 +753,18 @@ function changeKeyword(word){
 }
 function initPaperFacets(){
  const codes=Object.keys(evidenceNames).filter(code=>!code.includes('+')),shortCode=code=>code===U.emptyCell?U.emptyShort:code;  // a combined cell matches each of its codes
- $('#conserveHeading').textContent=U.matrixLabel;$('#conserveDrop').hidden=!U.matrixColumns.length;
- $('#conserveChoices').innerHTML='<table><thead><tr><th scope="col">Grösse</th>'+codes.map(code=>'<th scope="col" title="'+esc(evidenceNames[code])+'">'+esc(shortCode(code))+'</th>').join('')+'</tr></thead><tbody>'+Object.entries(conservationNames).map(([q,name])=>'<tr data-quantity="'+esc(q)+'"><th scope="row">'+esc(name)+'</th>'+codes.map(code=>'<td><label><input type="checkbox" data-conservation="'+esc(q)+'" value="'+esc(code)+'"></label></td>').join('')+'</tr>').join('')+'</tbody></table>';
+ $('#matrixHeading').textContent=U.matrixLabel;$('#matrixDrop').hidden=!U.matrixColumns.length;
+ $('#matrixChoices').innerHTML='<table><thead><tr><th scope="col"></th>'+codes.map(code=>'<th scope="col" title="'+esc(evidenceNames[code])+'">'+esc(shortCode(code))+'</th>').join('')+'</tr></thead><tbody>'+Object.entries(matrixNames).map(([column,name])=>'<tr data-matrix-row="'+esc(column)+'"><th scope="row">'+esc(name)+'</th>'+codes.map(code=>'<td><label><input type="checkbox" data-matrix-column="'+esc(column)+'" value="'+esc(code)+'"></label></td>').join('')+'</tr>').join('')+'</tbody></table>';
  $('#evidenceKey').innerHTML=evidenceKeyMarkup();
  $('#keywordChoices').innerHTML=Object.entries(D.keywordGroups).map(([name,words])=>'<fieldset><legend>'+esc(name)+'</legend><div class="keywordOptions">'+words.map(k=>'<label><input type="checkbox" data-kw="'+esc(k)+'"><span>'+esc(k)+'</span><small></small></label>').join('')+'</div></fieldset>').join('');
  $('#keywordQuery').addEventListener('input',paintFacetControls);
  $('#keywordChoices').addEventListener('change',e=>{const k=e.target.dataset.kw;if(k)changeKeyword(k)});
- $('#conserveChoices').addEventListener('change',e=>{
-  const input=e.target,q=input.dataset.conservation;
-  if(!q)return;
-  const codes=conservationSelection.get(q)||new Set();
+ $('#matrixChoices').addEventListener('change',e=>{
+  const input=e.target,column=input.dataset.matrixColumn;
+  if(!column)return;
+  const codes=matrixSelection.get(column)||new Set();
   if(input.checked)codes.add(input.value);else codes.delete(input.value);
-  if(codes.size)conservationSelection.set(q,codes);else conservationSelection.delete(q);
+  if(codes.size)matrixSelection.set(column,codes);else matrixSelection.delete(column);
   updatePaperFacets(!input.checked);
  });
  $('#availabilityChoices').addEventListener('change',event=>{
@@ -777,7 +774,7 @@ function initPaperFacets(){
   updatePaperFacets(!input.checked);
  });
  $('#clearAvailability').onclick=()=>{availabilitySelection.clear();updatePaperFacets(true)};
- $('#clearConservation').onclick=()=>{conservationSelection.clear();updatePaperFacets(true)};
+ $('#clearMatrix').onclick=()=>{matrixSelection.clear();updatePaperFacets(true)};
  $('#clearKeywords').onclick=()=>{keywordSelection.clear();$('#keywordQuery').value='';updatePaperFacets(true)};
  $('#clearEmptyFacets').onclick=()=>{resetPaperFacets();updatePaperFacets(true)};
  document.addEventListener('click',e=>{
@@ -793,9 +790,9 @@ function initPaperFacets(){
     }
    }
   }
-  for(const id of ['#conserveDrop','#keywordDrop','#availabilityDrop'])if(!e.target.closest(id))$(id).open=false;
+  for(const id of ['#matrixDrop','#keywordDrop','#availabilityDrop'])if(!e.target.closest(id))$(id).open=false;
  });
- for(const id of ['#conserveDrop','#keywordDrop','#availabilityDrop'])$(id).addEventListener('toggle',()=>{
+ for(const id of ['#matrixDrop','#keywordDrop','#availabilityDrop'])$(id).addEventListener('toggle',()=>{
   if($(id).open){paintFacetControls();for(const other of document.querySelectorAll('.toolbar details.drop'))if(other!==$(id))other.open=false}
  });
  paintFacetControls();
@@ -827,15 +824,17 @@ function evidenceKeyMarkup(){
  return '<div class="evidenceKey">'+Object.entries(evidenceNames).map(([code,label])=>'<span><b>'+esc(code===U.emptyCell?U.emptyShort:code)+'</b> '+esc(label)+'</span>').join('')+'</div>';
 }
 function paperEvidenceBlock(id){
- const p=originalWorks[id],rated=Object.values(p.conservation).some(v=>v!==U.emptyCell),scope=D.conservationScope?.[id];
+ if(!U.matrixColumns.length)return ''; // a project without a matrix shows no rating line, as it hides the matrix filter
+ const p=originalWorks[id],rated=Object.values(p.matrix).some(v=>v!==U.emptyCell),scope=D.matrixScope?.[id];
  if(!rated)return '<p class="noEvidence">'+esc(U.matrixLabel+' · '+evidenceNames[U.emptyCell])+'</p>';
- const cells=Object.entries(conservationNames).map(([q,name])=>{
-  const code=p.conservation[q],label=evidenceNames[code],short=code===U.emptyCell?U.emptyShort:code;
-  return '<div title="'+esc(label)+'"><dt>'+esc(name)+'</dt><dd><abbr data-code="'+esc(code)+'" title="'+esc(label)+'">'+esc(short)+'</abbr></dd></div>';
+ const cells=Object.entries(matrixNames).map(([column,name])=>{
+  const code=p.matrix[column],label=evidenceNames[code],short=code===U.emptyCell?U.emptyShort:code;
+  const tint=Object.hasOwn(U.codeColours,code)?U.codeColours[code]:null; // a code the project coloured: light and dark value, switched by the theme
+  return '<div title="'+esc(label)+'"><dt>'+esc(name)+'</dt><dd><abbr title="'+esc(label)+'"'+(tint?' data-coloured style="--code-light:'+esc(tint.light)+';--code-dark:'+esc(tint.dark)+'"':'')+'>'+esc(short)+'</abbr></dd></div>';
  }).join('');
- return '<section class="conservationCard" aria-label="'+esc(U.matrixLabel)+'"><div class="conservationCaption">'+esc(U.matrixLabel)+'</div><dl class="compactConservation">'+cells+'</dl>'+(scope?'<p class="scopeNote">'+esc(scope)+'</p>':'')+'<details class="evidenceCodes"><summary>Kürzel erklären</summary>'+evidenceKeyMarkup()+'</details></section>';
+ return '<section class="matrixCard" aria-label="'+esc(U.matrixLabel)+'"><div class="matrixCaption">'+esc(U.matrixLabel)+'</div><dl class="compactMatrix">'+cells+'</dl>'+(scope?'<p class="scopeNote">'+esc(scope)+'</p>':'')+'<details class="evidenceCodes"><summary>Kürzel erklären</summary>'+evidenceKeyMarkup()+'</details></section>';
 }
-// Evidence status (decision 3): the map stays unmarked; the details list every item with its status and locators,
+// Evidence status: the map stays unmarked; the details list every item with its status and locators,
 // and the legend filter dims what does not match. Missing is counted apart from unverified.
 const checkStates=['all','verified','unverified','missing'];
 const checkSet=statuses=>new Set(statuses.filter(Boolean));
@@ -865,12 +864,16 @@ function checkCounts(){
  return counts;
 }
 const statusChip=s=>'<span class="checkChip" data-status="'+esc(s)+'">'+esc(U.check.status[s])+'</span>';
-// Page, place and quote of every locator of an item; «Zitat fehlt» where a quote it needs is missing.
+// Page, place and quote of every locator of an item; the "no quote" label (`noQuote`) where a quote it needs is missing. Its
+// further passages follow collapsed; one the code did not find in the PDF text carries the `unverified` chip.
+const locatorPlace=l=>[l.page?U.check.page+' '+l.page:'',l.place||''].filter(Boolean).map(esc).join(' · ');
 function checkLocators(i){
  const none=' <span class="checkNote">'+esc(U.check.noQuote)+'</span>';
- const rows=i.locators.map(l=>'<div class="checkLocator">'+[l.page?U.check.page+' '+l.page:'',l.place||''].filter(Boolean).map(esc).join(' · ')+
-  (l.quote?' <q>'+esc(l.quote)+'</q>':i.status==='verified'?'':none)+'</div>').join('');
- return rows||(i.status==='verified'?'':'<div class="checkLocator">'+none+'</div>');
+ const rows=i.locators.map(l=>'<div class="checkLocator">'+locatorPlace(l)+(l.quote?' <q>'+esc(l.quote)+'</q>':i.status==='verified'?'':none)+'</div>').join('');
+ const further=i.supporting||[];
+ const more=further.length?'<details class="moreLocators"><summary>'+esc(further.length===1?U.check.furtherOne:U.check.furtherMany.replace('{n}',further.length))+'</summary>'+
+  further.map(l=>'<div class="checkLocator">'+locatorPlace(l)+' <q>'+esc(l.quote)+'</q>'+(l.status==='verified'||l.status==='verified_normalized'?'':' '+statusChip('unverified'))+'</div>').join('')+'</details>':'';
+ return (rows||(i.status==='verified'?'':'<div class="checkLocator">'+none+'</div>'))+more;
 }
 // The status and locators of the evidence item of a shown connection.
 function checkProof(x){
@@ -1684,6 +1687,25 @@ function renderTags(){
  tagSummary.title=S.tags.size?[...S.tags].join(', '):'Methoden auswählen';
 }
 const cap=(v,a,b)=>Math.min(b,Math.max(a,v));
+// Region outlines from the geometry: convex counter-clockwise polygons of [x, y] points around their nodes (layout_outline).
+const outlinePath=points=>'M'+points.map(p=>p[0]+','+p[1]).join('L')+'Z';
+function outlineBox(points){ // bounding box, its centre and half sides
+ let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+ for(const [x,y] of points){x0=Math.min(x0,x);y0=Math.min(y0,y);x1=Math.max(x1,x);y1=Math.max(y1,y)}
+ return {x0,y0,x1,y1,x:(x0+x1)/2,y:(y0+y1)/2,rx:(x1-x0)/2,ry:(y1-y0)/2};
+}
+const outlineSupport=(points,nx,ny)=>points.reduce((best,p)=>p[0]*nx+p[1]*ny>best[0]*nx+best[1]*ny?p:best); // farthest along (nx, ny)
+function outlineDistance(points,x,y){ // 0 inside or on the outline, else the distance to its nearest edge
+ let inside=true,d=Infinity;
+ for(let i=0;i<points.length;i++){
+  const [ax,ay]=points[i],[bx,by]=points[(i+1)%points.length],ex=bx-ax,ey=by-ay,t=cap(((x-ax)*ex+(y-ay)*ey)/(ex*ex+ey*ey||1),0,1);
+  if(ex*(y-ay)-ey*(x-ax)<0)inside=false;
+  d=Math.min(d,Math.hypot(x-ax-t*ex,y-ay-t*ey));
+ }
+ return inside?0:d;
+}
+// The frame a region's caption and the fit read: the outline's bounding box, or a compact view's own ellipse frame.
+const regionFrame=c=>c.outline&&!c.sector&&!c.wedge?outlineBox(c.outline):{x:c.x,y:c.y,rx:c.rx,ry:c.ry,x0:c.x-c.rx,y0:c.y-c.ry,x1:c.x+c.rx,y1:c.y+c.ry};
 const clusterBar=document.getElementById('clusterBar');
 const groupCircles=Object.values(clusterAtlas.groups);
 let clusterDrawKey='';
@@ -1697,7 +1719,8 @@ function syncClusterContext(){
  const c=clusterInfo(id),tags=clusterAtlas.also[id]||[];
  box.hidden=false;
  const secondary=tags.length?' · Weitere Themen: '+tags.map(k=>clusterAtlas.groups[k]?.short||'').filter(Boolean).map(esc).join(', '):'';
- box.innerHTML=groupSwatch(c)+'<strong>'+esc(c.label)+'</strong> · '+esc(clusterEvidence(id))+secondary;
+ const sub=clusterAtlas.sub[id]?' › '+esc(clusterAtlas.sub[id]):'';
+ box.innerHTML=groupSwatch(c)+'<strong>'+esc(c.label)+'</strong>'+sub+' · '+esc(clusterEvidence(id))+secondary;
 }
 function activeRegions(){
  if(mapLayoutMode==='radial'&&!(S.localMode&&S.localCompact))return [];
@@ -1709,7 +1732,7 @@ function activeRegions(){
  return groupCircles.filter(c=>visible.has(c.key));
 }
 const themeTextCanvas=document.createElement('canvas').getContext('2d');
-// A cluster name's font size in map units in every view, as on the accepted page: 11.7 px on screen at overview scales,
+// A cluster name's font size in map units in every view: 11.7 px on screen at overview scales,
 // growing with the map from a scale of 0.78 on.
 function clusterNameSize(scale){return Math.max(15,11.7/scale)}
 function themeLines(label,available,size){
@@ -1788,7 +1811,7 @@ function drawClusterRegions(){
   w:badgeRect.width/scale,h:badgeRect.height/scale
  }:null;
  const badgeKey=badge?[badge.x,badge.y,badge.w,badge.h].map(n=>Math.round(n*scale)).join('/'):'';
- const key=[+compact,badgeKey,lastGeometry,Math.round(size*5),...[view.x,view.y,view.width,view.height].map(x=>Math.round(x*scale)),...regions.map(c=>[c.key,c.x,c.y,c.rx,c.ry,c.sid||''].join('/'))].join('|');
+ const key=[+compact,badgeKey,lastGeometry,Math.round(size*5),...[view.x,view.y,view.width,view.height].map(x=>Math.round(x*scale)),...regions.map(c=>[c.key,c.x,c.y,c.sector?c.rx+'/'+c.ry:(c.outline||[]).join(';'),c.sid||''].join('/'))].join('|');
  if(key===clusterDrawKey){
   if(compact&&holder.compactCaptionNodes!==$('#nodes').firstElementChild)settleCompactCaptions(holder);
   return;
@@ -1800,35 +1823,35 @@ function drawClusterRegions(){
   return [{x:n.x-r,y:n.y-r,w:2*r,h:2*r},...(label?[label]:[])];
  });
  holder.innerHTML=regions.map(c=>{
-  const text=c.label;
-  const width=Math.max(96/scale,Math.min(2*c.rx*.86,295/scale)),lines=themeLines(text,width,size);
+  const text=c.label,f=regionFrame(c);
+  const width=Math.max(96/scale,Math.min(2*f.rx*.86,295/scale)),lines=themeLines(text,width,size);
   const w=Math.max(...lines.map(line=>themeTextCanvas.measureText(line).width)),h=dy*lines.length;
-  const y0=c.y-c.ry+Math.max(compact?7:17,3/scale),gap=4/scale;
+  const y0=f.y-f.ry+Math.max(compact?7:17,3/scale),gap=4/scale;
   let box,score=Infinity;
   // Keep the full caption in frame when its cluster centre is visible. This
-  // matters on phones, where names can extend beyond a small ellipse.
-  const inFrame=view.width>0&&c.x>=view.x&&c.x<=view.x+view.width&&c.y>=view.y&&c.y<=view.y+view.height;
+  // matters on phones, where names can extend beyond a small region.
+  const inFrame=view.width>0&&f.x>=view.x&&f.x<=view.x+view.width&&f.y>=view.y&&f.y<=view.y+view.height;
   const shifts=[[0,0],[0,h+gap],[0,-h-gap],[-w*.45,0],[w*.45,0],[0,2*(h+gap)],[0,-2*(h+gap)],
                 [-w*.55,h+gap],[w*.55,h+gap],[-w*.55,-h-gap],[w*.55,-h-gap]];
   if(badge){
-   shifts.push([0,badge.y-y0-h-3*gap],[badge.x+badge.w+3*gap-c.x+w/2,0]);
+   shifts.push([0,badge.y-y0-h-3*gap],[badge.x+badge.w+3*gap-f.x+w/2,0]);
   }
-  const below=c.ry*2+gap;
-  shifts.push([0,below],[-c.rx-w/2-gap,c.ry-h/2],[c.rx+w/2+gap,c.ry-h/2]);
+  const below=f.ry*2+gap;
+  shifts.push([0,below],[-f.rx-w/2-gap,f.ry-h/2],[f.rx+w/2+gap,f.ry-h/2]);
   for(const sign of [-1,1])for(const fraction of [.5,.8,1.1]){
-   shifts.push([sign*c.rx*fraction,-h-gap],[sign*c.rx*fraction,below],
-               [sign*(c.rx+w/2+gap),c.ry-h/2+c.ry*(fraction-.8)]);
+   shifts.push([sign*f.rx*fraction,-h-gap],[sign*f.rx*fraction,below],
+               [sign*(f.rx+w/2+gap),f.ry-h/2+f.ry*(fraction-.8)]);
   }
   if(inFrame&&scale<.035){
    // On a phone a two-line caption can be wider than its entire cluster.
    // Offer spare viewport cells as fallbacks after all nearby positions.
    for(let i=0;i<=9;i++)for(let j=0;j<=9;j++){
     const tx=view.x+gap+(view.width-2*gap-w)*i/9,ty=view.y+gap+(view.height-2*gap-h)*j/9;
-    shifts.push([tx-c.x+w/2,ty-y0]);
+    shifts.push([tx-f.x+w/2,ty-y0]);
    }
   }
   for(const [dx,off] of shifts){
-   let px=c.x-w/2+dx,py=y0+off;
+   let px=f.x-w/2+dx,py=y0+off;
    if(inFrame){
     px=cap(px,view.x+gap,view.x+view.width-gap-w);
     py=cap(py,view.y+gap,view.y+view.height-gap-h);
@@ -1838,14 +1861,14 @@ function drawClusterRegions(){
    const pad=Math.max(2/scale,size*.12),safe={x:px-pad,y:py-pad,w:w+2*pad,h:h+2*pad};
    const hidden=obstacles.reduce((acc,b)=>acc+intersection(safe,b),0);
    const covered=badge?intersection(safe,badge):0;
-   const cost=(covered?1e12+covered:0)+area*2e6+hidden*1e4+(Math.abs(px-c.x+w/2)+Math.abs(py-y0))*.2+Math.abs(dx)+Math.abs(off);
+   const cost=(covered?1e12+covered:0)+area*2e6+hidden*1e4+(Math.abs(px-f.x+w/2)+Math.abs(py-y0))*.2+Math.abs(dx)+Math.abs(off);
    if(cost<score){score=cost;box=next}
    if(!covered&&!area&&!hidden&&!dx&&!off)break;
   }
   placed.push(box);
   const x=box.x+box.w/2;
   const words=lines.map((line,i)=>'<tspan x="'+x+'" y="'+(box.y+size+i*dy)+'">'+esc(line)+(i<lines.length-1?' ':'')+'</tspan>').join('');
-  return '<g data-region="'+esc(c.key)+'" aria-label="'+esc(text)+'">'+(c.sector?'<path d="'+sectorPath(c)+'" stroke-linejoin="round"':'<ellipse cx="'+c.x+'" cy="'+c.y+'" rx="'+c.rx+'" ry="'+c.ry+'"')+' fill="'+c.color+'" fill-opacity=".045" stroke="'+c.color+'" stroke-opacity=".62" stroke-width="1.15" vector-effect="non-scaling-stroke"/>'+
+  return '<g data-region="'+esc(c.key)+'" aria-label="'+esc(text)+'">'+(c.sector?'<path d="'+sectorPath(c)+'" stroke-linejoin="round"':'<path d="'+outlinePath(c.outline)+'"')+' fill="'+c.color+'" fill-opacity=".045" stroke="'+c.color+'" stroke-opacity=".62" stroke-width="1.15" vector-effect="non-scaling-stroke"/>'+
    '<text text-anchor="middle" font-size="'+size+'" font-weight="650" fill="'+c.color+'" stroke="var(--graph-cluster-halo)" stroke-width="'+size*.25+'" stroke-linejoin="round" paint-order="stroke">'+words+'</text></g>';
  }).join('');
  if(compact)settleCompactCaptions(holder);
@@ -1860,11 +1883,31 @@ function isolateCluster(key){
  if(next&&scene.nodes.length)frameLocalNodes(1);else if(!next)fitAll();
  paintNetwork();updateDetail();
 }
+let clusterTabWidth=-1,clusterTabFrame=0;
+function fitClusterTabs(){ // as many tabs per row as fit with every name on at most two lines; a new row only before a third
+ const width=clusterBar.clientWidth,tabs=[...clusterBar.querySelectorAll('.clusterJump:not(.allClusters)')];
+ if(!width||width===clusterTabWidth||!tabs.length||matchMedia('(max-width:560px)').matches)return;
+ clusterTabWidth=width;
+ const height=clusterBar.offsetHeight;
+ const lines=tab=>{ // a name wider than its tab (one long word) counts as too long
+  const box=tab.getBoundingClientRect(),range=document.createRange();range.selectNodeContents(tab.lastElementChild);
+  const rects=[...range.getClientRects()];
+  return rects.some(r=>r.right>box.right+.5)?Infinity:new Set(rects.map(r=>Math.round(r.top))).size;
+ };
+ const set=(columns,rows)=>{clusterBar.style.setProperty('--cluster-columns',String(columns));clusterBar.style.setProperty('--cluster-rows',String(rows))};
+ for(let n=tabs.length;n>=1;n--){
+  const rows=Math.ceil(tabs.length/n);
+  set(n,rows);
+  if(n===1||tabs.every(tab=>lines(tab)<=2)){set(Math.ceil(tabs.length/rows),rows);break} // even rows, never narrower
+ }
+ if(clusterBar.offsetHeight!==height){sizeMapWindow();refreshMapFrame()} // the ribbon's height moves the map down or up
+}
 function syncClusterNav(){
  drawClusterRegions();
  if(!clusterBar.children.length){
   clusterBar.innerHTML='<span class="clusterTitle">Themencluster</span><button type="button" data-cluster="" class="clusterJump allClusters" title="Alle Themencluster einblenden">Alle</button>'+
    groupCircles.map(c=>'<button type="button" data-cluster="'+esc(c.key)+'" class="clusterJump" title="'+esc(c.label)+' · '+c.size+' Knoten dieses Clusters isolieren">'+groupSwatch(c)+'<span>'+esc(c.label)+'</span></button>').join('');
+  new ResizeObserver(()=>{cancelAnimationFrame(clusterTabFrame);clusterTabFrame=requestAnimationFrame(fitClusterTabs)}).observe(clusterBar);
   clusterBar.addEventListener('click',event=>{
    const b=event.target.closest('button[data-cluster]');if(b)isolateCluster(b.dataset.cluster);
   });
@@ -1883,7 +1926,7 @@ function fitBounds(){
   return b?{l:Math.min(n.x-r,b.box.x),r:Math.max(n.x+r,b.box.x+b.box.w),t:Math.min(n.y-r,b.box.y),b:Math.max(n.y+r,b.box.y+b.box.h)}:{l:n.x-r,r:n.x+r,t:n.y-r,b:n.y+r};
  });
  if((!S.localMode&&(clusterScope||scene.ids.length===clusterCoordinates.size))||(S.localMode&&S.localCompact)){
-  for(const c of activeRegions())bounds.push({l:c.x-c.rx,r:c.x+c.rx,t:c.y-c.ry,b:c.y+c.ry});
+  for(const c of activeRegions()){const f=regionFrame(c);bounds.push({l:f.x0,r:f.x1,t:f.y0,b:f.y1})}
  }
  if(mapLayoutMode==='radial'&&!S.localMode&&!clusterScope&&scene.ids.length===clusterCoordinates.size){
   const a=radialAtlas();bounds.push({l:-1.22*a.radius*a.stretch,r:1.22*a.radius*a.stretch,t:-1.23*a.radius,b:1.23*a.radius});
@@ -1903,7 +1946,7 @@ function applyCamera(){
  const v=viewport(),k=physicalScale(),w=v.w/k,h=v.h/k;
  S.zoom=S.fit.w/w;
  S.fit.h=S.fit.w*v.h/v.w;
- svg.setAttribute('viewBox',[S.cam.x-w/2,S.cam.y-h/2,w,h].join(' '));const scale=physicalScale();$('#zoomValue').textContent=Math.round(scale*100)+'\u202f%';if(scale>=.79)lastReadingCenter={x:S.cam.x,y:S.cam.y};syncMapScroll();syncClusterNav()}
+ svg.setAttribute('viewBox',[S.cam.x-w/2,S.cam.y-h/2,w,h].join(' '));const scale=physicalScale();if(scale>=.79)lastReadingCenter={x:S.cam.x,y:S.cam.y};syncMapScroll();syncClusterNav()}
 // A fit first sizes the map window to the page as it stands (the first camera fills the cluster strip above the map):
 // a later resize keeps the centre and scale and would cut the edges of a frame fitted to the older window.
 function fitAll(){sizeMapWindow();if((S.localMode||clusterScope)&&S.fit){frameLocalNodes(1);return}fitBounds();cameraTo(1,S.fit.x,S.fit.y)}
@@ -1984,7 +2027,7 @@ const neighborEllipseMaps=new WeakMap();
 function compactThemeMap(anchor,paths,source,links){
  // Radial neighbourhood: the selection sits in the centre and every further step lies on the next ring.
  // The rings are rounded rectangles (superellipses) whose width follows the shape of the map window.
- // Each theme cluster owns its own angular range, labels point outwards, and every node is pushed along
+ // Each topic cluster owns its own angular range, labels point outwards, and every node is pushed along
  // its ring until its marker and label touch nothing else. The arrows therefore run straight from the centre.
  const EXP=.5,TAU=2*Math.PI,cells=new Map(),boxes=new Map(),regions=new Map(),entry=new Map();
  const NODE_GAP=9,BAND_PAD=13,CLUSTER_GAP=18;
@@ -2266,7 +2309,7 @@ function labelPositions(nodes){
   // Every natural cluster slot owns one aligned label. This keeps author lines
   // from growing into the next slot at tiny overview scales in Qt/Chromium.
   // A node at its build-time position takes the build-time label of the geometry, which keeps clear of every other:
-  // its lines in the font of their roles (a work's title, citation and keywords as the accepted page draws them).
+  // its lines in the font of their roles (a work's title, citation and keywords).
   const metrics=clusterAtlas.labelMetrics;
   return new Map(nodes.map(n=>{
    const g=clusterAtlas.labels[n.id],q=clusterAtlas.positions[n.id];
@@ -2350,9 +2393,10 @@ function diagramNodes(){
    '<circle class="yearTierRing" aria-hidden="true" pointer-events="none" data-tier="'+esc(tier)+'" cx="'+n.x+'" cy="'+n.y+'" r="'+(r+Math.min(18,1.8/scale))+'" fill="none" stroke="'+tierStatus['tier'+tier].stroke+'" stroke-width="1.55" '+(ring===1?'stroke-dasharray="2.8 1.8" ':'')+'vector-effect="non-scaling-stroke"/>':'';
   const categoryMark=r*scale>=6?nodeCategoryMark(categoryKey,n.x,n.y,r):'';
   const selectionRing=focus?'<circle cx="'+n.x+'" cy="'+n.y+'" class="selectionRing" r="'+(r+Math.max(4,2.8/scale))+'" fill="none" stroke="var(--graph-selection)" stroke-width="1.65" vector-effect="non-scaling-stroke"/>':'';
-  return '<g class="node '+(focus?'active':'')+'"'+(facetOutsideId===id?' data-filter-exception="true"':'')+' data-id="'+esc(id)+'" data-node="'+esc(id)+'" data-kind="'+(t?'topic':m?'methodGroup':g?'approach':resourceById[id]?'resource':'paper')+'"'+meta+' role="button" tabindex="0" aria-label="'+esc(title+' · '+degreeText(nodeDegrees(id)))+'" aria-pressed="'+focus+'"><title>'+esc(title)+' · '+esc(degreeText(nodeDegrees(id)))+'</title>'+selectionRing+yearTierRing+
-   '<circle fill="transparent" cx="'+n.x+'" cy="'+n.y+'" r="'+Math.max(r+3,5.1/scale)+'"/>'+nodeShape(n,r,shapeOf(id))+' fill="'+fill+'" stroke="'+stroke+'"/>'+categoryMark+
-   '<rect class="labelhit" x="'+lab.box.x+'" y="'+lab.box.y+'" width="'+lab.w+'" height="'+lab.h+'" fill="transparent"/><text class="nlabel"'+(lab.align==='end'?' text-anchor="end"':lab.align==='middle'?' text-anchor="middle"':'')+' fill="'+ink+'" font-size="'+lab.size+'" font-weight="'+lab.weight+'">'+spans+'</text></g>';
+  // The label comes first, so the halo behind its text never covers its own node's shape or rings.
+  const label='<rect class="labelhit" x="'+lab.box.x+'" y="'+lab.box.y+'" width="'+lab.w+'" height="'+lab.h+'" fill="transparent"/><text class="nlabel"'+(lab.align==='end'?' text-anchor="end"':lab.align==='middle'?' text-anchor="middle"':'')+' fill="'+ink+'" font-size="'+lab.size+'" font-weight="'+lab.weight+'">'+spans+'</text>';
+  return '<g class="node '+(focus?'active':'')+'"'+(facetOutsideId===id?' data-filter-exception="true"':'')+' data-id="'+esc(id)+'" data-node="'+esc(id)+'" data-kind="'+(t?'topic':m?'methodGroup':g?'approach':resourceById[id]?'resource':'paper')+'"'+meta+' role="button" tabindex="0" aria-label="'+esc(title+' · '+degreeText(nodeDegrees(id)))+'" aria-pressed="'+focus+'"><title>'+esc(title)+' · '+esc(degreeText(nodeDegrees(id)))+'</title>'+label+selectionRing+yearTierRing+
+   '<circle fill="transparent" cx="'+n.x+'" cy="'+n.y+'" r="'+Math.max(r+3,5.1/scale)+'"/>'+nodeShape(n,r,shapeOf(id))+' fill="'+fill+'" stroke="'+stroke+'"/>'+categoryMark+'</g>';
  }).join('');
 }
 let pathEls=new Map(),nodeEls=new Map(),wireCache=new Map(),lastGeometry='';
@@ -2381,6 +2425,7 @@ function drawPaths(){
  $('#wires').innerHTML=scene.wires.map(({e,route})=>'<path class="link-hit" data-edge="'+esc(e.id)+'" d="'+route.d+'" fill="none" stroke="transparent" stroke-width="11" pointer-events="stroke"/>').join('');
  pathEls=new Map(Array.from($('#paths').children).map(el=>[el.dataset.id,el]));
 }
+const EDGE_REST=.8; // resting edges a fifth quieter than their base (here and in the cluster map's weight strengths); a selection's emphasis and dimming keep their values
 function highlight(){
  const chosen=S.hover||S.sel,edgeFocus=S.hoverEdge||S.edge,direct=scene.edges.find(e=>e.id===edgeFocus),near=new Set(),lit=new Set();
  if(chosen)lit.add(chosen);
@@ -2389,8 +2434,8 @@ function highlight(){
  const active=Boolean(direct||chosen),scale=physicalScale(),small=scale<.48;
  for(const w of scene.wires){const el=pathEls.get(w.e.id),t=w.e.t,strong=near.has(w.e.id);if(!el)continue;
   const quietLiterature=mapLayoutMode==='radial'&&!S.localMode&&['cites','compares','extends'].includes(t);
-  const normal=quietLiterature?.065:t==='task'?.75:t==='belongs'?.41:t==='cites'?.24:t==='extends'||t==='compares'?.32:.5;
-  el.style.opacity=active?(strong?1:S.localMode&&!edgeFocus?Math.max(.28,normal):.075):normal;
+  const base=quietLiterature?.065:t==='task'?.75:t==='belongs'?.41:t==='cites'?.24:t==='extends'||t==='compares'?.32:.5;
+  el.style.opacity=active?(strong?1:S.localMode&&!edgeFocus?Math.max(.28,base):.075):EDGE_REST*base;
   el.setAttribute('stroke-width',strong?Math.max(2.8,1.6/scale):t==='belongs'||t==='cites'?(small?1.8:1.3):2.0);
  }
  for(const n of scene.nodes){const el=nodeEls.get(n.id);if(!el)continue;el.style.opacity=active&&!lit.has(n.id)&&(!S.localMode||edgeFocus)?.60:1;
@@ -2870,7 +2915,8 @@ function sizeMapWindow(){
  }
  const y=visual.getBoundingClientRect().top+(immersive?0:window.scrollY),below=footerSpace;
  const readingHeight=arch&&!immersive?stageArchReadingHeight():0;
- const h=Math.round(Math.max(readingHeight,window.innerWidth<=650?170:190,window.innerHeight-y-below));
+ // full screen also keeps the panel's bottom border inside the window; flooring keeps a fraction from adding a scrollbar
+ const h=Math.floor(Math.max(readingHeight,window.innerWidth<=650?170:190,window.innerHeight-y-below-(immersive?panel.clientTop:0)));
  const height=h+'px';
  if(visual.style.getPropertyValue('--map-window')!==height)visual.style.setProperty('--map-window',height);
 }
@@ -3105,7 +3151,7 @@ function onNode(id,event){
 }
 function readRoute(){const qs=new URLSearchParams(location.hash.slice(1));
  if($('#panel').classList.contains('archActive')&&['resource','topic','method','idea','approach','paper','workideas'].some(k=>qs.has(k)))setMapLayout('clusters');
- const rid=qs.get('resource');if(resourceById[rid]){revealIfHidden(rid);selectPaper(rid,{force:true,center:true});return}const old=legacyQuestions.get(qs.get('topic'));if(old){home(true);$('#search').value=old;search();return}
+ const rid=qs.get('resource');if(resourceById[rid]){revealIfHidden(rid);selectPaper(rid,{force:true,center:true});return}
  if(topics.has(qs.get('topic'))){chooseTopic(qs.get('topic'));return}const id=qs.get('method')||qs.get('idea')||qs.get('approach')||qs.get('paper')||qs.get('workideas');if(id)revealIfHidden(id);
  if(methodGroups.has(qs.get('method')))selectApproach(qs.get('method'),{force:true,center:true});
  else if(ideas[qs.get('idea')])selectItem(qs.get('idea'));
@@ -3221,13 +3267,17 @@ $('#panel').addEventListener('click',e=>{
   else if(e.target.matches('[data-surface],[data-arch-background]'))clearDiagramSelection();
  }
 });
+function toggleImmersive(){ // the icon button in the map's corner names its next action
+ const on=$('#panel').classList.toggle('immersive'),label=on?'Vollbild schliessen':'Vollbild',button=$('#full');
+ button.setAttribute('aria-label',label);button.title=label;button.setAttribute('aria-pressed',String(on));
+}
 $('#full').onclick=()=>{
  guidePicker.close();
  if($('#panel').classList.contains('archActive')){
-  const on=$('#panel').classList.toggle('immersive');$('#full').textContent=on?'Vollbild schliessen':'Vollbild';
+  toggleImmersive();
   requestAnimationFrame(()=>{sizeMapWindow();resizeArchitecture()});return;
  }
- const oldScale=physicalScale(),pt=S.cam,wasFit=Math.abs(S.zoom-1)<.02;const on=$('#panel').classList.toggle('immersive');$('#full').textContent=on?'Vollbild schliessen':'Vollbild';requestAnimationFrame(()=>{sizeMapWindow();fitBounds();if(wasFit)fitAll();else cameraTo(nativeZoom()*oldScale,pt.x,pt.y);paintNetwork()})};
+ const oldScale=physicalScale(),pt=S.cam,wasFit=Math.abs(S.zoom-1)<.02;toggleImmersive();requestAnimationFrame(()=>{sizeMapWindow();fitBounds();if(wasFit)fitAll();else cameraTo(nativeZoom()*oldScale,pt.x,pt.y);paintNetwork()})};
 function changeMethodFilter(method,selected){
  if(!Object.prototype.hasOwnProperty.call(methodNames,method))return;
  if(selected)S.tags.add(method);else S.tags.delete(method);
@@ -3471,7 +3521,7 @@ function radialBackground(){
  }
  layer.innerHTML=out.join('');
 }
-/* Architecture tab, ported from the accepted page of A: the project's extension `GRAPH.architecture` (absent: no tab).
+/* Architecture tab: the project's extension `GRAPH.architecture` (absent: no tab).
    Both diagrams stand from the start; a stage fades what it lacks and marks what it adds. Module ids, variant choices
    `<module>-<index>`, sections `section<i>`; a `when` holds when its modules show and its choices are chosen
    (project_architecture). Project texts and the SVG labels stay as authored. */
@@ -4069,7 +4119,7 @@ function fixedArchWires(template){
  return stageRoutes().map(edge=>{
   const id='section'+edge.a+'-section'+edge.b;
   const position=labels[edge.a+'-'+edge.b];
-  if(edge.label&&position)seen.push('<text class="flowLabel" text-anchor="middle" pointer-events="none" data-label-for="'+id+'" x="'+position[0]+'" y="'+position[1]+'">'+esc(edge.label)+'</text>');
+  if(edge.label&&position)seen.push('<text class="flowLabel" text-anchor="middle" pointer-events="none" data-label-for="'+id+'"'+(edge.signal?' data-signal-family="'+esc(edge.signal)+'"':'')+' x="'+position[0]+'" y="'+position[1]+'">'+esc(edge.label)+'</text>');
   return '<path class="flowLine '+(edge.main?'':'extra')+'"'+stageFlowAttr('section'+edge.a,'section'+edge.b)+' data-source-module="'+esc(edge.source)+'" data-target-module="'+esc(edge.target)+'" aria-label="'+esc(edge.title)+'" d="'+fixedArchWirePath(edge,template)+'" marker-end="url(#'+(edge.main?'flowMain':'flowExtra')+')"><title>'+esc(edge.title)+'</title></path>';
  }).join('')+seen.join('');
 }
@@ -4339,7 +4389,6 @@ function paintArchitectureSignals(svg){
  const markers=document.createElementNS(ns,'g');
  markers.innerHTML=Object.keys(ARCH.signals).map(family=>archMarker('archSignalHead-'+family,'var(--arch-signal-'+family+')')).join('');
  defs.append(...markers.children);
- const byRoute=new Map();
  for(const path of svg.querySelectorAll('path.flowLine,path.innerArrow')){
   const from=path.dataset.sourceModule||path.dataset.flowFrom,to=path.dataset.targetModule||path.dataset.flowTo;
   const signal=archSignalOf.get(from+'-'+to),family=signal?.signal;
@@ -4352,10 +4401,6 @@ function paintArchitectureSignals(svg){
   const label=original+' · '+ARCH.signals[family].name+' · '+(control?'Steuersignal':'Datenpfad');
   if(!title){title=document.createElementNS(ns,'title');path.prepend(title);}
   title.textContent=label;path.setAttribute('aria-label',label);path.setAttribute('role','img');
-  if(path.dataset.flow)byRoute.set(path.dataset.flow,family);
- }
- for(const label of svg.querySelectorAll('.flowLabel[data-label-for]')){
-  const family=byRoute.get(label.dataset.labelFor);if(family)label.dataset.signalFamily=family;
  }
  for(const [i,section] of archSections.entries()){
   const family=section.signal,glyphs=ARCH.signals[family]?.glyph;
@@ -4482,7 +4527,6 @@ function applyArchCamera(which){
 function resizeArchitecture(){
  const which='map';
  applyArchCamera(which);
- if($('#panel').classList.contains('archActive'))$('#zoomValue').textContent=Math.round(archCameras[which].z*100)+' %';
 }
 function zoomArch(which,factor,x,y,previousX=x,previousY=y){
  const v=archView(which);if(!v)return;
@@ -4600,16 +4644,15 @@ function alignMapToolbar(){
  const commands=main.getBoundingClientRect().width+local.getBoundingClientRect().width+gap;
  const layout=commands+filterWidth+gap<=available?'single':commands<=available?'two':'stacked';
  if(bar.dataset.arrangement===layout)return;
- bar.dataset.arrangement=layout;
- const context=bar.querySelector('.mapContextButtons');
- const first=layout==='single'?context:main;
- const last=layout==='single'?main:context;
- if(first.nextElementSibling!==last){
-  // Move the unfocused group so keyboard focus survives a change of layout.
-  if(first.contains(document.activeElement))first.after(last);
-  else last.before(first);
- }
+ bar.dataset.arrangement=layout; // «Gesamtnetz» stays left of the neighbourhood controls in every arrangement
 }
+function fitSearchWidth(){ // the field ends a little after its placeholder, as the select boxes end after their text
+ const input=$('#search'),css=getComputedStyle(input),pen=document.createElement('canvas').getContext('2d');
+ pen.font=css.fontStyle+' '+css.fontWeight+' '+css.fontSize+' '+css.fontFamily;
+ const frame=css.boxSizing==='border-box'?['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth'].reduce((sum,key)=>sum+parseFloat(css[key]),0):0;
+ input.style.setProperty('--search-fit',Math.ceil(pen.measureText(input.placeholder).width+frame+6)+'px'); // the CSS keeps its narrow-screen caps
+}
+fitSearchWidth();
 alignMapToolbar();
 window.addEventListener('resize',alignMapToolbar);
 if(typeof ResizeObserver!=='undefined'){
@@ -4618,7 +4661,7 @@ if(typeof ResizeObserver!=='undefined'){
 }
 
 let firstArchitectureVisit=true;
-const originalSearchHint=$('#search').placeholder;
+const originalSearchHint=$('#search').placeholder,originalSearchLabel=$('#search').getAttribute('aria-label');
 
 function setMapLayout(mode){
  if(!['architecture','clusters','radial'].includes(mode))return;
@@ -4637,7 +4680,7 @@ function setMapLayout(mode){
   }
   networkFilters={mode:S.paperColorMode,paper:readPaperFilters(),kinds:new Set(S.nodeKinds)};
   usePaperFilters(archPaperFilters,tierDefinitions.length?'tier':'year');
-  $('#search').placeholder='Baustein oder Paper suchen …';$('#search').setAttribute('aria-label','Baustein oder Paper suchen');
+  $('#search').placeholder='Baustein oder Paper suchen …';$('#search').setAttribute('aria-label','Baustein oder Paper suchen');fitSearchWidth();
   panel.classList.add('archActive');legendOnly();
   if(carried){revealArchBlock(carried.key,carried.choice);return}
   if(selected&&originalWorks[selected]){openArchResult('archPaper',selected);return}
@@ -4646,7 +4689,7 @@ function setMapLayout(mode){
  if(wasArch){
   const paper=openPublication,node=archCarryNode,block=architectureBlock,choice=activeVariant;
   panel.classList.remove('archActive');
-  $('#search').placeholder=originalSearchHint;$('#search').setAttribute('aria-label',originalSearchHint);
+  $('#search').placeholder=originalSearchHint;$('#search').setAttribute('aria-label',originalSearchLabel);fitSearchWidth();
   archPaperFilters=readPaperFilters();
   S.nodeKinds=new Set(networkFilters.kinds);
   usePaperFilters(networkFilters.paper,networkFilters.mode);
@@ -4719,7 +4762,7 @@ highlight=function(){
  const scale=physicalScale();
  for(const w of scene.wires){
   const el=pathEls.get(w.e.id),k=r2Weight[w.e.t]||1;if(!el)continue;
-  el.style.opacity=k>=3?.6:k>=2?.3:.09;
+  el.style.opacity=EDGE_REST*(k>=3?.6:k>=2?.3:.09);
   el.setAttribute('stroke-width',(k>=3?Math.max(2.2,1.1/scale):k>=2?Math.max(1.6,.6/scale):Math.max(1,.3/scale)).toFixed(2));
  }
 };
@@ -4741,7 +4784,7 @@ highlight=function(){
 };
 
 // 3: on a map 740 px wide or wider, an overview caption stands at the centre of its caption box of the geometry (map
-// units) in the size of the accepted page (clusterNameSize); the fitted overview frame holds every caption at that size.
+// units) in the size clusterNameSize; the fitted overview frame holds every caption at that size.
 function r2GeometryCaption(c,scale){
  const q=c.caption;if(!q||!q.lines.length)return '';
  const [x0,y0,x1,y1]=q.box,size=clusterNameSize(scale),dy=size*1.12,x=(x0+x1)/2,y=(y0+y1)/2-(q.lines.length-1)*dy/2;
@@ -4770,52 +4813,69 @@ function r2Pick(cands,w,h,gap,view,inFrame,obstacles,placed,badge,extra){
  }
  placed.push(best);return best;
 }
-// Below a map width of 740 px (the radial view's wide test) the names are placed in the browser as on the accepted page:
+// Below a map width of 740 px (the radial view's wide test) the names are placed in the browser:
 // around their regions, clear of each other, of nodes and of the other regions, wrapped narrower. Called per region in
 // order, the returned function places each name after the ones before it.
 const r2Narrow=()=>viewport().w<740;
 function r2PlacedCaptions(regions,scale,view){
  const size=clusterNameSize(scale),dy=size*1.12,gap=4/scale,obstacles=r2Obstacles(),placed=[],n=regions.length||1;
  const gx=regions.reduce((s,c)=>s+c.x,0)/n,gy=regions.reduce((s,c)=>s+c.y,0)/n;
- const norm=(c,x,y)=>Math.hypot((x-c.x)/c.rx,(y-c.y)/c.ry);
  const adist=(a,b)=>Math.abs(Math.atan2(Math.sin(a-b),Math.cos(a-b)));
  return c=>{
-  const width=Math.max(96/scale,Math.min(2*c.rx*.86,295/scale)),lines=themeLines(c.label,width,size);
+  const f=outlineBox(c.outline);
+  const width=Math.max(96/scale,Math.min(2*f.rx*.86,295/scale)),lines=themeLines(c.label,width,size);
   const w=Math.max(...lines.map(l=>themeTextCanvas.measureText(l).width)),h=dy*lines.length;
   const out=regions.length>1&&Math.hypot(c.x-gx,c.y-gy)>1?Math.atan2(c.y-gy,c.x-gx):-Math.PI/2;
   const inFrame=view.width>0&&c.x>=view.x&&c.x<=view.x+view.width&&c.y>=view.y&&c.y<=view.y+view.height;
-  const cands=[[c.x-w/2,c.y-c.ry+Math.max(17,3/scale),.5]]; // the slot inside the top of the ellipse
+  const cands=[[f.x-w/2,f.y0+Math.max(17,3/scale),.5]]; // the slot inside the top of the outline
   for(let i=0;i<24;i++){
-   const t=i*Math.PI/12,ux=Math.cos(t),uy=Math.sin(t);let nx=ux/c.rx,ny=uy/c.ry;const nl=Math.hypot(nx,ny);nx/=nl;ny/=nl;
+   const t=i*Math.PI/12,nx=Math.cos(t),ny=Math.sin(t),[px,py]=outlineSupport(c.outline,nx,ny);
    const pref=.3*adist(t,-Math.PI/2)+.7*adist(t,out);
-   // touching the ellipse, then farther out in steps of one caption height when the nearer slots are taken
-   for(const k of [0,1,2,3,5,8]){const s=Math.abs(nx)*w/2+Math.abs(ny)*h/2+gap+k*(h+gap);cands.push([c.x+c.rx*ux+nx*s-w/2,c.y+c.ry*uy+ny*s-h/2,pref+k*.45])}
+   // outward from the outline's farthest point in that direction, touching it, then farther out in steps of one
+   // caption height when the nearer slots are taken
+   for(const k of [0,1,2,3,5,8]){const s=Math.abs(nx)*w/2+Math.abs(ny)*h/2+gap+k*(h+gap);cands.push([px+nx*s-w/2,py+ny*s-h/2,pref+k*.45])}
   }
   cands.sort((a,b)=>a[2]-b[2]);
   const foreign=b=>{ // a name nearer to another region than to its own, or covering another region, costs
-   const mx=b.x+b.w/2,my=b.y+b.h/2,own=norm(c,mx,my);let cost=0;
-   for(const o of regions){if(o===c)continue;if(norm(o,mx,my)<own)cost+=1e14;
-    for(const [px,py] of [[b.x,b.y],[b.x+b.w,b.y],[b.x,b.y+b.h],[b.x+b.w,b.y+b.h],[mx,my]])if(norm(o,px,py)<1)cost+=4e3*b.w*b.h}
+   const mx=b.x+b.w/2,my=b.y+b.h/2,own=outlineDistance(c.outline,mx,my);let cost=0;
+   for(const o of regions){if(o===c)continue;if(outlineDistance(o.outline,mx,my)<own)cost+=1e14;
+    for(const [px,py] of [[b.x,b.y],[b.x+b.w,b.y],[b.x,b.y+b.h],[b.x+b.w,b.y+b.h],[mx,my]])if(!outlineDistance(o.outline,px,py))cost+=4e3*b.w*b.h}
    return cost};
   return r2CaptionText(c,lines,r2Pick(cands,w,h,gap,view,inFrame,obstacles,placed,null,foreign),size,dy);
  };
 }
+// Sub-theme regions: dashed outlines inside their cluster's outline with their caption at a fixed screen size, drawn on
+// the topic-cluster map only once the camera has zoomed in beyond the fitted overview (S.zoom 1). The outlines belong
+// to #clusterBands; the captions to #subregionCaptions over edges and nodes, their last line just above the anchor.
+const SUBREGION_ZOOM=1.6,SUBREGION_CAPTION_PX=11;
+function r2Subregions(regions,scale){
+ if(mapLayoutMode!=='clusters'||!(S.zoom>SUBREGION_ZOOM))return ['',''];
+ const shown=new Set(regions.map(c=>c.key)),size=SUBREGION_CAPTION_PX/scale,dy=size*1.12,items=Object.values(clusterAtlas.subregions||{}).filter(s=>shown.has(s.cluster));
+ return [items.map(s=>'<g data-subregion="'+esc(s.key)+'" aria-label="'+esc(s.label)+'"><path d="'+outlinePath(s.outline)+'" fill="'+s.color+'" stroke="'+s.color+'"/></g>').join(''),
+  items.map(s=>{
+   const [x,y]=s.anchor,last=y-size*.3;
+   return '<text data-subregion-caption="'+esc(s.key)+'" text-anchor="middle" font-size="'+size+'" fill="'+s.color+'" stroke-width="'+size*.5+'">'+
+    s.caption.map((l,i)=>'<tspan x="'+x+'" y="'+(last-(s.caption.length-1-i)*dy)+'">'+esc(l)+'</tspan>').join('')+'</text>';
+  }).join('')];
+}
+const subregionCaptions=html=>{const box=$('#subregionCaptions');if(html||box.firstChild)box.innerHTML=html}; // the radial and compact drawings of #clusterBands empty them
 function r2DrawOverview(holder,regions){
  const scale=physicalScale(),view=svg.viewBox.baseVal,narrow=r2Narrow();
  const frame=narrow?['n',lastGeometry,...[view.x,view.y,view.width,view.height].map(x=>Math.round(x*scale))]:[];
- const key=['o',scale.toPrecision(6),...frame,...regions.map(c=>c.key)].join('|');
+ const key=['o',scale.toPrecision(6),S.zoom>SUBREGION_ZOOM,...frame,...regions.map(c=>c.key)].join('|');
  if(key===clusterDrawKey)return;
  clusterDrawKey=key;
- const caption=narrow?r2PlacedCaptions(regions,scale,view):c=>r2GeometryCaption(c,scale);
- holder.innerHTML=regions.map(c=>'<g data-region="'+esc(c.key)+'" aria-label="'+esc(c.label)+'"><ellipse cx="'+c.x+'" cy="'+c.y+'" rx="'+c.rx+'" ry="'+c.ry+'" fill="'+c.color+'" fill-opacity=".045" stroke="'+c.color+'" stroke-opacity=".62" stroke-width="1.15" vector-effect="non-scaling-stroke"/>'+
-  caption(c)+'</g>').join('');
+ const caption=narrow?r2PlacedCaptions(regions,scale,view):c=>r2GeometryCaption(c,scale),[bands,captions]=r2Subregions(regions,scale);
+ holder.innerHTML=regions.map(c=>'<g data-region="'+esc(c.key)+'" aria-label="'+esc(c.label)+'"><path d="'+outlinePath(c.outline)+'" fill="'+c.color+'" fill-opacity=".045" stroke="'+c.color+'" stroke-opacity=".62" stroke-width="1.15" vector-effect="non-scaling-stroke"/>'+
+  caption(c)+'</g>').join('')+bands;
+ subregionCaptions(captions);
 }
 const r2BaseFit=fitBounds;
 fitBounds=function(){ // the fitted overview holds the base frame and every shown caption at its screen size (8 px margin)
  r2BaseFit();
  if(mapLayoutMode!=='clusters'||S.localMode||!S.fit)return; // a filtered overview draws the captions of its regions too
  const f=S.fit,v=viewport();
- if(r2Narrow()){ // names placed in the browser: room for two caption lines on every side, as on the accepted page
+ if(r2Narrow()){ // names placed in the browser: room for two caption lines on every side
   const asp=v.w/v.h;let W=f.w;
   for(let i=0;i<3;i++)W=f.w+2*2.6*clusterNameSize(v.w/W)*Math.max(1,asp);
   S.fit={x:f.x,y:f.y,w:W,h:W/asp};return;
@@ -4871,6 +4931,7 @@ function r2DrawCompact(holder,regions){
 const r2BaseDraw=drawClusterRegions;
 drawClusterRegions=function(){
  const compact=S.localMode&&S.localCompact;
+ if(compact||mapLayoutMode==='radial')subregionCaptions('');
  if(mapLayoutMode==='radial'&&!compact)return r2BaseDraw();
  const regions=activeRegions();
  if(compact&&!(regions[0]&&regions[0].wedge))return r2BaseDraw();

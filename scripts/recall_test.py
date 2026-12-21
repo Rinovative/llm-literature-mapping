@@ -1,4 +1,4 @@
-"""Run the offline steps of the D1 recall test: export a reference project's works, score a search project against them.
+"""Run the offline steps of the recall test: export a reference project's works, score a search project against them.
 
 Responsibilities:
   - `export`: write the reference of a project as a new YAML file and print its path, the works per tier and the
@@ -19,9 +19,19 @@ Design principles:
     created already
 
 This module does NOT:
-  - Run the search, query an API or set up the isolated search project (REFERENCE.md section 9 names the procedure)
+  - Run the search, query an API or set up the isolated search project (the procedure is in the Notes)
 
 Notes:
+  The recall test is an internal tool of the author, not needed to use the tool (`docs/development.md`). It measures how
+  much of a known reference set a search finds. Procedure: the search runs in an isolated search project, a copy of the
+  reference project's `records/project.yaml` and `records/taxonomy/` with empty `records/works/`, `records/resources/` and
+  candidate list, so no reference work enters the search; the copy drops the `evidence` lists of
+  `records/taxonomy/building_blocks.yaml`, which name implementations of the reference works. `export` writes the
+  reference. The query and snowball runs then run on the login node in the search project; `score` reads it under its
+  lock and writes `recall.yaml` and `recall.md` into the output folder, nothing into either project. A reference work
+  counts as found when a candidate or a work of the search project holds its OpenAlex id or its DOI (a title match is a
+  diagnostic only); the counts are per tier and pooled over the core tiers, with every miss and its cause, and the
+  benchmark is reached when the core tiers pooled reach at least 90 % (rounded up).
   Usage (from the checkout):
     python scripts/recall_test.py export --project A --out FILE
     python scripts/recall_test.py score --project S --reference FILE --out DIR
@@ -41,7 +51,7 @@ from llm_literature_mapping import common, project, sources
 
 
 def _arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Export the reference of the D1 recall test or score a search project against it.")
+    parser = argparse.ArgumentParser(description="Export the reference of the recall test or score a search project against it.")
     commands = parser.add_subparsers(dest="command", required=True)
     export = commands.add_parser("export", help="write the reference works of a project to a new file")
     export.add_argument("--project", type=Path, required=True, help="reference project folder")

@@ -1,4 +1,4 @@
-"""Tests of the D1 recall scoring of a search project: reference export, matching, counts, pass rule, refusals and script.
+"""Tests of the recall scoring of a search project: reference export, matching, counts, pass rule, refusals and script.
 
 Responsibilities:
   - Check `export_reference`: core tiers in `project.yaml` order, DOI normalised, works sorted by key, and one error
@@ -37,7 +37,7 @@ from llm_literature_mapping.project import project_store as store
 from llm_literature_mapping.sources import sources_recall as recall
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "recall_test.py"
-TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")
+TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
 TIERS = [("V", False), ("K1", True), ("K2", True)]  # V first, so the core tiers keep their own order
 SEARCH_SETTINGS: dict[str, Any] = {"schema_version": 2, "name": "search", "title": "S", "language": "de", "search_allowed": True}
@@ -55,14 +55,14 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def write_project(folder: Path, settings: dict[str, Any], works: Sequence[tuple[str, str | None, str | None, str | None, str]]) -> Path:
     """Write a project with the works given as (key, tier, OpenAlex id, DOI, title)."""
     for name in ("taxonomy", "works", "resources"):
-        (folder / name).mkdir(parents=True)
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(settings))
+        (folder / "records" / name).mkdir(parents=True)
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(settings))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for key, tier, openalex_id, doi, title in works:
         metadata = {"title": title, "citation_label": key, "openalex_id": openalex_id, "doi": doi, "year": 2020}
         record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": False, "tier": tier}, "display": {"title": title}}
-        store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+        store.write_record(folder / "records" / "works" / f"{key}.yaml", schema.Work.model_validate(record))
     return folder
 
 

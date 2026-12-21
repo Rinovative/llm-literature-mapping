@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Create or update the locked native environment ../runtime/venvs/native inside a Slurm job on a
 # compute node (batch script or srun step).
-# Usage: ice/provision_native.sh [--lock]
-#   --lock  re-resolve uv.lock from pyproject.toml first (initial setup and every dependency change)
+# Usage: ice/provision_native.sh [--lock | --upgrade]
+#   --lock     re-resolve uv.lock from pyproject.toml first (initial setup and every dependency change)
+#   --upgrade  re-resolve uv.lock with every package on its newest allowed version (before a release)
 set -euo pipefail
 
 # slurmd sets SLURMD_NODENAME for batch scripts and srun steps; an salloc shell on the login node lacks it.
@@ -10,12 +11,13 @@ set -euo pipefail
   printf 'Provisioning must run on a compute node inside a Slurm job (batch script or srun step).\n' >&2
   exit 2
 }
-relock=false
+relock=check
 case "$#:${1:-}" in
   0:) ;;
-  1:--lock) relock=true ;;
+  1:--lock) relock=lock ;;
+  1:--upgrade) relock=upgrade ;;
   *)
-    printf 'usage: provision_native.sh [--lock]\n' >&2
+    printf 'usage: provision_native.sh [--lock | --upgrade]\n' >&2
     exit 2
     ;;
 esac
@@ -39,8 +41,10 @@ export UV_LINK_MODE=copy
 export PYTHONNOUSERSITE=1
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
 cd -- "${repository_root}"
-if [[ "${relock}" == true ]]; then
+if [[ "${relock}" == lock ]]; then
   "${uv_executable}" lock --python /usr/bin/python3.12
+elif [[ "${relock}" == upgrade ]]; then
+  "${uv_executable}" lock --upgrade --python /usr/bin/python3.12
 else
   # Refuse a stale or missing lock before uv sync can replace an existing environment.
   "${uv_executable}" lock --check --python /usr/bin/python3.12

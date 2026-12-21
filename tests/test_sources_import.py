@@ -6,7 +6,10 @@ Responsibilities:
     (Crossref's; OpenAlex names no venue to agree on), or without it and the warning as its reported reason when the
     lookup times out, a PDF a work holds is a duplicate, a PDF without an own DOI and one whose title does not match its
     identified work stay where they are with the reason, and a PDF without a usable text layer is listed with the text
-    recovery command
+    recovery command, whose rerun import names `--env-file <absolute path>` exactly when the import was given one
+  - Check a PDF of `records/fetched/` that its receipt names: it is filed by the receipt's OpenAlex id without any DOI in
+    its text (attached to the work holding the id, or as a new work), a title off its first pages is a `mismatch`, an
+    invalid receipt leaves it `unidentified` with the receipt's error and a receipt naming another file takes the DOI route
   - Check the records, the copied PDFs, the PDF source list (its earlier rows kept) and the report of that import
 
 Design principles:
@@ -25,14 +28,15 @@ from typing import Any
 import pytest
 from test_sources_identify import CROSSREF, OPENALEX, SETTINGS, TAXONOMY, FakeApi, _pdf, _work, oa_work
 
-from llm_literature_mapping import common
+from llm_literature_mapping import cli, common
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
+from llm_literature_mapping.sources import sources_http as common_http
 from llm_literature_mapping.sources import sources_import as importer
 
 ALPHA, BETA, EPSILON = "2020_Alpha_Network", "2021_Beta_Method", "2022_Stone_Unrelated"
-NEW_KEY = "2023_Lin_Su_etal_Neural_Operators"
-NEW_PDF = f"{NEW_KEY}_for_Fluid_Flow.pdf"
+NEW_KEY = "2023_Lin_Su_etal_Diffusion_Models"
+NEW_PDF = f"{NEW_KEY}_for_Image_Restoration.pdf"
 HEADER = "key\tpdf_name\tlegacy_path\tsha256\n"
 INBOX = {  # file in the project's inbox: page texts; each title block ends at its abstract
     "a_filed.pdf": ["Alpha Network by A. Smith."],
@@ -40,7 +44,7 @@ INBOX = {  # file in the project's inbox: page texts; each title block ends at i
     "c_no_doi.pdf": ["A Paper Without Identifier by A. Smith."],
     "e_mismatch.pdf": ["Epsilon Flow, an anonymous preprint\nAbstract, doi: 10.1000/epsilon."],
     "f_attach.pdf": ["Beta Method by C. Brown\nAbstract, doi: 10.1000/beta."],
-    "new.pdf": ["Neural Operators for Fluid Flow\nAnnabelle Lin, Bonifacio Su and Cyprian Wu\nAbstract, doi: 10.1000/new."],
+    "new.pdf": ["Diffusion Models for Image Restoration\nAnnabelle Lin, Bonifacio Su and Cyprian Wu\nAbstract, doi: 10.1000/new."],
     "sub/h_deep.pdf": ["Zeta Field by Z. Zane\nAbstract, doi: 10.1000/zeta."],
 }
 
@@ -54,7 +58,7 @@ ANSWERS = {
     f"{OPENALEX}/doi:10.1000/beta": _answer(2, "Beta Method", 2021, ("Cy Brown",), "10.1000/beta"),
     f"{OPENALEX}/doi:10.1000/zeta": _answer(6, "Zeta Field", 2020, ("Zoe Zane",), "10.1000/zeta"),
     f"{OPENALEX}/doi:10.1000/new": _answer(
-        8, "Neural  Operators for <jats:italic>Fluid</jats:italic> Flow", 2023, ("Annabelle Lin", "Bonifacio Su", "Cyprian Wu"), "10.1000/new"
+        8, "Diffusion  Models for <jats:italic>Image</jats:italic> Restoration", 2023, ("Annabelle Lin", "Bonifacio Su", "Cyprian Wu"), "10.1000/new"
     ),
     f"{CROSSREF}/10.1000/new": (200, {"message": {"DOI": "10.1000/new", "type": "journal-article", "container-title": ["J. Flow"], "volume": "5"}}),
 }
@@ -72,12 +76,12 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def project(tmp_path: Path) -> Path:
     """Return a project whose inbox holds the PDFs of `INBOX` and a note; Alpha files the first PDF, Beta (W2) and Epsilon (W5) have none."""
     folder = tmp_path / "project"
-    for name in ("taxonomy", "works", "resources", "pdfs", "reports", "inbox/sub"):
+    for name in ("records/taxonomy", "records/works", "records/resources", "pdfs", "records/reports", "inbox/sub"):
         (folder / name).mkdir(parents=True)
     (tmp_path / "cache").mkdir()
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for name, pages in INBOX.items():
         (folder / "inbox" / name).write_bytes(_pdf(pages))
     (folder / "inbox" / "notes.txt").write_text("not a PDF\n", encoding="utf-8")
@@ -89,8 +93,8 @@ def project(tmp_path: Path) -> Path:
         _work(EPSILON, unrelated) | {"metadata": {"title": unrelated, "citation_label": "Stone (2022)", "openalex_id": "W5"}},
     ]
     for work in works:
-        store.write_record(folder / "works" / f"{work['key']}.yaml", schema.Work.model_validate(work))
-    (folder / "reports" / "pdf_sources.tsv").write_text(f"{HEADER}{ALPHA}\t{ALPHA}.pdf\tlegacy/alpha.pdf\t{filed}\n", encoding="utf-8")
+        store.write_record(folder / "records" / "works" / f"{work['key']}.yaml", schema.Work.model_validate(work))
+    (folder / "records" / "reports" / "pdf_sources.tsv").write_text(f"{HEADER}{ALPHA}\t{ALPHA}.pdf\tlegacy/alpha.pdf\t{filed}\n", encoding="utf-8")
     return folder
 
 
@@ -101,7 +105,7 @@ def _sha(project: Path, name: str) -> str:
 def _run(project: Path) -> dict[str, importer.PdfResult]:
     """Import the project's inbox with the fake API; return each result by its path below the inbox."""
     report = importer.import_pdfs(project, [], project.parent / "cache", env={}, transport=FakeApi(ANSWERS))
-    assert report.path == project / "reports" / "import.md"
+    assert report.path == project / "records" / "reports" / "import.md"
     return {result.source.removeprefix(f"{(project / 'inbox').as_posix()}/"): result for result in report.pdfs}
 
 
@@ -125,9 +129,9 @@ def test_a_pdf_of_a_new_work_is_filed_under_names_from_its_record(project: Path)
     created = store.load_project(project).works[NEW_KEY]
     metadata, sha256 = created.metadata, _sha(project, "new.pdf")
     assert (result.outcome, result.key, result.pdf_name) == ("created", NEW_KEY, NEW_PDF)
-    assert (created.legacy_id, created.classification.core, created.display.title) == (NEW_KEY, False, "Neural Operators for Fluid Flow")
+    assert (created.legacy_id, created.classification.core, created.display.title) == (NEW_KEY, False, "Diffusion Models for Image Restoration")
     assert (metadata.title, metadata.authors, metadata.year, metadata.doi, metadata.citation_label) == (
-        "Neural Operators for Fluid Flow",  # as the provider gives it, typographically cleaned
+        "Diffusion Models for Image Restoration",  # as the provider gives it, typographically cleaned
         ["Annabelle Lin", "Bonifacio Su", "Cyprian Wu"],
         2023,
         "10.1000/new",
@@ -136,7 +140,7 @@ def test_a_pdf_of_a_new_work_is_filed_under_names_from_its_record(project: Path)
     assert (metadata.identified_from, metadata.pdf) == (schema.SourceRef(artifact="openalex", ref="W8"), schema.PdfFile(name=NEW_PDF, sha256=sha256))
     assert metadata.publication == schema.Publication(providers=["crossref"], type="journal-article", container="J. Flow", volume="5")
     assert result.reason == ""
-    assert (project / "pdfs" / NEW_PDF).read_bytes() == (project / "inbox" / "new.pdf").read_bytes()
+    assert (project / "pdfs" / NEW_PDF).read_bytes() == (project / "inbox" / "new.pdf").read_bytes()  # no cluster: directly in pdfs/
     rows = _rows(project)
     assert rows[:2] == [HEADER, f"{ALPHA}\t{ALPHA}.pdf\tlegacy/alpha.pdf\t{_sha(project, 'a_filed.pdf')}\n"]  # earlier rows kept
     assert f"{NEW_KEY}\t{NEW_PDF}\t{result.source}\t{sha256}\n" in rows
@@ -173,7 +177,7 @@ def test_a_pdf_without_own_doi_stays_where_it_is_with_the_reason_in_the_report(p
     assert {work.metadata.pdf.sha256 for work in store.load_project(project).works.values() if work.metadata.pdf} == {
         _sha(project, name) for name in ("a_filed.pdf", "f_attach.pdf", "new.pdf", "sub/h_deep.pdf")
     }
-    rendered = (project / "reports" / "import.md").read_text(encoding="utf-8")
+    rendered = (project / "records" / "reports" / "import.md").read_text(encoding="utf-8")
     assert f"| `'{result.source}'` | unidentified |  |  | no DOI in the PDF text |" in rendered
 
 
@@ -187,9 +191,88 @@ def test_a_title_mismatch_is_reported_and_the_pdf_left(project: Path) -> None:
 def test_a_pdf_without_usable_text_is_reported_with_the_ocr_command(project: Path) -> None:
     result = _run(project)["b_blank.pdf"]
     assert result.outcome == "no_text"
-    rendered = (project / "reports" / "import.md").read_text(encoding="utf-8")
+    rendered = (project / "records" / "reports" / "import.md").read_text(encoding="utf-8")
     pages = project.parent / "cache" / "pages"
+    assert "Recover the text of the `no_text` PDFs, then import them again:" in rendered
     assert f"llm-literature-mapping recover-texts --cache {pages} {project / 'inbox' / 'b_blank.pdf'}" in rendered
+    assert "--env-file" not in rendered  # the import was given none
+
+
+def test_the_rerun_import_of_a_no_text_pdf_names_the_imports_env_file_and_the_text_recovery_none(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blank, cache = project / "inbox" / "b_blank.pdf", project.parent / "cache"
+    monkeypatch.chdir(tmp_path)
+    Path("keys.env").write_text(f"{common_http.KEY_VARIABLE}=key-file-1\n", encoding="utf-8")
+    run = importer.import_pdfs
+    monkeypatch.setattr(importer, "import_pdfs", lambda *args, **kwargs: run(*args, transport=FakeApi(ANSWERS), **kwargs))
+    assert cli.main(["import", "--project", str(project), "--cache", str(cache), "--env-file", "keys.env", str(blank)]) == 0  # a relative path
+    commands = [line for line in (project / "records" / "reports" / "import.md").read_text(encoding="utf-8").splitlines() if line.startswith("llm-")]
+    recover, rerun = commands
+    assert "recover-texts" in recover
+    assert "--env-file" not in recover
+    assert rerun == f"llm-literature-mapping import --project {project} --env-file {Path.cwd() / 'keys.env'} --cache {cache} {blank}"
+
+
+def _fetched(project: Path, candidate: str, pages: list[str]) -> Path:
+    """Write a PDF as the fetch publishes it, `records/fetched/<candidate>-<12 hex>.pdf` with its valid receipt; return the PDF."""
+    data = _pdf(pages)
+    digest = hashlib.sha256(data).hexdigest()
+    folder = project / "records" / "fetched"
+    folder.mkdir(exist_ok=True)
+    pdf = folder / schema.fetched_pdf_name(candidate, digest)
+    pdf.write_bytes(data)
+    attempt = {"url": "https://example.org/a.pdf", "outcome": "fetched", "status": 200, "sha256": digest, "size": len(data)}
+    receipt = schema.FetchReceipt.model_validate({"candidate": candidate, "attempts": [attempt], "pdf": pdf.name})
+    store.write_record(folder / f"{candidate}.yaml", receipt)
+    return pdf
+
+
+def _import_fetched(project: Path, *pdfs: Path) -> tuple[list[importer.PdfResult], FakeApi]:
+    """Import the PDFs with the fake API, which also answers OpenAlex's works W5, W2 and W9 by id."""
+    answers = ANSWERS | {
+        f"{OPENALEX}/W5": _answer(5, "Epsilon Flow", 2022, ("Eve Stone",), "10.1000/epsilon"),
+        f"{OPENALEX}/W2": _answer(2, "Beta Method", 2021, ("Cy Brown",), "10.1000/beta"),
+        f"{OPENALEX}/W9": _answer(9, "Gamma Field", 2024, ("Gina Gray",), "10.1000/gamma"),
+    }
+    api = FakeApi(answers)
+    return list(importer.import_pdfs(project, list(pdfs), project.parent / "cache", env={}, transport=api).pdfs), api
+
+
+def test_a_fetched_pdf_without_doi_is_filed_by_the_id_of_its_receipt(project: Path) -> None:
+    beta = _fetched(project, "W2", ["Beta Method by C. Brown."])
+    gamma = _fetched(project, "W9", ["Gamma Field by Gina Gray."])
+    (attached, created), api = _import_fetched(project, beta, gamma)
+    works = store.load_project(project).works
+    assert (attached.outcome, attached.key, attached.pdf_name) == ("attached", BETA, f"{BETA}.pdf")
+    assert works[BETA].metadata.pdf == schema.PdfFile(name=f"{BETA}.pdf", sha256=attached.sha256)
+    assert (created.outcome, created.pdf_name) == ("created", f"{created.key}.pdf")
+    assert works[created.key].metadata.identified_from == schema.SourceRef(artifact="openalex", ref="W9")
+    assert not any("/doi:" in url for url in api.calls)  # identified by the ids alone
+
+
+def test_a_fetched_pdf_whose_title_is_not_on_its_first_pages_is_a_mismatch(project: Path) -> None:
+    (result,), _ = _import_fetched(project, _fetched(project, "W5", ["A Different Subject Altogether."]))
+    assert (result.outcome, result.key) == ("mismatch", EPSILON)
+    assert store.load_project(project).works[EPSILON].metadata.pdf is None
+
+
+def test_a_fetched_pdf_with_an_invalid_receipt_is_unidentified_with_the_receipts_error(project: Path) -> None:
+    pdf = _fetched(project, "W2", ["Beta Method by C. Brown\nAbstract, doi: 10.1000/beta."])
+    (pdf.parent / "W2.yaml").write_text("candidate: W2\nattempts: []\n", encoding="utf-8")
+    (result,), api = _import_fetched(project, pdf)
+    assert result.outcome == "unidentified"
+    assert "FetchReceipt" in result.reason
+    assert "attempts" in result.reason
+    assert api.calls == []  # no fallback to the text route
+
+
+def test_a_fetched_pdf_that_its_receipt_does_not_name_takes_the_doi_route(project: Path) -> None:
+    pdf = _fetched(project, "W2", ["Beta Method by C. Brown\nAbstract, doi: 10.1000/beta."])
+    other = pdf.rename(pdf.with_name("W2-bbbbbbbbbbbb.pdf"))
+    (result,), api = _import_fetched(project, other)
+    assert (result.outcome, result.key) == ("attached", BETA)
+    assert not any(url.startswith(f"{OPENALEX}/W2") for url in api.calls)
 
 
 def test_the_inbox_is_read_recursively_and_other_files_are_skipped(project: Path) -> None:

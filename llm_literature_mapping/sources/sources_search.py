@@ -1,4 +1,4 @@
-"""Search of a project in OpenAlex as a tool: query pages, or the references and citations of given works (REFERENCE.md section 4).
+"""Search of a project in OpenAlex as a tool: query pages, or the references and citations of given works (REFERENCE.md section 3).
 
 Responsibilities:
   - Run a query search (`run_queries`) under the project lock (`common.locks.hold_project`): the pages of each query by
@@ -10,7 +10,7 @@ Responsibilities:
     recorded with its route and its parent
   - Record each hit in the ledger (`project_candidates.record`), the hits of a page before the next page is requested,
     also one a work holds or the owner excluded, and report it as `held` or `excluded`; write the short report
-    `reports/search-<run>.md` (`render_report`) that lists the new candidates for the operating agent to read
+    `records/reports/search-<run>.md` (`render_report`) that lists the new candidates for the operating agent to read
   - Build the candidate of an OpenAlex work object (`openalex_candidate`), the one builder, which the fetch's lookup of
     a work without candidate shares: cleaned title and author names, normalised DOI, rebuilt abstract and every
     location, the best open-access one first
@@ -72,7 +72,6 @@ from . import sources_typography as typography
 
 SELECT = "id,doi,display_name,authorships,publication_year,type,abstract_inverted_index,referenced_works,best_oa_location,locations"
 PARENT_SELECT = "id,referenced_works"
-REPORT_FOLDER = "reports"
 MAX_QUERY_CHARS = 200
 _QUERY_REFUSED = "&=?#\\"  # URL syntax a query must not carry into a request
 _PAGE = 100  # results per query or citation page
@@ -203,10 +202,10 @@ def _references(data: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _how(found: schema.Discovery) -> str:
-    """Return the German words for how a discovery found a candidate."""
+    """Return the words for how a discovery found a candidate."""
     if found.route == "query":
-        return f"Suche «{found.query}», Rang {found.rank}"
-    return f"{'Referenz von' if found.route == 'reference' else 'zitiert'} {found.parent}"
+        return f"query «{found.query}», rank {found.rank}"
+    return f"{'reference of' if found.route == 'reference' else 'cites'} {found.parent}"
 
 
 @dataclass
@@ -251,7 +250,7 @@ class _Run:
             if not results or not isinstance(cursor, str):
                 return
         if pages:
-            self.notes.append(f"{label}: weitere Seiten nach {pages} Seiten nicht gelesen")
+            self.notes.append(f"{label}: further pages after the first {pages} not read")
 
     def status(self, outcome: candidates.Outcome, candidate_id: str, holder: str | None) -> Status:
         """Return the status of a candidate's first hit of the run (module Notes: Status of a hit)."""
@@ -279,7 +278,7 @@ class _Run:
     def query(self, text: str) -> None:
         """Read the pages of a query, recording each page's hits, ranked across the pages, before the next page."""
         params = {"search": text, "per_page": str(_PAGE), "select": SELECT}
-        for rank, item in enumerate(self.paged(params, self.settings.pages_per_query, f"Suche «{text}»"), start=1):
+        for rank, item in enumerate(self.paged(params, self.settings.pages_per_query, f"query «{text}»"), start=1):
             self.hit(item, schema.Discovery(run=self.run, route="query", query=text, rank=rank))
 
     def requested(self, results: list[object], batch: Sequence[str]) -> Iterator[object]:
@@ -317,14 +316,14 @@ class _Run:
             raise ValueError(msg)
         limit = self.settings.parents_per_level
         if len(parents) > limit:
-            self.notes.append(f"{len(parents) - limit} Elternwerke über parents_per_level {limit} hinaus nicht gelesen")
+            self.notes.append(f"parent works not read (beyond parents_per_level {limit}): {len(parents) - limit}")
         return parents[:limit]
 
     def expand(self, parent: str, references: tuple[str, ...]) -> None:
         """Record the references, then the citations of a parent (module Notes: Requests)."""
         limit = self.settings.references_per_parent
         if len(references) > limit:
-            self.notes.append(f"{parent}: {len(references) - limit} Referenzen über references_per_parent {limit} hinaus nicht gelesen")
+            self.notes.append(f"{parent}: references not read (beyond references_per_parent {limit}): {len(references) - limit}")
         references = references[:limit]
         for start in range(0, len(references), _BATCH):
             batch = references[start : start + _BATCH]
@@ -332,7 +331,7 @@ class _Run:
             for item in self.requested(results, batch):  # a work the batch did not ask for is no reference of the parent
                 self.hit(item, schema.Discovery(run=self.run, route="reference", parent=parent))
         params = {"filter": f"cites:{parent}", "sort": "cited_by_count:desc", "per_page": str(_PAGE), "select": SELECT}
-        for item in self.paged(params, self.settings.citation_pages_per_parent, f"{parent}: Zitate"):
+        for item in self.paged(params, self.settings.citation_pages_per_parent, f"{parent}: citations"):
             if isinstance(item, dict) and parent in _references(item):
                 self.hit(item, schema.Discovery(run=self.run, route="citation", parent=parent))
             else:  # a row whose own `referenced_works` does not list the parent: counted, not recorded, and the run goes on
@@ -348,50 +347,50 @@ class _Run:
             references |= {short: _references(item) for item in answered if isinstance(item, dict) and (short := openalex.short_id(item.get("id")))}
         for parent in parents:
             if parent not in references:
-                self.notes.append(f"{parent}: von OpenAlex nicht geliefert, keine Referenzen gelesen")
+                self.notes.append(f"{parent}: not delivered by OpenAlex, no references read")
             self.expand(parent, references.get(parent, ()))
 
     def finish(self) -> Result:
         """Write the report of the run and return its result."""
-        path = self.folder / REPORT_FOLDER / f"search-{self.run}.md"
+        path = self.folder / common.paths.REPORTS / f"search-{self.run}.md"
         result = Result(self.run, tuple(self.found.values()), dict(self.skipped), tuple(self.notes), path)
         common.files.ensure_folders(path.parent)
-        common.files.replace_text(path, render_report(result), temporary=self.folder / common.locks.SLOT)
+        common.files.replace_text(path, render_report(result), temporary=self.folder / common.paths.SLOT)
         return result
 
 
 def _line(hit: Hit) -> str:
     """Return the report line of a hit: id, title, year and how it was found or why it is known."""
-    year = hit.candidate.year if hit.candidate.year is not None else "ohne Jahr"
+    year = hit.candidate.year if hit.candidate.year is not None else "no year"
     why = {
-        "held": f"von Werk {hit.holder} gehalten",
-        "excluded": "ausgeschlossen",
-        "conflict": "DOI-Konflikt mit einem anderen Kandidaten, nicht erfasst",
+        "held": f"held by work {hit.holder}",
+        "excluded": "excluded",
+        "conflict": "DOI conflict with another candidate, not recorded",
     }.get(hit.status)
     return f"- {hit.candidate.id} «{hit.candidate.title}» ({year}): {'; '.join([why, *hit.how] if why else hit.how)}"
 
 
 def render_report(result: Result) -> str:
-    """Return the German Markdown of the report of a run: counts, the new candidates, the known hits and the notes."""
+    """Return the Markdown of the report of a run in English: counts, the new candidates, the known hits and the notes."""
     names = {
-        "new": "neue Kandidaten",
-        "seen": "schon bekannte Kandidaten",
-        "held": "von einem Werk gehalten",
-        "excluded": "ausgeschlossen",
-        "conflict": "DOI-Konflikt, nicht erfasst",
-        "unusable": "unbrauchbar",
-        "unrequested": "nicht angefragt",
-        "citation_unconfirmed": "Zitat unbestätigt",
+        "new": "new candidates",
+        "seen": "candidates seen before",
+        "held": "held by a work",
+        "excluded": "excluded",
+        "conflict": "DOI conflict, not recorded",
+        "unusable": "unusable",
+        "unrequested": "not requested",
+        "citation_unconfirmed": "citation unconfirmed",
     }
-    lines = [f"# Suche {result.run}", "", "| Ergebnis | Treffer |", "| --- | ---: |"]
+    lines = [f"# Search {result.run}", "", "| Outcome | Hits |", "| --- | ---: |"]
     lines += [f"| {names[name]} | {count} |" for name, count in result.counts().items()]
     known = [hit for hit in result.hits if hit.status in ("held", "excluded", "conflict")]
-    lines += ["", "## Neue Kandidaten", ""]
-    lines += [_line(hit) for hit in result.hits if hit.status == "new"] or ["Keine."]
-    lines += ["", "## Schon bekannt", ""]
-    lines += [_line(hit) for hit in known] or ["Keine."]
+    lines += ["", "## New candidates", ""]
+    lines += [_line(hit) for hit in result.hits if hit.status == "new"] or ["None."]
+    lines += ["", "## Already known", ""]
+    lines += [_line(hit) for hit in known] or ["None."]
     if result.notes:
-        lines += ["", "## Hinweise", "", *(f"- {note}" for note in result.notes)]
+        lines += ["", "## Notes", "", *(f"- {note}" for note in result.notes)]
     return "\n".join([*lines, ""])
 
 
@@ -458,7 +457,7 @@ def run_queries(folder: Path, run: str, queries: Sequence[str], client: http.Jso
     folder : Path
         Project folder; it must lie on a local file system.
     run : str
-        Run id (`schema.SEARCH_RUN_PATTERN`), every discovery's run and the name of the report `reports/search-<run>.md`.
+        Run id (`schema.SEARCH_RUN_PATTERN`), every discovery's run and the name of the report `records/reports/search-<run>.md`.
     queries : Sequence[str]
         The queries; each is stripped and must hold 1 to `MAX_QUERY_CHARS` characters on one line without URL syntax.
     client : http.JsonClient

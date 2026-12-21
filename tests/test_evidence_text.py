@@ -70,6 +70,7 @@ from typing import Any, NoReturn
 import pytest
 
 from llm_literature_mapping.common import common_locks as locks
+from llm_literature_mapping.common import common_paths as paths
 from llm_literature_mapping.evidence import evidence_ocr as ocr
 from llm_literature_mapping.evidence import evidence_text as text
 
@@ -214,7 +215,8 @@ def test_missing_cache_folder_is_refused(two_page_pdf: Path, tmp_path: Path) -> 
 def test_a_cache_folder_inside_a_project_folder_is_refused_before_anything_is_read_or_written(two_page_pdf: Path, tmp_path: Path) -> None:
     project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
     (project / "cache").mkdir(parents=True)
-    (project / locks.PROJECT_FILE).write_text("name: demo\n", encoding="utf-8")
+    (project / paths.RECORDS).mkdir()
+    (project / paths.PROJECT_FILE).write_text("name: demo\n", encoding="utf-8")
     elsewhere.symlink_to(project / "cache", target_is_directory=True)  # resolved first: a link from outside leads in
     for cache in (project / "cache", elsewhere):
         with pytest.raises(locks.LockError, match="lies inside the project folder"):
@@ -322,7 +324,7 @@ def test_a_text_layer_is_usable_unless_blank_or_garbled_and_an_ocr_entry_never_g
 
 def test_a_garbled_text_layer_is_recovered_and_its_ocr_entry_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf = tmp_path / "garbled.pdf"
-    pdf.write_bytes(_pdf(["SantiagogGarridogNunezgandgOthers", "SecondgPagegOfgTheggarbledgLayer"]))  # a "g" of the text font: no repair
+    pdf.write_bytes(_pdf(["MargaretgGordongNovakgandgOthers", "SecondgPagegOfgTheggarbledgLayer"]))  # a "g" of the text font: no repair
     cache = tmp_path / "cache"
     cache.mkdir()
     entry, _ = _entry(pdf, cache)
@@ -337,9 +339,9 @@ def test_a_garbled_text_layer_is_recovered_and_its_ocr_entry_kept(tmp_path: Path
 
 
 WORDS = [  # 25 words, real "g" among them
-    *["Accelerating", "granular", "dynamics", "simulations", "with", "a", "graph", "neural", "network", "surrogate", "for"],
-    *["complex", "high", "energy", "ball", "milling", "by", "Santiago", "Garrido", "Nunez", "Dingena", "Schott", "and"],
-    *["Johan", "Padding"],
+    *["Accelerating", "diffusion", "sampling", "simulations", "with", "a", "guided", "denoising", "image", "generator", "for"],
+    *["complex", "high", "energy", "style", "transfer", "by", "Margaret", "Gordon", "Novak", "Ingrid", "Fisher", "and"],
+    *["Peter", "Harding"],
 ]
 MATH = "x\\001"  # an x and code 1, which /F1 reads as U+1D465: a character above the Basic Multilingual Plane, lost in the range
 VARIABLES = b" ".join([b"BT 20 280 Td 10 TL", *[b"/F2 8 Tf (g) Tj /F1 8 Tf ( = 0.5) Tj T*"] * 20, b"ET"])  # a genuine variable g

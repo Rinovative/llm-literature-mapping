@@ -10,7 +10,7 @@ Design principles:
   - Tests that modify a document receive a fresh copy; the shared layout is immutable
 
 This module does NOT:
-  - Hold assertions or the D7 project fixtures (tests/fixtures/layout belongs to test_layout_projects)
+  - Hold assertions or the layout project fixtures (tests/fixtures/layout belongs to test_layout_projects)
 """
 
 from typing import Any

@@ -11,7 +11,7 @@ Design principles:
   - The mount table is a file of the test naming the root as local, so the project lock is taken on any machine
 
 This module does NOT:
-  - Test the classification of works or how the outputs show it (test_outputs_xlsx, test_outputs_legacy_dataset)
+  - Test the classification of works or how the outputs show it (test_outputs_xlsx)
 """
 
 from pathlib import Path
@@ -25,9 +25,9 @@ from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 from llm_literature_mapping.project import project_vocabulary as vocabulary
 
-AREAS = [{"name": "Granular mechanics", "description": "grains"}, {"name": "Old area", "description": "d", "retired": True}]
-METHODS = [{"name": "Learned contacts", "description": "d"}, {"name": "Old method", "description": "d", "retired": True}]
-HEAT = {"name": "Heat transfer", "description": "heat"}
+AREAS = [{"name": "Image synthesis", "description": "images"}, {"name": "Old area", "description": "d", "retired": True}]
+METHODS = [{"name": "Learned samplers", "description": "d"}, {"name": "Old method", "description": "d", "retired": True}]
+EDITING = {"name": "Image editing", "description": "editing"}
 
 
 @pytest.fixture(autouse=True)
@@ -43,12 +43,12 @@ def project(tmp_path: Path) -> Path:
     """Return a project without works whose areas and methods each hold one current and one retired entry."""
     folder = tmp_path / "demo"
     for name in ("taxonomy", "works", "resources"):
-        (folder / name).mkdir(parents=True)
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+        (folder / "records" / name).mkdir(parents=True)
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
-    (folder / "taxonomy" / "areas.yaml").write_text(yaml.safe_dump(AREAS), encoding="utf-8")
-    (folder / "taxonomy" / "methods.yaml").write_text(yaml.safe_dump(METHODS), encoding="utf-8")
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+    (folder / "records" / "taxonomy" / "areas.yaml").write_text(yaml.safe_dump(AREAS), encoding="utf-8")
+    (folder / "records" / "taxonomy" / "methods.yaml").write_text(yaml.safe_dump(METHODS), encoding="utf-8")
     return folder
 
 
@@ -59,23 +59,23 @@ def _approved(tmp_path: Path, entries: dict[str, object]) -> Path:
 
 
 def test_the_installer_makes_the_approved_entries_current_and_retires_the_dropped_ones(project: Path, tmp_path: Path) -> None:
-    entries: dict[str, object] = {"areas": [HEAT], "methods": [{"name": "Old method", "description": "back"}]}
+    entries: dict[str, object] = {"areas": [EDITING], "methods": [{"name": "Old method", "description": "back"}]}
     installed = vocabulary.install(project, _approved(tmp_path, entries))
     assert (installed.current, installed.retired) == (
-        {"areas": ["Heat transfer"], "methods": ["Old method"]},
-        {"areas": ["Granular mechanics", "Old area"], "methods": ["Learned contacts"]},
+        {"areas": ["Image editing"], "methods": ["Old method"]},
+        {"areas": ["Image synthesis", "Old area"], "methods": ["Learned samplers"]},
     )
-    methods = (project / "taxonomy" / "methods.yaml").read_bytes()
+    methods = (project / "records" / "taxonomy" / "methods.yaml").read_bytes()
     repeated = _approved(tmp_path, entries | {"methods": [{"name": "Old method", "description": "back"}] * 2})
     with pytest.raises(ValueError, match="duplicate method 'Old method'"):
         vocabulary.install(project, repeated)
-    assert (project / "taxonomy" / "methods.yaml").read_bytes() == methods
+    assert (project / "records" / "taxonomy" / "methods.yaml").read_bytes() == methods
 
 
 def test_the_installer_refuses_a_taxonomy_folder_that_is_a_symbolic_link_and_touches_nothing_behind_it(project: Path, tmp_path: Path) -> None:
-    shared = (project / "taxonomy").rename(tmp_path / "shared")  # another project's folder, outside the locked project
-    (project / "taxonomy").symlink_to(shared, target_is_directory=True)
+    shared = (project / "records" / "taxonomy").rename(tmp_path / "shared")  # another project's folder, outside the locked project
+    (project / "records" / "taxonomy").symlink_to(shared, target_is_directory=True)
     files = {path.name: path.read_bytes() for path in shared.iterdir()}
     with pytest.raises(ValueError, match="symbolic link"):
-        vocabulary.install(project, _approved(tmp_path, {"areas": [HEAT], "methods": []}))
+        vocabulary.install(project, _approved(tmp_path, {"areas": [EDITING], "methods": []}))
     assert {path.name: path.read_bytes() for path in shared.iterdir()} == files

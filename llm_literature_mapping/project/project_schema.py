@@ -1,7 +1,7 @@
 """Records of a literature project: shared types, project settings, taxonomy files, works and resources.
 
 Responsibilities:
-  - Declare one frozen pydantic model per record of the project folder (REFERENCE.md sections 3 and 5)
+  - Declare one frozen pydantic model per record of the project folder (REFERENCE.md sections 2 and 4)
   - Validate each record on its own: closed vocabularies, key, implementation-id, list-item-id and OpenAlex-id patterns,
     locator completeness, edge-type weights, matrix codes, the PDF name against the work key, every alternative's and
     check's field path against its own record, unique item ids and check paths, a check on page images only at the
@@ -10,6 +10,7 @@ Responsibilities:
     project's claim slots as distinct `Claims` field names, its light outputs as distinct outputs, its slide
     templates as relative paths without `.` or `..` segments (`PROJECT_PATH_PATTERN`; a reader resolves links) and
     its presentation choices (`Presentation`: distinct columns, at least one slide column, a tier choice only with tiers)
+    and the name of its aspect list (`aspects_label`: a valid Excel sheet title)
   - Hold a work's checked title-page bibliography (structured author names, the PDF version, the title, byline and year
     locators) and refuse authors and a citation label that differ from it (`project_keys.citation_label`), a missing
     PDF and a locator that cites anything but the declared PDF
@@ -68,7 +69,6 @@ Artifact = Literal["graph", "workbook", "deck", "catalogue", "pdf", "agent", "op
 Language = Literal["de", "en"]
 Output = Literal["html", "xlsx", "pptx"]
 RelationRole = Literal["cites", "compares", "uses", "extends", "adopts", "uses_block"]
-LegacyEdgeKind = Literal["edge", "additional_role", "inheritance", "component_use"]
 ResourceKind = Literal["dataset", "software", "benchmark", "industrial"]
 ResourceLinkRole = Literal["uses", "describes", "implements", "method_reference"]
 ClaimName = Literal["result", "limit", "use", "setup", "hardware", "release", "role", "takeaway", "deck_use"]  # the fields of Claims
@@ -109,7 +109,7 @@ CONTRIBUTION_LABELS: Mapping[str, Mapping[Contribution, str]] = MappingProxyType
     },
 )
 
-# Edge-type weight that draws an edge of the role (REFERENCE.md section 5).
+# Edge-type weight that draws an edge of the role (REFERENCE.md section 4).
 RELATION_WEIGHT_KEY: Mapping[RelationRole, WeightKey] = MappingProxyType(
     {"cites": "cites", "compares": "compares", "uses": "uses", "extends": "extends", "adopts": "extends", "uses_block": "block"},
 )
@@ -122,16 +122,18 @@ OPENALEX_ID_PATTERN = r"^W[0-9]+$"  # the short form of an OpenAlex work id, wit
 MAX_RESOURCE_KEY_CHARS = 60
 RESOURCE_KEY_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 COLUMN_KEY_PATTERN = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"  # snake_case, so an alternative can name a cell
+COLOUR_PATTERN = r"^#[0-9a-fA-F]{6}$"  # a page colour: nothing but this form reaches a style rule
 _SELECTOR = r"[A-Za-z0-9_-]+"  # an implementation or list-item id, so a field path can select its item
 ITEM_NUMBER_PATTERN = r"[1-9][0-9]{0,8}"  # the number of a list-item id (r<n>, e<n>, l<n>), the one form project_ids counts
 _PATH_NAME = rf"[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\[{_SELECTOR}\])?"
 FIELD_PATH_PATTERN = rf"^{_PATH_NAME}(?:\.{_PATH_NAME})*$"  # "implementations[B023].how"
-_PDF_WORDS = r"(?:_[A-Za-z0-9]+)*\.pdf"  # what follows the work key in its PDF name (D6)
+_PDF_WORDS = r"(?:_[A-Za-z0-9]+)*\.pdf"  # what follows the work key in its PDF name (REFERENCE.md section 2)
 SEARCH_RUN_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"  # a search run id, also the name of its cache folder and report
 _CHAR, _NOT_DOT = r"[^/\\:\x00-\x1f]", r"[^/\\:\x00-\x1f.]"  # a path character: no slash, backslash, colon or control
 _SEGMENT = rf"(?:{_NOT_DOT}{_CHAR}*|\.{_NOT_DOT}{_CHAR}*|\.\.{_CHAR}+)"  # a path segment other than . and .. (no look-ahead in pydantic)
 PROJECT_PATH_PATTERN = rf"^{_SEGMENT}(?:/{_SEGMENT})*$"  # a relative path that stays in the project folder, unless a link leads out
 FETCHED_DIGEST_CHARS = 12  # hex characters of the sha256 in a fetched PDF's name
+_SHEET_TITLE_MAX, _SHEET_TITLE_FORBIDDEN = 31, "[]:*?/\\"  # Excel's rules for a sheet title, which the project's name for its aspects becomes
 
 WorkKey = Annotated[str, StringConstraints(pattern=WORK_KEY_PATTERN, max_length=keys.MAX_KEY)]
 ResourceKey = Annotated[str, StringConstraints(pattern=RESOURCE_KEY_PATTERN, max_length=MAX_RESOURCE_KEY_CHARS)]
@@ -390,26 +392,43 @@ class EdgeTypeWeights(_Record):
 
 
 class Tier(_Record):
-    """A literature tier; `core` marks the tiers that count as core works."""
+    """A literature tier; `core` marks the tiers that count as core works; key and label name its PDF subfolder."""
 
     key: str
     label: str
     description: str
     core: bool
 
+    @field_validator("key", "label")
+    @classmethod
+    def _check_folder_name(cls, value: str) -> str:
+        keys.folder_name(value)  # refused at load, not at the first filing (`project_sorting.pdf_folder`)
+        return value
+
 
 class MatrixColumn(_Record):
-    """One column of the matrix: a conserved quantity (A) or an input (B); the key is a field-path name (`matrix.cells.<key>`)."""
+    """One column of the matrix; the key is a field-path name (`matrix.cells.<key>`)."""
 
     key: Annotated[str, StringConstraints(pattern=COLUMN_KEY_PATTERN)]
     label: str
 
 
+class Colour(_Record):
+    """A colour the page draws in its light and in its dark theme, each as `#rrggbb`."""
+
+    light: Annotated[str, StringConstraints(pattern=COLOUR_PATTERN)]
+    dark: Annotated[str, StringConstraints(pattern=COLOUR_PATTERN)]
+
+
 class MatrixCode(_Record):
-    """One code of the matrix code list; codes combine with `+` in a cell, so a code is not empty and holds no `+`."""
+    """One code of the matrix code list; codes combine with `+` in a cell, so a code is not empty and holds no `+`.
+
+    A code with a `colour` is drawn in it on the matrix card of a work.
+    """
 
     code: Annotated[str, StringConstraints(pattern=r"^[^+]+$")]
     meaning: str
+    colour: Colour | None = None
 
 
 class MatrixSpec(_Record):
@@ -422,12 +441,8 @@ class MatrixSpec(_Record):
 
 
 class SearchSettings(_Record):
-    """Bounds of a search (`search` in `project.yaml`): the query pages, the parents read and the references and citation pages per parent.
+    """Bounds of a search (`search` in `project.yaml`): the query pages, the parents read and the references and citation pages per parent."""
 
-    `depth` is read from migrated project files and unused: a search runs no snowball rounds.
-    """
-
-    depth: Annotated[int, Field(ge=1, le=2)] = 1  # a strict int, not Literal[1, 2], which would take YAML `1.0`
     pages_per_query: Annotated[int, Field(ge=1, le=10)] = 2
     parents_per_level: Annotated[int, Field(ge=1, le=200)] = 40
     references_per_parent: Annotated[int, Field(ge=1, le=500)] = 50
@@ -437,12 +452,11 @@ class SearchSettings(_Record):
 class Presentation(_Record):
     """How the outputs order a project's works (`presentation` in `project.yaml`); the defaults are the look before the choice.
 
-    `group_by` is the element the deck's overview tables group by, `slide_columns` and `xlsx_columns` the overview
-    columns of deck and workbook in their order, `graph_colours` the colouring the graph page starts with. A work
-    without a value of the element lands in the deck's «without» group or gets an empty cell.
+    `slide_columns` and `xlsx_columns` are the overview columns of deck and workbook in their order, `graph_colours` the
+    colouring the graph page starts with; a work without a value of a column gets an empty cell. The deck's overview
+    groups by the project's topic clusters and sub-themes, the one sorting of the outputs (`project_sorting`).
     """
 
-    group_by: Literal["cluster", "tier", "method", "area", "contribution"] = "cluster"
     slide_columns: Annotated[list[Column], Field(min_length=1)] = ["citation", "method", "mechanism", "tier"]
     xlsx_columns: list[Column] = ["citation", "year", "tier", "cluster", "method", "area", "contribution"]
     graph_colours: Literal["year", "tier"] = "year"
@@ -461,7 +475,10 @@ class ProjectSettings(_Record):
 
     `light_outputs` names the outputs built light, every other one is built dark; `slide_templates` names per theme a
     pptx relative to the project folder that the deck of that theme is built on (without one, its built-in design);
-    `presentation` chooses the order and columns of the outputs (`Presentation`), a tier choice only with tiers.
+    `presentation` chooses the order and columns of the outputs (`Presentation`), a tier choice only with tiers;
+    `aspects_label` is the project's name for its optional aspect list (`aspects.yaml`), which the workbook shows as a
+    sheet title: 1 to 31 characters without a character Excel forbids there (`[`, `]`, `:`, `*`, `?`, `/`, backslash) and
+    without leading or trailing whitespace.
     """
 
     schema_version: Annotated[int, Field(ge=1, le=2)]  # a strict int: Literal[2] would take YAML `2.0` for 2; 1 is refused below
@@ -480,16 +497,26 @@ class ProjectSettings(_Record):
     matrix: MatrixSpec | None = None
     claims: list[ClaimName] = ["result", "limit"]  # the claim slots the project uses, each a review item of every work
     presentation: Presentation = Presentation()
+    aspects_label: str | None = None
+
+    @field_validator("aspects_label")
+    @classmethod
+    def _check_aspects_label(cls, value: str | None) -> str | None:
+        if value is not None and not (
+            0 < len(value) <= _SHEET_TITLE_MAX and value == value.strip() and not any(char in _SHEET_TITLE_FORBIDDEN for char in value)
+        ):
+            msg = f"aspects_label must be 1 to {_SHEET_TITLE_MAX} characters without any of [ ] : * ? / \\ and without leading or trailing whitespace"
+            raise ValueError(msg)
+        return value
 
     @model_validator(mode="after")
     def _check_tier_choices(self) -> Self:
-        """Refuse a tier grouping or tier colouring of a project without tiers, and slide columns that would then be empty."""
+        """Refuse a tier colouring of a project without tiers, and slide columns that would then be empty."""
         if not self.tiers:
             presentation = self.presentation
-            chosen = (("group_by", presentation.group_by), ("graph_colours", presentation.graph_colours))
-            problems: list[_Problem] = [
-                (("presentation", name), value, f"presentation.{name} tier needs the project's tiers") for name, value in chosen if value == "tier"
-            ]
+            problems: list[_Problem] = []
+            if presentation.graph_colours == "tier":
+                problems.append((("presentation", "graph_colours"), "tier", "presentation.graph_colours tier needs the project's tiers"))
             if presentation.slide_columns == ["tier"]:  # the deck drops the tier column without tiers
                 columns = presentation.slide_columns
                 problems.append((("presentation", "slide_columns"), columns, "presentation.slide_columns needs a column besides tier"))
@@ -500,7 +527,7 @@ class ProjectSettings(_Record):
     @classmethod
     def _refuse_version_1(cls, value: int) -> int:
         if value == 1:
-            msg = "schema_version 1 is the format before checks and audit; migrate the legacy project again"
+            msg = "schema_version 1 is the format before checks and audit and is no longer read"
             raise ValueError(msg)
         return value
 
@@ -524,11 +551,22 @@ class GuidingQuestion(_Record):
 
 
 class TopicCluster(_Record):
-    """Entry of `topic_clusters.yaml`; the memberships live on the works."""
+    """Entry of `topic_clusters.yaml`; the memberships live on the works.
+
+    An entry with a `parent` is a sub-theme of the cluster it names (two levels; the store checks the parent); `short`
+    names its folder below `pdfs/`.
+    """
 
     key: str
     label: str
     short: str
+    parent: str | None = None
+
+    @field_validator("short")
+    @classmethod
+    def _check_folder_name(cls, value: str) -> str:
+        keys.folder_name(value)  # refused at load, not at the first filing (`project_sorting.sections`)
+        return value
 
 
 class MethodGroup(_Record):
@@ -551,17 +589,16 @@ class HierarchyChild(_Record):
 
 
 class BuildingBlock(_Record):
-    """Entry of `building_blocks.yaml`; `appended` marks blocks added after the legacy sort."""
+    """Entry of `building_blocks.yaml`."""
 
     id: str
     name: str
     description: str
-    appended: bool
     hierarchy: list[HierarchyChild] = []
 
 
 class CodeLabel(_Record):
-    """Entry of `method_families.yaml` and `physics.yaml`."""
+    """Entry of `method_families.yaml` and `aspects.yaml`."""
 
     code: str
     label: str
@@ -667,7 +704,7 @@ class BibliographicEvidence(_Record):
 
 
 class SourceCandidate(_Record):
-    """A source row of a migrated record's identity item, kept as the earlier lookup pinned it; nothing writes it any more.
+    """A source row of an earlier record's identity item, kept as the earlier lookup pinned it; nothing writes it any more.
 
     `venue` is the source's journal or proceedings, `locations` its landing-page and PDF URLs, `year_doi` a DOI-dated
     year string the earlier lookup recorded, and `doi_refused` why the row's DOI is not its own (None when it is or the
@@ -832,13 +869,12 @@ class Display(_Record):
     keywords: list[str] = []
     specific_terms: list[str] = []
     display_keywords: list[str] = []
-    date_rank: int | None = None
     deck_slide: int | None = None
     detail_slide: int | None = None
 
 
 class Claims(_Record):
-    """Authored statements about the work; project B uses all, project A result and limit."""
+    """Authored statements about the work by slot; a project uses the slots it needs."""
 
     result: Statement | None = None
     limit: Statement | None = None
@@ -866,8 +902,8 @@ class WorkMatrix(_Record):
     """Matrix readings of a work: the scope statement, the cell codes by column key (combined with `+`), column labels and cell evidence.
 
     `labels` holds, by column key, the label the source writes for this work, only where it names a specific form that
-    differs from the column's label in `project.yaml` (an energy column written as "Innere Energie" or "Kontaktwärme").
-    `locators` holds, by column key, the PDF evidence of a cell (REFERENCE.md section 5: a verified cell has a PDF
+    differs from the column's label in `project.yaml` (a contrast column written as "Kontrast" or "Bildkontrast").
+    `locators` holds, by column key, the PDF evidence of a cell (REFERENCE.md section 4: a verified cell has a PDF
     locator); a cell without an entry has none yet. `supporting` holds, by column key of a held cell, further quotes.
     """
 
@@ -890,32 +926,14 @@ class Implementation(_Record):
 
     legacy_id: Annotated[str, StringConstraints(pattern=rf"^{_SELECTOR}$")]
     name: str
-    kind: str | None = None
-    family: str | None = None
-    subfamily: str | None = None
-    model_family: str | None = None
-    variant: str | None = None
-    additional_families: list[str] = []
     question: str
-    specific_question: str | None = None
     task: str
     how: Statement
     transfer: Statement | None = None
-    physics: list[str] = []
-    transfer_physics: list[str] = []
+    aspects: list[str] = []
+    transfer_aspects: list[str] = []
     assignments: list[Assignment] = []
     target: Link | None = None
-
-
-class RelationLegacy(_Record):
-    """Position of a relation in the legacy dataset, with the component labels at the ends of a legacy inheritance row."""
-
-    kind: LegacyEdgeKind
-    index: int | None = None
-    from_implementation: str | None = None
-    to_implementation: str | None = None
-    from_label: str | None = None
-    to_label: str | None = None
 
 
 class Relation(_Record):
@@ -927,7 +945,6 @@ class Relation(_Record):
     detail: str
     citing: Locator
     cited: Locator | None = None
-    legacy: RelationLegacy | None = None
 
 
 class ApplicationEvidence(_Record):

@@ -4,7 +4,7 @@ Responsibilities:
   - Write a text (UTF-8) or bytes through a temporary file and publish it in one step: `write_new_text` and
     `write_new_bytes` link it to a path that does not exist yet, `replace_text` renames a text over a path that may exist,
     through a temporary file of a random name in the target folder or at the path its caller gives (a project's
-    reserved slot `common_locks.SLOT`, on the target's file system)
+    reserved slot `common_paths.SLOT`, on the target's file system)
   - Flush a folder's entries to disk (`sync_folder`), for callers that order several publications against a crash; flush
     a folder with every folder above it up to its mount point (`sync_path`), after creating it with its missing parents
     (`ensure_folders`), and every file and folder of a staged tree before one rename publishes it (`sync_tree`)
@@ -257,7 +257,7 @@ def replace_text(path: Path, text: str, *, temporary: Path | None = None) -> Non
     text : str
         Content, written as UTF-8.
     temporary : Path | None
-        Path of the temporary file on the path's file system (a project's reserved slot `common_locks.SLOT`), created
+        Path of the temporary file on the path's file system (a project's reserved slot `common_paths.SLOT`), created
         exclusively, so a caller that names it can find and remove what a killed process left there; None draws a fresh
         random name in the path's folder.
 

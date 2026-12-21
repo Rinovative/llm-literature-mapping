@@ -1,12 +1,13 @@
-"""Slide deck of a literature project from one template: overview tables of all works, detail and figure slides (decision 51).
+"""Slide deck of a literature project from one template: overview tables of all works, detail and figure slides.
 
 Responsibilities:
   - Lay out the deck of the shown works (`build_slides`, `outputs_checks.shown_project`: no excluded work): cover,
-    contents, the overview tables grouped by the project's `presentation.group_by` element (cluster, tier, method, area
-    or contribution) in the project's order of its values, then a group of the works without a value
+    contents, the overview tables grouped by section (`project_sorting.sections`: each topic cluster, then its
+    sub-themes, titled `2 <label>` and `2.3 <short> · <label>`), then a group of the works without cluster
     (a row per work in the columns of `presentation.slide_columns`: citation, method and short name, the first sentence
     of its description as mechanism (`mechanism`), tier only for a project with tiers, area, contribution, year or
-    cluster; sorted by tier and citation, paginated by the rows' heights), then per group the detail slide of each work
+    cluster; in the sorting's one order, `project_sorting.works_by_section`, which the workbook's overview shares;
+    paginated by the rows' heights), then per group the detail slide of each work
     with slide texts (a statement with a non-blank text in its `slide` record) in table order, each followed by its
     figure slides
   - Draw the deck light or dark (`_Palette`): in the built-in design on python-pptx's default template, the dark one
@@ -17,8 +18,8 @@ Responsibilities:
   - Link the deck (`_Link`): the footer title to slide 1, a contents entry to its group's first table, an overview's
     header line to the contents, a detail or figure slide's header line to the table listing the work, a work's
     overview entry (citation and method) to its detail slide when it has one; the citation in a detail or figure
-    header and every picture to the work's PDF as `../pdfs/<name>` (the deck lies in the project's `outputs/`), none
-    without a PDF
+    header and every picture to the work's PDF as `../pdfs/<path below pdfs/>` (the deck lies in the project's
+    `outputs/`), none without a filed file
   - Give the deck its own core properties: the project title, fixed times and revision 1, every other one empty
   - Fill a detail slide from the work's `slide` record: header with group, citation and tier, title, the four fields
     in two columns, the footnote, the strip of the project's matrix (only when the project has one) and the footer
@@ -31,7 +32,8 @@ Responsibilities:
   - Resolve each figure group on the work's filed PDF and its page texts (`evidence_figures.resolve_figures`,
     `sources_identify.load_texts`) before the layout, so every slide number is known: a pair stands side by side when
     both crops are taller than wide, stacked otherwise, each as large as its cell and `evidence_figures.MAX_UPSCALE`
-    allow, with corners rounded by `_CORNER`; a refused figure is left out and named in the summary
+    allow, with corners rounded by `_CORNER`; a refused figure is left out and named in the summary, each figure of a
+    work without a filed PDF (none of its file in `pdf_paths`) as `no_pdf`
   - Shrink a text that does not fit its box down to a floor size, then cut it with an ellipsis and name it in the summary
   - Return the deck's bytes with the slide count, the work-to-slide map, the core works without slide texts
     (`has_texts`, the one test of slide texts), the refused figures and the cut texts
@@ -61,8 +63,8 @@ Notes:
   Overview columns: citation 6.0, method 6.5, tier 3.0, area 4.5, contribution 4.0, year 2.0, cluster 5.0 cm; the
   mechanism column takes the rest of the 30.58 cm (at least 4.0), else every width is scaled to fill them; a project
   without tiers has no tier column, so its 3.0 cm go to the mechanism column. A missing method or tier shows the
-  `missing` word, another missing value an empty cell; the contents' first column names the grouping element and the
-  works without a value form the group «Ohne <element>» / «No <element>». A crop's display box in pixels
+  `missing` word, another missing value an empty cell; the contents' first column is headed by the cluster word and the
+  works without cluster form the group «Ohne Cluster» / «No cluster». A crop's display box in pixels
   is its cell in the 30.58 x 12.5 cm area above a footer at `_DISPLAY_DPI` (a 1920 x 1080 projection).
   A slide template must have this slide size within `_SIZE_TOLERANCE` per side and a layout whose placeholders are only
   date, footer and slide number (python-pptx clones none of them onto a slide); the deck keeps `_FONT` on a template
@@ -80,7 +82,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, cast, get_args
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote
 
 from pptx import Presentation, presentation
@@ -97,6 +99,7 @@ from pptx.util import Cm, Emu, Pt
 
 from llm_literature_mapping import common, evidence, sources
 from llm_literature_mapping.project import project_schema as schema
+from llm_literature_mapping.project import project_sorting as sorting
 from llm_literature_mapping.project import project_store as store
 
 from . import outputs_checks as checks
@@ -138,7 +141,7 @@ _FIELD_ID = "{4EAC321B-7500-4259-A00F-915439A35E15}"  # the slide number field's
 _COLUMN_WIDTHS: Mapping[str, float] = MappingProxyType(
     {"citation": 6.0, "method": 6.5, "tier": 3.0, "area": 4.5, "contribution": 4.0, "year": 2.0, "cluster": 5.0, "mechanism": 4.0}
 )
-_GROUP_WIDTH = 20.58  # cm, the contents column of the grouping element, before `_CONTENTS_COLUMNS`
+_GROUP_WIDTH = 20.58  # cm, the contents column of the sections, before `_CONTENTS_COLUMNS`
 _CONTENTS_COLUMNS = (("works", 5.0), ("slide", 5.0))
 _MARKED = frozenset({"method", "tier"})  # the overview columns whose empty cell shows the `missing` word
 _LINKED = frozenset({"citation", "method"})  # the overview columns whose cell jumps to the work's detail slide
@@ -346,11 +349,6 @@ def _title(text: str) -> _Text:
     return _Text(text, 28, 18, bold=True, color="accent")
 
 
-def _pdf(work: schema.Work) -> str | None:
-    """Return the link to the work's filed PDF from the deck in the project's `outputs/`, None without one."""
-    return None if work.metadata.pdf is None else f"../pdfs/{quote(work.metadata.pdf.name)}"
-
-
 def _row_height(columns: Sequence[tuple[str, float]], cells: Sequence[_Text]) -> float:
     """Return a table row's height: its tallest cell's text at its start size with the cell margins, from `_ROW` up to `_ROW_MAX`."""
     needed = max(_height(text.text + text.suffix, width - 0.3, text.size) for (_, width), text in zip(columns, cells, strict=True)) + 0.1
@@ -442,9 +440,9 @@ class _Deck:
     """The deck of one project while it is laid out, with what the summary reports."""
 
     def __init__(  # noqa: PLR0913 - the arguments of `build_slides`
-        self, project: store.Project, folder: Path, cache: Path, date: dt.date, *, dark: bool, template: Path | None
+        self, project: store.Project, folder: Path, cache: Path, pdf_paths: Mapping[str, str], date: dt.date, *, dark: bool, template: Path | None
     ) -> None:
-        self.project, self.folder, self.cache = project, folder, cache
+        self.project, self.folder, self.cache, self.pdf_paths = project, folder, cache, pdf_paths
         language = project.settings.language
         self.words, self.statuses = _LABELS[language], checks.STATUS_LABELS[language]
         months = self.words["months"].split()
@@ -462,6 +460,11 @@ class _Deck:
         properties.keywords = properties.language = properties.last_modified_by = properties.subject = properties.version = ""
         self.cut: list[str] = []
         self.refused: list[RefusedFigure] = []
+
+    def pdf(self, work: schema.Work) -> str | None:
+        """Return the link to the work's filed PDF from the deck in the project's `outputs/`, None without a filed file."""
+        path = self.pdf_paths.get(work.metadata.pdf.name) if work.metadata.pdf is not None else None
+        return None if path is None else f"../{common.paths.PDFS.as_posix()}/{quote(path)}"
 
     def slide(self, *, footer: bool = True) -> Slide:
         """Add a blank slide with the footer (number, project title linked to slide 1, date); a figure slide without footer and master graphics."""
@@ -559,7 +562,7 @@ class _Deck:
     def row(self, work: schema.Work, names: Sequence[str]) -> list[_Text]:
         """Return a work's overview cells in the named columns (`_cell`) in their sizes.
 
-        A missing method or tier is marked, another missing value stays empty (a mechanism by decision 91.1), the
+        A missing method or tier is marked, another missing value stays empty (a mechanism is the first sentence of the work's description), the
         citation is marked by its bibliography.
         """
         cells = []
@@ -603,7 +606,7 @@ class _Deck:
         """Add the detail slide of a work with slide texts (module notes); its title marked when its bibliography was not found."""
         slide = self.slide()
         self.strip(slide, work)
-        self.head(slide, crumb, self.bibliographic(work, _title(work.display.title)), work.key, _pdf(work))
+        self.head(slide, crumb, self.bibliographic(work, _title(work.display.title)), work.key, self.pdf(work))
         for name, left, top, width in _FIELDS:
             self.text(slide, (left, top, width, 0.8), _Text(self.words[name], 18, 14, bold=True, color="accent"), f"{work.key}: label")
             rule = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Cm(left), Cm(top + 0.94), Cm(width), Cm(0.03))
@@ -616,14 +619,18 @@ class _Deck:
             self.text(slide, (_LEFT, 14.98, _WIDTH, 1.45), _Text(work.slide.footnote, 14.5, 10), f"{work.key}: footnote")
 
     def resolve(self, work: schema.Work) -> list[list[_Shown]]:
-        """Return the shown figures of each group of the work's slide that keeps one, naming every refused figure."""
+        """Return the shown figures of each group of the work's slide that keeps one, naming every refused figure.
+
+        A work without a filed PDF (no PDF record, or none of its file in `pdf_paths`) refuses each figure as `no_pdf`.
+        """
         assert work.slide is not None  # noqa: S101 - figures belong to a work with slide texts
         groups = [[evidence.figures.FigureRequest(item.page, item.caption) for item in group] for group in work.slide.figures]
         pdf = work.metadata.pdf
-        if pdf is None:
+        filed = None if pdf is None else self.pdf_paths.get(pdf.name)  # `pdf_paths` alone locates a PDF, as for the links
+        if filed is None:
             self.refused += [RefusedFigure(work.key, request.page, request.caption, "no_pdf") for group in groups for request in group]
             return []
-        path = self.folder / "pdfs" / pdf.name
+        path = self.folder / common.paths.PDFS / filed
         texts = sources.identify.load_texts(path, self.cache) if groups else None
         shown: list[list[_Shown]] = []
         for group in groups:
@@ -648,7 +655,7 @@ class _Deck:
     def figure(self, work: schema.Work, crumb: _Text, title: str, items: Sequence[_Shown]) -> None:
         """Add a figure slide without footer: captions under the title, each crop fitted into its cell up to `MAX_UPSCALE`, linked to the PDF."""
         slide = self.slide(footer=False)
-        self.head(slide, crumb, _title(title), work.key, _pdf(work))
+        self.head(slide, crumb, _title(title), work.key, self.pdf(work))
         captions = "   \N{MIDDLE DOT}   ".join(f"{self.words['page']} {item.crop.request.page}: {item.crop.request.caption}" for item in items)
         self.text(slide, (_LEFT, _CAPTIONS[0], _WIDTH, _CAPTIONS[1]), _Text(captions, 11, 8, color="grey"), f"{work.key}: captions")
         for item in items:
@@ -664,7 +671,7 @@ class _Deck:
             geometry = cast("CT_Picture", picture.element).spPr.prstGeom
             assert geometry is not None  # noqa: S101 - the mask just set is a preset geometry
             geometry.rewrite_guides([("adj", min(50_000, round(_CORNER / min(shown) * 100_000)))])  # the radius in 1/100000 of the shorter side
-            self.link(picture.click_action, _pdf(work))
+            self.link(picture.click_action, self.pdf(work))
 
 
 def has_texts(work: schema.Work) -> bool:
@@ -695,28 +702,13 @@ def mechanism(work: schema.Work) -> str:
     return text[: end.end()] if end else text
 
 
-def _values(project: store.Project, element: str) -> dict[str, str]:
-    """Return the values of a grouping element in the project's order with their labels (the vocabulary's names are their own labels)."""
-    taxonomy = project.taxonomy
-    match element:
-        case "cluster":
-            return {cluster.key: cluster.label for cluster in taxonomy.topic_clusters}
-        case "tier":
-            return {tier.key: tier.label for tier in project.settings.tiers}
-        case "method":
-            return {entry.name: entry.name for entry in taxonomy.methods}
-        case "area":
-            return {entry.name: entry.name for entry in taxonomy.areas}
-    labels = schema.CONTRIBUTION_LABELS[project.settings.language]
-    return {value: labels[value] for value in get_args(schema.Contribution)}
-
-
 def _cell(project: store.Project, work: schema.Work, name: str) -> str | None:
     """Return the text of a work's overview cell in the named column, None or empty without a value.
 
     The method is the coarse method and the short name, as far as present, joined by a middle dot, the method alone when
-    it holds the short name; the mechanism the first sentence of the work's description (`mechanism`); a cluster and a
-    contribution by their label, a tier by its key and the other values as given.
+    it holds the short name; the mechanism the first sentence of the work's description (`mechanism`); a cluster by its
+    section's text (`project_sorting.Section.text`), a contribution by its label, a tier by its key and the other values
+    as given.
     """
     classification = work.classification
     match name:
@@ -729,34 +721,22 @@ def _cell(project: store.Project, work: schema.Work, name: str) -> str | None:
             return mechanism(work)
         case "year":
             return None if work.metadata.year is None else str(work.metadata.year)
-        case "cluster" | "contribution":
-            value = getattr(classification, name)
-            return _values(project, name).get(value, value) if value else None
+        case "cluster":
+            section = sorting.section_of(project.taxonomy, work)
+            return None if section is None else section.text
+        case "contribution":
+            value = classification.contribution
+            return schema.CONTRIBUTION_LABELS[project.settings.language][value] if value else None
     return getattr(classification, name)  # tier and area
 
 
 def _groups(project: store.Project, without: str) -> list[tuple[str, list[schema.Work]]]:
-    """Return the works by their value of the `group_by` element in the project's order, then the rest as `without`.
-
-    Each group is sorted by tier and citation label; a value outside the project's order counts as none.
-    """
-    element = project.settings.presentation.group_by
-    tiers = {tier.key: index for index, tier in enumerate(project.settings.tiers)}
-    labels = _values(project, element)
-    grouped: dict[str | None, list[schema.Work]] = {}
-    for work in project.works.values():
-        value = getattr(work.classification, element)
-        grouped.setdefault(value if value in labels else None, []).append(work)
-
-    def order(work: schema.Work) -> tuple[int, str, str]:
-        return tiers.get(work.classification.tier or "", len(tiers)), work.metadata.citation_label, work.key
-
-    keys = [key for key in [*labels, None] if key in grouped]
-    return [(labels[key] if key is not None else without, sorted(grouped[key], key=order)) for key in keys]
+    """Return the groups in the sorting's one order (`project_sorting.works_by_section`) by section title, the works without cluster as `without`."""
+    return [(without if section is None else section.title, works) for section, works in sorting.works_by_section(project)]
 
 
 def build_slides(  # noqa: PLR0913 - the project, its folder, the cache, and the date, theme and template the deck shows
-    project: store.Project, folder: Path, cache: Path, *, date: dt.date, dark: bool, template: Path | None
+    project: store.Project, folder: Path, cache: Path, pdf_paths: Mapping[str, str], *, date: dt.date, dark: bool, template: Path | None
 ) -> tuple[bytes, SlidesSummary]:
     """Lay out the deck of a loaded project and return its pptx bytes with the summary.
 
@@ -768,6 +748,9 @@ def build_slides(  # noqa: PLR0913 - the project, its folder, the cache, and the
         Its folder, whose `pdfs/` holds the filed PDFs of the figures.
     cache : Path
         Existing cache folder outside every project, whose `pages/` serves the page texts (`sources_identify.load_texts`).
+    pdf_paths : Mapping[str, str]
+        Each filed PDF's path below `pdfs/` by its name (`project_pdfs.pdf_files`), for the links and the figures; a
+        work whose PDF is not in it gets no PDF link and each of its figures is refused as `no_pdf`.
     date : datetime.date
         The date the cover and the footers show, an input so the same input gives the same bytes.
     dark : bool
@@ -784,15 +767,14 @@ def build_slides(  # noqa: PLR0913 - the project, its folder, the cache, and the
     Raises
     ------
     ValueError
-        If a work's filed PDF cannot be read or its page texts are refused (`sources_identify.load_texts`), or the
-        template's slide size or layouts do not fit the deck (`_base`).
+        If a work's PDF filed in `pdf_paths` cannot be read or its page texts are refused (`sources_identify.load_texts`),
+        or the template's slide size or layouts do not fit the deck (`_base`).
 
     """
     project = checks.shown_project(project)
-    deck = _Deck(project, folder, cache, date, dark=dark, template=template)
+    deck = _Deck(project, folder, cache, pdf_paths, date, dark=dark, template=template)
     words = deck.words
-    element = project.settings.presentation.group_by
-    groups = _groups(project, words["without"].format(element=words[element], lower=words[element].lower()))
+    groups = _groups(project, words["without"].format(element=words["cluster"], lower=words["cluster"].lower()))
     shown = {work.key: deck.resolve(work) for _, works in groups for work in works if has_texts(work)}  # the figures fix the detail slides
     columns = _work_columns(project)
     names = [name for name, _ in columns]
@@ -813,7 +795,7 @@ def build_slides(  # noqa: PLR0913 - the project, its folder, the cache, and the
     for start in range(0, len(rows), _ROWS):
         slide = deck.slide()
         deck.head(slide, _crumb([project.settings.title]), _title(words["contents"]), "contents")
-        deck.table(slide, ((element, _GROUP_WIDTH), *_CONTENTS_COLUMNS), rows[start : start + _ROWS])
+        deck.table(slide, (("cluster", _GROUP_WIDTH), *_CONTENTS_COLUMNS), rows[start : start + _ROWS])
     for label, pages in tables:
         for index, page in enumerate(pages):
             slide = deck.slide()

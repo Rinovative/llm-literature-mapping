@@ -1,4 +1,4 @@
-"""Citation labels, work keys and PDF names of a literature project (REFERENCE.md D6).
+"""Citation labels, work keys, PDF names and folder names of a literature project (REFERENCE.md section 2).
 
 Responsibilities:
   - Format the citation label `F1 (Y)`, `F1, F2 (Y)` or `F1, F2 et al. (Y)` from author families and the year, the one
@@ -8,6 +8,7 @@ Responsibilities:
   - Assign new works, in work order and next to the works already in the project and the file names on disk, unique keys
     (collision suffix directly after the year) and unique PDF names (the key plus further title words, at most 80
     characters including `.pdf`), by the one reservation rule (`Reservations`) that also revalidates names given earlier
+  - Turn a label into a folder name of ASCII words by the same transliteration (`folder_name`, the PDF folders)
 
 Design principles:
   - Pure string functions: no files and no module state; the same input always gives the same keys and names
@@ -71,6 +72,7 @@ _CYRILLIC = str.maketrans(_CYRILLIC_LOWER | {letter.upper(): latin.capitalize() 
 # Separators cut a title into chunks and joiners cut a chunk into compound parts, so a joiner next to whitespace only separates.
 _WORD_SEPARATORS = re.compile(r"[\s/\N{EM DASH}\N{HORIZONTAL BAR}]+")
 _COMPOUND_JOINERS = re.compile(r"[\-\N{HYPHEN}\N{NON-BREAKING HYPHEN}\N{FIGURE DASH}\N{EN DASH}\N{MINUS SIGN}]")
+_FOLDER_WORD = re.compile(r"[A-Za-z0-9]+")  # a word of a folder name: a run of ASCII letters and digits
 _LABEL = re.compile(r"^(?P<names>[^()]+?)\s*\([^()]*\)$")
 _ET_AL_TAIL = re.compile(r"[\s,]+et\s+al\.?$")
 _TWO = 2
@@ -283,7 +285,7 @@ def citation_label_names(label: str) -> tuple[tuple[str, ...], bool]:
     """Read the first two names and the et-al flag of a citation label such as `Lin, Su et al. (2026)`, in any script.
 
     The year in parentheses is ignored. A label that lists three or more names keeps the first two and counts as
-    "et al." (D6: three or more authors are the first two plus etal).
+    "et al." (three or more authors are the first two plus etal).
 
     Raises
     ------
@@ -367,6 +369,34 @@ def parse_citation_label(label: str) -> CitationAuthors:
     except ValueError as error:
         msg = f"citation label {label!r}: {error}"
         raise ValueError(msg) from error
+
+
+def folder_name(text: str, *, limit: int = 60) -> str:
+    """Return the folder name of a text: its ASCII letters and digits after the key rule's transliteration, as words joined by `_`.
+
+    A name longer than `limit` characters keeps the text's leading whole words, a hyphenated compound such as
+    "mechanisch-thermische" counting as one word, and never ends on a small word such as "and" (as the PDF names); a
+    first word longer than `limit` is cut to `limit`. Case is kept.
+
+    Raises
+    ------
+    ValueError
+        When the text leaves no ASCII letter or digit.
+
+    """
+    plain = "".join(char for char in _transliterate(text) if not unicodedata.combining(char))
+    words = ["_".join(parts) for token in plain.split() if (parts := _FOLDER_WORD.findall(token))]  # a compound stays one word
+    if not words:
+        msg = f"{text!r} has no ASCII letter or digit for a folder name"
+        raise ValueError(msg)
+    kept = [words[0][:limit].rstrip("_")]  # a cut compound does not end on its separator
+    for word in words[1:]:
+        if len("_".join([*kept, word])) > limit:
+            while len(kept) > 1 and _is_small(kept[-1]):  # a cut name does not end on "and", "für" or "and/or"
+                kept.pop()
+            break
+        kept.append(word)
+    return "_".join(kept)
 
 
 def work_key(year: int | None, authors: CitationAuthors, title: str) -> str:

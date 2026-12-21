@@ -105,7 +105,7 @@ def test_a_quote_copied_across_a_page_final_mark_gets_the_check_status(pages: li
 
 
 def test_a_quote_found_on_another_page_than_stated_is_located_where_it_was_found() -> None:
-    pages = ["The model conserves the total mass of all particles exactly.", "Energy drifts slowly over long rollouts in every test case."]
+    pages = ["The model preserves the colour balance of every image exactly.", "Energy drifts slowly over long rollouts in every test case."]
     check, locator = inputs.quote_locator("Energy drifts slowly over long rollouts", 1, "Results", pages, "w.pdf")
     assert (check.status, check.page) == ("needs_review", 2)
     source = schema.SourceRef(artifact="pdf", ref="w.pdf")

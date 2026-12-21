@@ -1,25 +1,27 @@
 """Import of PDFs in one mechanical pass: each is attached to the work its own DOI identifies, filed as a new work, or left with its reason.
 
 Responsibilities:
-  - Read the given PDF files and folders, or without any the project's `inbox/` and `fetched/` (module Notes), a folder
+  - Read the given PDF files and folders, or without any the project's `inbox/` and `records/fetched/` (module Notes), a folder
     recursively with every file of suffix `.pdf` in sorted order, other files skipped
   - Decide each PDF in input order (module Notes: outcomes): `duplicate` when a work holds its sha256 (also one filed
     earlier in the same import), `no_text` without a usable text layer on its first pages (blank or garbled), else
-    identify it by its own DOI (`sources_identify.identify_by_pdf_doi`, OpenAlex with Crossref as fallback); a PDF
-    without an own DOI, without a provider answer or whose request fails is `unidentified`
+    identify it by its fetch receipt (module Notes) or else by its own DOI (`sources_identify.identify_by_pdf_doi`,
+    OpenAlex with Crossref as fallback); a PDF without an own DOI, without a provider answer, with an invalid receipt
+    or whose request fails is `unidentified`
   - Guard the filing by a title match (`sources_identify.pdf_title_score` of the target's title on the first pages, at
     least `sources_identify.PDF_TITLE_SIMILARITY`, else `mismatch`); attach the PDF to the one work that holds the found
     OpenAlex id or DOI and declares no PDF, under the bare name `<key>.pdf` (`attached_name`, which `store` shares with
     the title check `title_problem`), or file it as a new work with the metadata
     as the provider gives it (`sources_identify.identified_metadata`) and its publication data
     (`sources_publication.enrich`; a failed lookup leaves it out with the warning as the reason of the `created`
-    PDF), its key and PDF name by the re-key's family rule
+    PDF), its key and PDF name by the family rule
     (`project_keys.display_families`, `citation_authors`, `assign_names` next to the keys, legacy ids, PDF names and the
-    files in `pdfs/`); a PDF whose filing is refused (several holders, a holder with a PDF, a held name, a record that
-    gives no key or does not validate, an original path no source row can hold) is `refused`
-  - Copy each filed PDF flat into `<project>/pdfs/`, add its original path to `reports/pdf_sources.tsv`, write its record,
-    and publish `<project>/reports/import.md` with the counts, one row per PDF and the text recovery and rerun commands
-    of the `no_text` PDFs
+    files below `pdfs/`, `project_pdfs.pdf_files`); a PDF whose filing is refused (several holders, a holder with a PDF,
+    a held name, a record that gives no key or does not validate, an original path no source row can hold) is `refused`
+  - Copy each filed PDF into `<project>/pdfs/`, add its original path to `records/reports/pdf_sources.tsv`, write its
+    record, and publish `<project>/records/reports/import.md` with the counts, one row per PDF and the text recovery and
+    rerun commands of the `no_text` PDFs (the rerun naming `--env-file <absolute path>` exactly when the import was
+    given one); then move the project's PDFs into their folders (`project_pdfs.file_pdfs`)
 
 Design principles:
   - Mechanical and trusting: no staging and no title-page or identity check beyond the title match; outputs are a
@@ -27,9 +29,9 @@ Design principles:
     or the `key` of a work without PDF, plus `pdf`)
   - One writer per project: the whole import holds the project lock (`common.locks.hold_project`) on a project on a
     local file system; every file is written through the project's
-    slot (`common.locks.SLOT`) by the atomic writers, per PDF in the order PDF copy, source row, record, so a PDF counts
+    slot (`common.paths.SLOT`) by the atomic writers, per PDF in the order PDF copy, source row, record, so a PDF counts
     as filed only once its record holds it
-  - Rerun after an interruption: a copy in `pdfs/` that no work declares and that holds a PDF's bytes is that PDF's
+  - Rerun after an interruption: a copy below `pdfs/` that no work declares and that holds a PDF's bytes is that PDF's
     own (not reserved for its names, not written again), and a source row with the same values is kept
   - A failure of one PDF is its outcome, never the import's; the import refuses only for the project or the call (a
     given path that does not exist, a held lock, a cache folder inside a project or missing, a project that does not
@@ -41,15 +43,21 @@ This module does NOT:
 Notes:
   Original path:
     the path of a given file as given, of a file in a folder as the folder joined with its relative path, in POSIX
-    form; the report (as `sources_identify.literal` writes it) and the `legacy_path` column of `reports/pdf_sources.tsv`
+    form; the report (as `sources_identify.literal` writes it) and the `legacy_path` column of `records/reports/pdf_sources.tsv`
     hold it.
   Outcomes:
     `duplicate`, `attached` and `created` name the work and PDF name; `no_text`, `unidentified`, `mismatch` and `refused`
     leave the PDF where it is with the reason. A `no_text` PDF is recovered by `llm-literature-mapping recover-texts
     --cache <cache>/pages <PDF>` (on ICE in a Slurm job step), after which a new import takes it.
+  Fetch receipt:
+    a PDF whose real path lies directly in the real `<project>/records/fetched/` and whose name is the `pdf` of the receipt
+    `<candidate>.yaml` beside it (`sources_fetch.receipt`, the fetch's own loader) is identified by that receipt's
+    `candidate` (`sources_openalex.work_by_id`) instead of its own DOI; filing, title guard and refusals stay the same. A
+    PDF there whose receipt is missing or names another file takes the DOI route; an invalid receipt leaves it
+    `unidentified` with the receipt's error, and an id OpenAlex does not know with the id.
   Default folders:
-    `<project>/inbox/` (the user's PDFs, D10) and `<project>/fetched/` (the fetch's PDFs beside their receipts), each
-    where it exists.
+    `<project>/inbox/` (the user's PDFs) and `<project>/records/fetched/` (the fetch's PDFs beside their receipts),
+    each where it exists.
 
 """
 
@@ -65,17 +73,19 @@ from typing import Any, Literal
 
 from llm_literature_mapping import common, evidence
 from llm_literature_mapping.project import project_keys as keys
+from llm_literature_mapping.project import project_pdfs
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
+from . import sources_fetch as fetch
 from . import sources_http as http
 from . import sources_identify as identify
 from . import sources_openalex as openalex
 from . import sources_publication as publication
 
 Outcome = Literal["duplicate", "attached", "created", "no_text", "unidentified", "mismatch", "refused"]
-_REPORT = Path("reports") / "import.md"
-_DEFAULT_FOLDERS = ("inbox", "fetched")  # module Notes: default folders
+_REPORT = common.paths.REPORTS / "import.md"
+_DEFAULT_FOLDERS = (common.paths.INBOX, common.paths.FETCHED)  # module Notes: default folders
 _HELD = "another writer runs on the project"
 _PAGES = "pages"  # the page-text folder of the cache, as in sources_identify
 
@@ -129,15 +139,15 @@ class _Filing:
     def __init__(self, project: Path) -> None:
         """Load the project (ValueError when it does not load), its names in `pdfs/`, its source list and the undeclared copies there."""
         loaded = store.load_project(project)
-        self.project, self.slot = project, project / common.locks.SLOT
+        self.project, self.slot = project, project / common.paths.SLOT
         self.settings, self.taxonomy, self.resources = loaded.settings, loaded.taxonomy, loaded.resources
         self.works: dict[str, schema.Work] = dict(loaded.works)
-        folder = project / "pdfs"
-        self.files = sorted(entry.name for entry in folder.iterdir()) if folder.is_dir() else []
+        found = project_pdfs.pdf_files(project)
+        self.files = sorted(found)
         self.filed = {pdf.sha256: (key, pdf.name) for key, work in self.works.items() if (pdf := work.metadata.pdf) and pdf.sha256}
         declared = {work.metadata.pdf.name for work in self.works.values() if work.metadata.pdf}
         self.copies = {  # module Design principles: rerun after an interruption
-            hashlib.sha256((folder / name).read_bytes()).hexdigest(): name for name in self.files if name not in declared and _regular(folder / name)
+            hashlib.sha256(path.read_bytes()).hexdigest(): name for name, path in found.items() if name not in declared
         }
         path = project / store.PDF_SOURCES
         self.sources = path.read_text(encoding="utf-8") if path.exists() else store.pdf_sources_row(store.PDF_SOURCES_HEADER)
@@ -185,20 +195,15 @@ class _Filing:
         if self.rows.get(key, row) != row:
             return _left(result, "refused", f"{store.PDF_SOURCES}: the row of work {key} holds other values", key)
         if self.copies.get(result.sha256) != name:
-            common.files.write_new_bytes(self.project / "pdfs" / name, content, temporary=self.slot)
+            common.files.write_new_bytes(self.project / common.paths.PDFS / name, content, temporary=self.slot)
             self.files.append(name)
         if key not in self.rows:
             self.rows[key], self.sources = row, self.sources + ("" if self.sources.endswith("\n") else "\n") + row
             common.files.replace_text(self.project / store.PDF_SOURCES, self.sources, temporary=self.slot)
-        store.write_record(self.project / "works" / f"{key}.yaml", record, temporary=self.slot)
+        store.write_record(self.project / common.paths.WORKS / f"{key}.yaml", record, temporary=self.slot)
         self.works[key], self.filed[result.sha256] = record, (key, name)
         self.copies.pop(result.sha256, None)
         return result
-
-
-def _regular(path: Path) -> bool:
-    """Return whether the path is a regular file, not a symbolic link, a folder or missing."""
-    return path.is_file() and not path.is_symlink()
 
 
 def _left(result: PdfResult, outcome: Outcome, reason: str, key: str | None = None) -> PdfResult:
@@ -240,7 +245,7 @@ def _textless(texts: evidence.text.PageTexts) -> tuple[Outcome, str]:
 
 
 def attached_name(key: str, works: Mapping[str, schema.Work], files: Sequence[str]) -> tuple[str, str | None]:
-    """Return the name of a PDF attached to a work, the bare `<key>.pdf` every key reserves (D6), and its holder (work or file) or None."""
+    """Return the name of a PDF attached to a work, the bare `<key>.pdf` every key reserves, and its holder (work or file) or None."""
     name = f"{key}.pdf"
     declared = [other for other, work in works.items() if work.metadata.pdf and work.metadata.pdf.name.casefold() == name.casefold()]
     held = declared or [file for file in files if file.casefold() == name.casefold()]
@@ -253,6 +258,22 @@ def title_problem(title: str, head: Sequence[str]) -> str:
     return "" if score >= identify.PDF_TITLE_SIMILARITY else f"title {title!r} reaches similarity {score:.0f} on the first pages"
 
 
+def _fetch_receipt(project: Path, path: Path) -> schema.FetchReceipt | None:
+    """Return the receipt that names the PDF in `records/fetched/` (module Notes: fetch receipt), None for any other PDF.
+
+    Raises
+    ------
+    ValueError
+        If the receipt of the PDF's candidate exists and is invalid (`sources_fetch.receipt`).
+
+    """
+    real = path.resolve()
+    if real.parent != (project / common.paths.FETCHED).resolve():
+        return None
+    known = fetch.receipt(project, real.stem.rpartition("-")[0])
+    return known if known is not None and known.pdf == real.name else None
+
+
 def _import(filing: _Filing, client: http.JsonClient, path: Path, source: str) -> PdfResult:
     """Decide one PDF and file it where it goes (module Responsibilities)."""
     try:
@@ -263,11 +284,15 @@ def _import(filing: _Filing, client: http.JsonClient, path: Path, source: str) -
     if (held := filing.filed.get(result.sha256)) is not None:
         return _named(result, "duplicate", *held)
     try:
+        known = _fetch_receipt(filing.project, path)
         texts = identify.load_texts(path, client.cache)
         head = evidence.text.usable_pages(texts)[: identify.TEXT_PAGES]
         if not any(page.strip() for page in head):
             return _left(result, *_textless(texts))
-        doi, found, why = identify.identify_by_pdf_doi(client, head)
+        if known is None:
+            doi, found, why = identify.identify_by_pdf_doi(client, head)
+        else:  # module Notes: fetch receipt
+            doi, found, why = None, openalex.work_by_id(client, known.candidate), f"OpenAlex knows no work {known.candidate} (its fetch receipt)"
     except (ValueError, http.SourceError) as error:  # PDFium cannot read it, or a request failed: a rerun tries again
         return _left(result, "unidentified", str(error))
     if found is None:
@@ -301,18 +326,28 @@ def _place(  # noqa: PLR0913 - the project, the client, the PDF's result, its fo
     return dataclasses.replace(created, reason=warning) if warning and created.outcome == "created" else created
 
 
-def _commands(project: Path, cache: Path, results: Sequence[PdfResult]) -> tuple[str, ...]:
-    """Return the text recovery of the `no_text` PDFs and the import that takes them afterwards as absolute command lines, none without one."""
+def _commands(project: Path, cache: Path, results: Sequence[PdfResult], env_file: Path | None) -> tuple[str, ...]:
+    """Return the text recovery of the `no_text` PDFs and the import that takes them afterwards as absolute command lines, none without one.
+
+    The import names the import's own environment file (`sources_fetch.env_file_option`); the text recovery takes none.
+    """
     scanned = [Path(result.source).absolute() for result in results if result.outcome == "no_text"]
     if not scanned:
         return ()
     recover = ["llm-literature-mapping", "recover-texts", "--cache", cache.absolute() / _PAGES, *dict.fromkeys(scanned)]
-    rerun = ["llm-literature-mapping", "import", "--project", project.absolute(), "--cache", cache.absolute(), *dict.fromkeys(scanned)]
+    rerun = ["llm-literature-mapping", "import", "--project", project.absolute(), *fetch.env_file_option(env_file), "--cache", cache.absolute()]
+    rerun += dict.fromkeys(scanned)
     return shlex.join(map(str, recover)), shlex.join(map(str, rerun))
 
 
-def import_pdfs(
-    project: Path, pdfs: Sequence[Path], cache: Path, *, env: Mapping[str, str] = os.environ, transport: http.Transport = http.fetch
+def import_pdfs(  # noqa: PLR0913 - the project, the PDFs, the cache, the key's environment and file and the transport
+    project: Path,
+    pdfs: Sequence[Path],
+    cache: Path,
+    *,
+    env: Mapping[str, str] = os.environ,
+    env_file: Path | None = None,
+    transport: http.Transport = http.fetch,
 ) -> ImportReport:
     """Decide the PDFs, file each identified one with its work or as a new work, and publish the report.
 
@@ -327,6 +362,9 @@ def import_pdfs(
         Existing cache folder outside every project folder on a local file system (`sources_identify` Notes).
     env : Mapping[str, str]
         Environment that may hold `OPENALEX_API_KEY`; without it the shared quota applies.
+    env_file : Path | None
+        The environment file the caller read `env` from, which the rerun import of a pending text recovery then names;
+        None for none.
     transport : http.Transport
         The request function; tests inject a fake.
 
@@ -355,10 +393,11 @@ def import_pdfs(
     client = identify.cache_client(cache, env, transport)
     with common.locks.hold_project(project, _HELD):
         filing = _Filing(project)
-        common.files.ensure_folders(project / "reports", project / "pdfs")
+        common.files.ensure_folders(project / common.paths.REPORTS, project / common.paths.PDFS)
         results = tuple(_import(filing, client, path, source) for path, source in given)
-        report = ImportReport(results, project / _REPORT, _commands(project, cache, results))
+        report = ImportReport(results, project / _REPORT, _commands(project, cache, results, env_file))
         common.files.replace_text(report.path, render_import_report(report), temporary=filing.slot)
+        project_pdfs.file_pdfs(project, store.load_project(project))
     return report
 
 
@@ -371,6 +410,6 @@ def render_import_report(report: ImportReport) -> str:
         hint = "A PDF left with its reason can be added with `llm-literature-mapping store` (`pdf` with `new` or the `key` of a work without PDF)."
         lines += ["", hint]
     if report.commands:
-        intro = "Recover the text of the `no_text` PDFs in a Slurm job step, then import them on the login node"
-        lines += ["", "## Text recovery", "", f"{intro} (with the same `--env-file`, if any):", "", "```bash", *report.commands, "```"]
+        intro = "Recover the text of the `no_text` PDFs, then import them again"
+        lines += ["", "## Text recovery", "", f"{intro}:", "", "```bash", *report.commands, "```"]
     return "\n".join(lines) + "\n"

@@ -1,5 +1,5 @@
 """
-Bibliographic sources of a literature project: OpenAlex and Crossref lookups, search, fetch and import of PDFs (REFERENCE.md section 4).
+Bibliographic sources of a literature project: OpenAlex and Crossref lookups, search, fetch and import of PDFs (REFERENCE.md section 3).
 
 Provides:
 - http: cached, paced JSON GET client of `api.openalex.org` and `api.crossref.org` (`JsonClient`, `fetch`, `request_url`,
@@ -7,7 +7,7 @@ Provides:
 - openalex: `SourceWork`, lookup by DOI and by id
 - crossref: lookup by DOI, the fallback for a DOI that OpenAlex does not know
 - fetch: download of open-access PDFs of named candidates or works, or of every work without PDF, from their OpenAlex
-  locations, checked and published under `fetched/` with a receipt, and the report with the import command and the
+  locations, checked and published under `records/fetched/` with a receipt, and the report with the import command and the
   manual list (`run_fetch`, `Downloader`)
 - identify: identification of a PDF by its own DOI, the metadata of a first identification, the cache client, page
   texts and title similarity, and the report tables (`identify_by_pdf_doi`, `identified_metadata`, `cache_client`,
@@ -19,7 +19,7 @@ Provides:
 - search: OpenAlex search of a project as a tool, query pages or a snowball over the references and citations of given
   works, every hit recorded in the candidate ledger, and the builder of a candidate from an OpenAlex work object, which
   the fetch's lookup uses too (`run_queries`, `run_snowball`, `run_client`, `openalex_candidate`)
-- recall: the D1 recall test, a reference project's works exported and a search project's works and candidates scored
+- recall: the author's internal recall test, a reference project's works exported and a search project's works and candidates scored
   against them per tier and pooled over the core tiers (`export_reference`, `score`, `render_markdown`, `verdict`)
 - typography: typographic cleaning of source titles and author names (`clean_title`, `clean_name`)
 """

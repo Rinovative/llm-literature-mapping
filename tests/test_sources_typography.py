@@ -39,9 +39,9 @@ CASES = [
     ("Weighted\N{HYPHEN}Average flux", "Weighted-Average flux"),
     ("Computer \N{LEFT DOUBLE QUOTATION MARK}Experiments\N{RIGHT DOUBLE QUOTATION MARK} on Fluids", 'Computer "Experiments" on Fluids'),
     ("Newton\N{RIGHT SINGLE QUOTATION MARK}s law", "Newton's law"),
-    ("Flow of <jats:italic>granular</jats:italic> media in R<jats:sup>3</jats:sup> &amp; CFD", "Flow of granular media in R3 & CFD"),
+    ("Flow of <jats:italic>latent</jats:italic> media in R<jats:sup>3</jats:sup> &amp; CFD", "Flow of latent media in R3 & CFD"),
     ("A <mml:math><mml:mi>k</mml:mi></mml:math>-omega model", "A k-omega model"),
-    ('<jats:italic class="a>b">Granular</jats:italic> flow', "Granular flow"),  # a quoted `>` does not end the tag
+    ('<jats:italic class="a>b">Diffusion</jats:italic> sampling', "Diffusion sampling"),  # a quoted `>` does not end the tag
     (
         'A <mml:math><mml:semantics><mml:mi>k</mml:mi><mml:annotation encoding="application/x-tex">k</mml:annotation>'
         "</mml:semantics></mml:math>-omega model",
@@ -53,9 +53,9 @@ CASES = [
         "k-omega",
     ),
     ("<jats:p>CO<jats:sub>2</jats:sub> capture by <math><mi>k</mi></math>-means</jats:p>", "CO2 capture by k-means"),
-    ('Granular <mml:mspace/>flow in <mml:mspace width="1em"/>silos', "Granular flow in silos"),  # self-closing alone
-    ('Granular flow<mml:mspace width="1em"/>in silos', "Granular flow in silos"),  # a space element separates the words it joins
-    ("Flow of <i>granular</i> media", "Flow of <i>granular</i> media"),  # an HTML element is no recognised tag: stays
+    ('Diffusion <mml:mspace/>sampling in <mml:mspace width="1em"/>pixels', "Diffusion sampling in pixels"),  # self-closing alone
+    ('Diffusion sampling<mml:mspace width="1em"/>in pixels', "Diffusion sampling in pixels"),  # a space element separates the words it joins
+    ("Flow of <i>latent</i> media", "Flow of <i>latent</i> media"),  # an HTML element is no recognised tag: stays
     ("Bounds x<y and z>0", "Bounds x<y and z>0"),  # no markup: stays
     ("Bounds x<mi and y>0", "Bounds x<mi and y>0"),  # resembles an `mi` tag, but no `</mi>` follows: stays
     ("Bounds x&lt;mi and y&gt;0", "Bounds x<mi and y>0"),

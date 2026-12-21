@@ -2,9 +2,11 @@
 
 Responsibilities:
   - Exercise the small-graph branches: an empty projection (no solver call), a singleton and a disconnected graph
+  - Pass the sub-theme of every node, not only of a work, to the layout input
   - Size a work's label for the block of title, citation and keywords that the page draws, each line with its role
   - On one graph with an oversized cluster: no node, label or label-on-disc overlap, captions clear of nodes, labels,
-    other captions and other regions, one band per unordered cluster pair with its directed members and type counts
+    other captions and other regions, one band per unordered cluster pair with its directed members and type counts,
+    whose trunk ends at the ports that the routes of its pair take
   - Refuse a drawn pair without a route; give byte-identical JSON for shuffled inputs and a hash that covers captions
     and follows the serialised document
   - Keep the bands of cluster keys that hold the path separator apart, place a caption whose preferred slots are all
@@ -38,14 +40,13 @@ from llm_literature_mapping.outputs import outputs_graph_layout as graph_layout
 WEIGHTS = (("cites", 1.0), ("extends", 3.0))
 _KINDS: dict[str, graph_data.NodeKind] = {"w": "work", "b": "block", "g": "group", "q": "question", "r": "resource"}
 _TOLERANCE = 1e-9  # float slack of a width or height summed from published values
-# A small region enclosed by four larger ones (x, y, rx, ry): every clear exterior slot is nearer to one of them.
-_ENCLOSED = [
-    (0.0, 0.0, 50.0, 50.0),
-    (450.0, 0.0, 200.0, 200.0),
-    (-450.0, 0.0, 200.0, 200.0),
-    (0.0, 450.0, 200.0, 200.0),
-    (0.0, -450.0, 200.0, 200.0),
-]
+# A small square region enclosed by four larger ones (x, y, half side): every clear exterior slot is nearer to one of them.
+_ENCLOSED = [(0.0, 0.0, 50.0), (450.0, 0.0, 200.0), (-450.0, 0.0, 200.0), (0.0, 450.0, 200.0), (0.0, -450.0, 200.0)]
+
+
+def _square(x: float, y: float, half: float) -> np.ndarray:
+    """Counter-clockwise square outline around (x, y)."""
+    return np.array([[x - half, y - half], [x + half, y - half], [x + half, y + half], [x - half, y + half]])
 
 
 def _graph(
@@ -109,11 +110,9 @@ def _inside(box: Sequence[float], bounds: Sequence[float]) -> bool:
     return bounds[0] <= box[0] and bounds[1] <= box[1] and box[2] <= bounds[2] and box[3] <= bounds[3]
 
 
-def _ellipse_gap(box: Sequence[float], ellipse: Sequence[float]) -> float:
-    """Normalised distance from the centre of the ellipse (x, y, rx, ry) to the nearest point of the box; < 1 means they meet."""
-    x, y, rx, ry = ellipse
-    nearest = np.clip([x, y], box[:2], box[2:])
-    return float(np.hypot((nearest[0] - x) / rx, (nearest[1] - y) / ry))
+def _gap(box: Sequence[float], outline: np.ndarray) -> float:
+    """Distance from the box to the convex outline; 0.0 means they meet."""
+    return float(layout.outline.get_distances(np.array([box], dtype=np.float64), outline)[0])
 
 
 def _assert_clear(geometry: graph_layout.OverviewGeometry) -> None:
@@ -122,16 +121,16 @@ def _assert_clear(geometry: graph_layout.OverviewGeometry) -> None:
     nodes, regions = list(document["nodes"].values()), document["regions"]
     discs = [[n["x"] - n["hit_radius"], n["y"] - n["hit_radius"], n["x"] + n["hit_radius"], n["y"] + n["hit_radius"]] for n in nodes]
     labels = [node["box"] for node in nodes if node["box"] is not None]
-    ellipses = [(r["x"], r["y"], r["rx"], r["ry"]) for r in regions]
+    outlines = [np.array(region["outline"], dtype=np.float64) for region in regions]
     captions = [region["box"] for region in regions]
     assert all(box is not None for box in captions)
-    extents = [[x - rx, y - ry, x + rx, y + ry] for x, y, rx, ry in ellipses]
+    extents = [[*outline.min(0), *outline.max(0)] for outline in outlines]
     assert all(_inside(box, document["bounds"]) for box in discs + labels + extents + captions)
     for index, caption in enumerate(captions):
         others = [other for other in range(len(regions)) if other != index]
         assert not any(_overlap(caption, box) for box in discs + labels)
         assert not any(_overlap(caption, captions[other]) for other in others)
-        assert all(_ellipse_gap(caption, ellipses[other]) >= 1 for other in others)
+        assert all(_gap(caption, outlines[other]) > 0 for other in others)
 
 
 def _assert_no_overlaps(geometry: graph_layout.OverviewGeometry) -> None:
@@ -162,6 +161,14 @@ def test_a_singleton_gets_its_region_and_a_clear_caption() -> None:
     _assert_clear(geometry)
 
 
+def test_the_sub_theme_of_any_node_reaches_the_layout_input_with_its_label_and_cluster() -> None:
+    graph = _graph([("w0", "c1"), ("b0", "c1"), ("b1", "c1")], [("w0", "b0", "extends")], ("c1",))
+    nodes = tuple(node if node.id == "b1" else dataclasses.replace(node, subtheme="Sub A", subtheme_key="c1a") for node in graph.nodes)
+    prepared = graph_layout.get_layout_graph(dataclasses.replace(graph, nodes=nodes))
+    assert {node.id: node.subtheme for node in prepared.nodes} == {"w0": "c1a", "b0": "c1a", "b1": None}  # a block follows like a work
+    assert (prepared.subthemes["c1a"].label, prepared.subthemes["c1a"].cluster) == ("Sub A", "c1")
+
+
 def test_a_work_label_is_the_block_of_title_citation_and_keywords() -> None:
     graph = _graph([("w0", "c1")], [], ("c1",))
     terms = ("Constraint Projection", "Learned Constraints", "Iterative Correction")
@@ -173,7 +180,7 @@ def test_a_work_label_is_the_block_of_title_citation_and_keywords() -> None:
     )
     node = dataclasses.replace(graph.nodes[0], label="Constraint-based Graph Network Simulator", work=facts)
     published = graph_layout.compute_overview(dataclasses.replace(graph, nodes=(node,))).nodes["w0"]
-    assert list(zip(published.roles, published.lines, strict=True)) == [  # as the accepted page breaks it
+    assert list(zip(published.roles, published.lines, strict=True)) == [  # as the page breaks it
         ("title", "Constraint-based Graph"),
         ("title", "Network Simulator"),
         ("citation", "Rubanova, Sanchez-Gonzalez et al."),
@@ -213,6 +220,31 @@ def test_one_band_per_cluster_pair_keeps_its_directed_members(spread: tuple[grap
     assert len(geometry.paths["w00|w01"]) == 2  # straight inside a cluster
 
 
+def test_a_band_leaves_each_region_at_the_port_the_routes_of_its_pair_take(monkeypatch: pytest.MonkeyPatch) -> None:
+    route, port, round_ = layout.bundling.compute_bundled_paths, layout.bundling.get_port, layout.bundling.round_coordinate
+    routing: list[bool] = [False]
+    taken: set[tuple[float, float]] = set()  # the ports the router puts into the control points of its routes
+
+    def record(own: np.ndarray, other: np.ndarray) -> np.ndarray:
+        point = port(own, other)
+        if routing[0]:
+            taken.add((round_(float(point[0])), round_(float(point[1]))))
+        return point
+
+    def routed(graph: layout.graph.LayoutGraph, positions: np.ndarray, regions: Sequence[np.ndarray]) -> dict[str, layout.bundling.Path]:
+        routing[0] = True
+        try:
+            return route(graph, positions, regions)
+        finally:
+            routing[0] = False
+
+    monkeypatch.setattr(layout.bundling, "get_port", record)
+    monkeypatch.setattr(layout.bundling, "compute_bundled_paths", routed)
+    geometry = graph_layout.compute_overview(_spread())
+    assert len(geometry.bands) == 2
+    assert taken == {point for band in geometry.bands for point in band.path}
+
+
 def test_cluster_keys_holding_the_path_separator_keep_their_bands_apart() -> None:
     clusters = ("a", "a|b", "b|c", "c")  # joined with "|", the pairs (a, b|c) and (a|b, c) would both read a|b|c
     graph = _graph([("w0", "a"), ("w1", "a|b"), ("w2", "b|c"), ("w3", "c")], [("w0", "w2", "cites"), ("w1", "w3", "extends")], clusters)
@@ -247,7 +279,7 @@ def test_an_authored_cluster_keyed_like_the_old_reserved_string_stays_apart_from
 def test_a_drawn_pair_without_route_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     original = layout.bundling.compute_bundled_paths
 
-    def drop(graph: layout.graph.LayoutGraph, positions: np.ndarray, regions: np.ndarray) -> dict[str, layout.bundling.Path]:
+    def drop(graph: layout.graph.LayoutGraph, positions: np.ndarray, regions: Sequence[np.ndarray]) -> dict[str, layout.bundling.Path]:
         paths = original(graph, positions, regions)
         del paths["b1|w05"]
         return paths
@@ -258,20 +290,21 @@ def test_a_drawn_pair_without_route_is_refused(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize(
-    ("ellipses", "size", "gap", "blocked"),
-    [([(0.0, 0.0, 10.0, 10.0)], (10.0, 2.0), 1.0, [(-100.0, -100.0, 100.0, 100.0)]), (_ENCLOSED, (600.0, 300.0), 25.0, [])],
+    ("squares", "size", "gap", "blocked"),
+    [([(0.0, 0.0, 10.0)], (10.0, 2.0), 1.0, [(-100.0, -100.0, 100.0, 100.0)]), (_ENCLOSED, (600.0, 300.0), 25.0, [])],
     ids=["every-preferred-slot-blocked", "enclosed-by-larger-regions"],
 )
 def test_a_caption_without_a_clear_preferred_slot_falls_back_to_a_clear_exterior_slot(
-    ellipses: list[tuple[float, ...]], size: tuple[float, float], gap: float, blocked: list[tuple[float, ...]]
+    squares: list[tuple[float, float, float]], size: tuple[float, float], gap: float, blocked: list[tuple[float, ...]]
 ) -> None:
-    box = graph_layout._caption(0, np.array(ellipses), size, gap, np.array(blocked).reshape(-1, 4))
+    outlines = [_square(*square) for square in squares]
+    box = graph_layout._caption(0, outlines, size, gap, np.array(blocked).reshape(-1, 4))
     assert box is not None
     grown = (box[0] - gap, box[1] - gap, box[2] + gap, box[3] + gap)
     assert (box[2] - box[0], box[3] - box[1]) == pytest.approx(size)
-    assert _ellipse_gap(box, ellipses[0]) >= 1  # outside its own region
+    assert _gap(box, outlines[0]) > 0  # outside its own region
     assert not any(_overlap(grown, other) for other in blocked)
-    assert all(_ellipse_gap(grown, other) >= 1 for other in ellipses[1:])
+    assert all(_gap(grown, other) > 0 for other in outlines[1:])
 
 
 def test_every_line_fits_the_width_budget_of_its_published_box_and_a_cut_ends_in_the_ellipsis() -> None:

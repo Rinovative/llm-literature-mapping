@@ -3,8 +3,10 @@
 Responsibilities:
   - Provide the small test-owned architecture (`write`): two stages, three modules in two sections with one module's
     two variants, one route, a lane diagram with two parts and one figure that both stages name
-  - Check that `load` reads the document, the figure of each stage and the lane diagram, and that a shape violation and
-    a missing figure file are each reported with their field and yield no extension
+  - Check that `load` reads the document, the figure of each stage and the lane diagram, and that a shape violation, a
+    missing figure file, a signal colour that lacks a value, a signal key off its pattern and a signal reference to an
+    undefined family are each reported with their field and yield no extension, and that a figure path naming an
+    existing file outside `records/architecture/` (absolute or through `..`) is refused with its field
 
 Design principles:
   - The document is built as data and written as JSON, so a test changes one field of it without a fixture file
@@ -25,7 +27,8 @@ from llm_literature_mapping.project import project_architecture as architecture
 FIGURE = '<svg viewBox="0 0 120 30"><g class="node"><path d="M1 1H60V29H1Z"/><text x="8" y="19">Stufe</text></g></svg>'
 LANES = (
     '<svg class="builtGrouped" viewBox="0 0 220 40">'
-    '<g class="node" data-parts="M1"><path d="M1 1H70V31H1Z"/><text x="6" y="20"><tspan>Kern</tspan><tspan></tspan></text></g>'
+    '<g class="node" data-parts="M1" data-signal-family="data"><rect x="1" y="1" width="69" height="30"/>'
+    '<text x="6" y="20"><tspan>Kern</tspan><tspan></tspan></text></g>'
     '<g class="edge" data-parts="M1 M3"><path d="M70 16H140"/></g>'
     '<g class="node" data-parts="M3"><path d="M140 1H210V31H140Z"/><text x="146" y="20"><tspan>Zusatz</tspan></text></g></svg>'
 )
@@ -74,8 +77,8 @@ def document(works: Sequence[str]) -> dict[str, Any]:
                 "title": "Grundgerüst",
                 "optional": False,
                 "modules": ["M1", "M2"],
-                "signal": "state",
-                "arrows": [{"from": "M1", "to": "M2", "title": "Kern zu Wahl", "signal": "state"}],
+                "signal": "data",
+                "arrows": [{"from": "M1", "to": "M2", "title": "Kern zu Wahl", "signal": "data"}],
             },
             {"title": "Ergänzung", "optional": True, "modules": ["M3"]},
         ],
@@ -105,9 +108,12 @@ def document(works: Sequence[str]) -> dict[str, Any]:
         "base": {"copy": "Grundpfad.", "scopes": ["M1"]},
         "basis": {"M1": {first: "Vorlage des Kerns."}},
         "project": {"M3": "Im Projekt später."},
-        "routes": [{"from": 0, "to": 1, "source": "M2", "target": "M3", "title": "Wahl zu Zusatz", "main": True, "signal": "time"}],
+        "routes": [{"from": 0, "to": 1, "source": "M2", "target": "M3", "title": "Wahl zu Zusatz", "main": True, "signal": "clock"}],
         "masters": {"desktop": master(600), "portrait": master(580)},
-        "signals": {"state": {"name": "Zustand"}, "time": {"name": "Zeit"}},
+        "signals": {  # test-owned keys and colours, none of them the first project's
+            "data": {"name": "Daten", "colour": {"light": "#0b5d8c", "dark": "#8fd3ff"}},
+            "clock": {"name": "Takt", "colour": {"light": "#7a3e9d", "dark": "#e0b8ff"}},
+        },
     }
 
 
@@ -115,9 +121,9 @@ def write(folder: Path, works: Sequence[str], change: Callable[[dict[str, Any]],
     """Write the test-owned architecture into a project folder after `change` edited its document."""
     data = document(works)
     change(data)
-    (folder / "architecture" / "figures").mkdir(parents=True)
-    (folder / "architecture" / "figures" / "S.svg").write_text(FIGURE, encoding="utf-8")
-    (folder / "architecture" / "lanes.svg").write_text(LANES, encoding="utf-8")
+    (folder / "records" / "architecture" / "figures").mkdir(parents=True)
+    (folder / "records" / "architecture" / "figures" / "S.svg").write_text(FIGURE, encoding="utf-8")
+    (folder / "records" / "architecture" / "lanes.svg").write_text(LANES, encoding="utf-8")
     (folder / architecture.FILE).write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -135,10 +141,33 @@ def test_load_reads_the_document_each_stage_figure_and_the_lanes(tmp_path: Path)
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda data: data["modules"]["M1"].update(colour="red"), "architecture.json: modules.M1.colour: Extra inputs are not permitted"),
-        (lambda data: data["stages"][1].update(figure="gone.svg"), "architecture.json: stages[1].figure: 'gone.svg' is no file inside the project"),
+        (lambda data: data["modules"]["M1"].update(colour="red"), "records/architecture.json: modules.M1.colour: Extra inputs are not permitted"),
+        (
+            lambda data: data["stages"][1].update(figure="architecture/figures/gone.svg"),
+            "records/architecture.json: stages[1].figure: 'architecture/figures/gone.svg' is no file inside the project",
+        ),
+        (
+            lambda data: data["signals"]["clock"].update(colour={"light": "#7a3e9d"}),
+            "records/architecture.json: signals.clock.colour.dark: Field required",
+        ),
+        (
+            lambda data: data["signals"].update({"Audio": data["signals"]["clock"]}),
+            "records/architecture.json: signals.Audio.[key]: String should match pattern '^[a-z][a-z0-9_-]{0,31}$'",
+        ),
+        (
+            lambda data: data["sections"][0].update(signal="audio"),
+            "records/architecture.json: sections[0].signal: 'audio' is not a signal family",
+        ),
+        (
+            lambda data: data["sections"][0]["arrows"][0].update(signal="audio"),
+            "records/architecture.json: sections[0].arrows[0].signal: 'audio' is not a signal family",
+        ),
+        (
+            lambda data: data["routes"][0].update(signal="audio"),
+            "records/architecture.json: routes[0].signal: 'audio' is not a signal family",
+        ),
     ],
-    ids=["shape", "figure"],
+    ids=["shape", "figure", "colour", "key", "section-signal", "arrow-signal", "route-signal"],
 )
 def test_a_violation_is_reported_with_its_field_and_yields_no_extension(
     tmp_path: Path, change: Callable[[dict[str, Any]], None], message: str
@@ -147,3 +176,24 @@ def test_a_violation_is_reported_with_its_field_and_yields_no_extension(
     errors: list[str] = []
     assert architecture.load(tmp_path / "project", {"w1", "w2"}, errors) is None
     assert errors == [message]
+
+
+@pytest.mark.parametrize("where", ["stages[1].figure", "manual_figures.M1"])
+@pytest.mark.parametrize("kind", ["absolute", "parent"])
+def test_a_figure_outside_the_architecture_folder_is_reported_like_a_missing_one(tmp_path: Path, where: str, kind: str) -> None:
+    folder = tmp_path / "project"
+    outside = folder / "records" / "secret.svg"  # an existing file, so only its place refuses it
+    named = str(outside) if kind == "absolute" else "architecture/../secret.svg"  # a figure path is relative to records/
+
+    def change(data: dict[str, Any]) -> None:
+        if where.startswith("stages"):
+            data["stages"][1]["figure"] = named
+        else:
+            data["manual_figures"] = {"M1": named}
+
+    write(folder, ["w1", "w2"], change)
+    outside.write_text(FIGURE, encoding="utf-8")
+    assert (folder / "records" / named).resolve() == outside.resolve()  # either kind names that file
+    errors: list[str] = []
+    assert architecture.load(folder, {"w1", "w2"}, errors) is None
+    assert errors == [f"records/architecture.json: {where}: {named!r} lies outside records/architecture/"]

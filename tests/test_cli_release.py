@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_project_vocabulary import AREAS, HEAT, METHODS
+from test_project_vocabulary import AREAS, EDITING, METHODS
 from test_sources_identify import SETTINGS, TAXONOMY
 
 from llm_literature_mapping import common
@@ -44,12 +44,12 @@ def demo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(common.locks, "MOUNTS", mounts)
     folder = tmp_path / "demo"
     for name in ("taxonomy", "works", "resources"):
-        (folder / name).mkdir(parents=True)
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+        (folder / "records" / name).mkdir(parents=True)
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
-    (folder / "taxonomy" / "areas.yaml").write_text(yaml.safe_dump(AREAS), encoding="utf-8")
-    (folder / "taxonomy" / "methods.yaml").write_text(yaml.safe_dump(METHODS), encoding="utf-8")
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+    (folder / "records" / "taxonomy" / "areas.yaml").write_text(yaml.safe_dump(AREAS), encoding="utf-8")
+    (folder / "records" / "taxonomy" / "methods.yaml").write_text(yaml.safe_dump(METHODS), encoding="utf-8")
     return folder
 
 
@@ -85,10 +85,10 @@ def test_install_vocabulary_installs_an_approved_list_and_refuses_a_repeated_nam
     demo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     approved = tmp_path / "vocabulary.yaml"
-    approved.write_text(yaml.safe_dump({"areas": [HEAT], "methods": []}), encoding="utf-8")
+    approved.write_text(yaml.safe_dump({"areas": [EDITING], "methods": []}), encoding="utf-8")
     assert cli_main.main(["install-vocabulary", "--project", str(demo), "--vocabulary", str(approved)]) == 0
-    assert "areas: 1 current, retired ['Granular mechanics', 'Old area']" in capsys.readouterr().out
-    approved.write_text(yaml.safe_dump({"areas": [HEAT, HEAT], "methods": []}), encoding="utf-8")
+    assert "areas: 1 current, retired ['Image synthesis', 'Old area']" in capsys.readouterr().out
+    approved.write_text(yaml.safe_dump({"areas": [EDITING, EDITING], "methods": []}), encoding="utf-8")
     with pytest.raises(SystemExit) as exit_info:
         cli_main.main(["install-vocabulary", "--project", str(demo), "--vocabulary", str(approved)])
     assert exit_info.value.code == 1

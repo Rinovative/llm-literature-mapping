@@ -64,7 +64,7 @@ from . import sources_typography as typography
 PDF_TITLE_SIMILARITY = 90  # rapidfuzz partial ratio of the title in the PDF text
 TEXT_PAGES = 2
 # the header and footer lines of a page, where a labelled identifier is the document's own stamp: its first and last five
-# lines holding text, where 147 of the 176 own stamps of the cutover's first pages stand (2026-12-18)
+# lines holding text, where 147 of the 176 own stamps of the first pages measured stand (2026-12-18)
 _EDGE_LINES = 5
 _DOI_TRAILING = ".,;:)]}>'\""
 _BREAK = r"[^\S\r\n]*(?:\r\n|\r|\n)[^\S\r\n]*"  # a line end with the spaces around it

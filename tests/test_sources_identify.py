@@ -49,7 +49,7 @@ SETTINGS = {
     "search_allowed": False,
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
 }
-TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")
+TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 BETA_PAGE = "Beta Method by C. Brown.\nAbstract\nhttps://doi.org/10.1000/BETA."  # its title block, then its stamped DOI
 
 
@@ -284,7 +284,8 @@ def test_the_metadata_of_a_first_identification_takes_the_cleaned_source_values_
 def test_a_cache_folder_inside_a_project_is_refused_before_its_pages_folder_is_created(tmp_path: Path) -> None:
     project = tmp_path / "project"
     (project / "cache").mkdir(parents=True)
-    (project / common.locks.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
+    (project / common.paths.RECORDS).mkdir()
+    (project / common.paths.PROJECT_FILE).write_text("name: other\n", encoding="utf-8")
     api = FakeApi({})
     with pytest.raises(common.locks.LockError, match="inside the project folder"):
         identify.cache_client(project / "cache", {}, api)

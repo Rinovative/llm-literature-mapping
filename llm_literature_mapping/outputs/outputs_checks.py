@@ -1,7 +1,7 @@
-"""The rules by which the outputs mark what the code could not confirm as «ungeprüft» (decision 89) and leave out excluded works.
+"""The rules by which the outputs mark what the code could not confirm as `unverified` and leave out excluded works.
 
 Responsibilities:
-  - Decide which works an output shows (`shown_project`): every work but those `settings.exclusions` names (D3), with
+  - Decide which works an output shows (`shown_project`): every work but those `settings.exclusions` names, with
     every relation, resource link and hierarchy evidence that names an excluded work removed; the graph projection,
     the workbook, the deck and `status` each start from it
   - Give the status of an item of a work or resource (`item_status`): `verified` when it needs no quote or when it has a
@@ -14,7 +14,7 @@ Responsibilities:
   - Name the words every output shows for these states (`STATUS_LABELS`, `BIBLIOGRAPHY_LABELS`)
 
 Design principles:
-  - Only the stored locator statuses decide (the `store` command and the migration set them when a quote stands in the
+  - Only the stored locator statuses decide (the `store` command sets them when a quote stands in the
     PDF text); stored checks, alternatives, audit entries and evidence bindings are not read, nor is any PDF
   - The bibliography follows its identification alone (`metadata.identified_from`), so its four fields have no item
     status; the classification has none either, as the agent's classification is trusted
@@ -87,7 +87,7 @@ def slide_statements(work: schema.Work) -> tuple[tuple[str, schema.Statement], .
 
 
 def shown_project(project: store.Project) -> store.Project:
-    """Return the project an output shows: without the excluded works (`settings.exclusions`, D3) and every reference to them.
+    """Return the project an output shows: without the excluded works (`settings.exclusions`) and every reference to them.
 
     A shown work loses its relations to an excluded work, a resource its `described_by` and work links naming one, and
     a building block's hierarchy step the implementations of one among its evidence; the project itself stays unchanged.

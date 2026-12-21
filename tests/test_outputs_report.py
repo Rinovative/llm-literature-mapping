@@ -25,6 +25,7 @@ import pytest
 from test_outputs_status import _add_candidates_and_inbox
 from test_outputs_xlsx import ALPHA, BETA, SOURCE, UNVERIFIED, _edit_work, _write_project
 
+from llm_literature_mapping.common import common_paths as paths
 from llm_literature_mapping.outputs import outputs_bib as bib
 from llm_literature_mapping.outputs import outputs_checks as checks
 from llm_literature_mapping.outputs import outputs_report as report
@@ -42,8 +43,8 @@ def _render(folder: Path, stamp: str) -> str:
 def _keep(folder: Path, stamp: str) -> str:
     """Render the report of the stamp and file it under `reports/`, as a build does."""
     text = _render(folder, stamp)
-    (folder / report.FOLDER).mkdir(exist_ok=True)
-    (folder / report.FOLDER / report.report_name(stamp)).write_text(text, encoding="utf-8")
+    (folder / paths.REPORTS).mkdir(exist_ok=True)
+    (folder / paths.REPORTS / report.report_name(stamp)).write_text(text, encoding="utf-8")
     return text
 
 
@@ -71,7 +72,7 @@ def test_the_report_holds_counts_open_items_drawn_statements_and_records(tmp_pat
 def test_the_report_shows_every_count_status_prints(tmp_path: Path) -> None:
     folder = _write_project(tmp_path / "project")
     _add_candidates_and_inbox(folder)
-    assert "- candidates: 2 (1 held by a work)\n- PDFs not yet imported: inbox/ 1, fetched/ 0\n" in _render(folder, FIRST)
+    assert "- candidates: 2 (1 held by a work)\n- PDFs not yet imported: inbox/ 1, records/fetched/ 0\n" in _render(folder, FIRST)
 
 
 def test_the_report_follows_the_project_language(tmp_path: Path) -> None:
@@ -89,6 +90,7 @@ def test_a_slide_text_is_an_open_item_and_can_be_drawn(tmp_path: Path) -> None:
     slide = {"problem": {"text": "Problem.", "locator": UNVERIFIED}, "results": results, "footnote": "No statement."}
     _edit_work(folder, BETA, lambda work: work.update(slide=slide))
     text = _render(folder, FIRST)
+    assert "- evidence items: verified 1, unverified 2, missing 3\n" in text  # the count `status` prints, slide texts included
     assert f"- unverified (1): {BETA} (2)\n- missing (2): {ALPHA} (2), {BETA} (1)\n" in text  # I3 and the results; the problem
     assert f". `{BETA}` · `slide.results` · unverified · page 2\n   - text: Results hold.\n   - quote: Results hold here.\n" in text
 
@@ -131,9 +133,9 @@ def test_a_changed_work_is_listed_against_the_previous_report(tmp_path: Path) ->
 def test_an_earlier_report_without_works_is_an_empty_baseline(tmp_path: Path) -> None:
     folder = _write_project(tmp_path / "project")
     settings = store.load_project(folder).settings
-    store.write_record(folder / "project.yaml", settings.model_copy(update={"exclusions": [ALPHA, BETA]}))
+    store.write_record(folder / "records" / "project.yaml", settings.model_copy(update={"exclusions": [ALPHA, BETA]}))
     _keep(folder, FIRST)
-    store.write_record(folder / "project.yaml", settings)
+    store.write_record(folder / "records" / "project.yaml", settings)
     assert f"- new (2): {ALPHA}, {BETA}\n- changed (0): none\n" in _render(folder, SECOND)
 
 
@@ -141,6 +143,6 @@ def test_an_earlier_report_without_works_is_an_empty_baseline(tmp_path: Path) ->
 def test_a_missing_or_unreadable_previous_report_makes_every_work_new(tmp_path: Path, content: bytes | None) -> None:
     folder = _write_project(tmp_path / "project")
     if content is not None:
-        (folder / report.FOLDER).mkdir()
-        (folder / report.FOLDER / report.report_name(FIRST)).write_bytes(content)
+        (folder / paths.REPORTS).mkdir()
+        (folder / paths.REPORTS / report.report_name(FIRST)).write_bytes(content)
     assert "all works are new" in _render(folder, SECOND)

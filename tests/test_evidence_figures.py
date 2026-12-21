@@ -87,7 +87,7 @@ def _pdf(pages: list[_Page], box: str = _MEDIA) -> bytes:
     return body + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
 
 
-RASTER_CAPTION = "Figure 1: Raster image of the granular sample at rest."
+RASTER_CAPTION = "Figure 1: Raster image of the generated sample at rest."
 RASTER_PAGE: _Page = ([*_body(60, 720, 4), ("F1", 9, 60, 460, RASTER_CAPTION), *_body(60, 430, 6)], _RASTER)
 TWO_COLUMN_PAGE: _Page = (
     [
@@ -276,11 +276,11 @@ def _contains(outer: tuple[float, ...], inner: tuple[float, ...]) -> bool:
 def test_a_raster_figure_above_its_caption_is_cropped_and_rendered(tmp_path: Path, box: str) -> None:
     pdf = _write(tmp_path, "raster.pdf", [RASTER_PAGE], box)
     texts = text.read_page_texts(pdf)
-    (crop,) = _resolve(pdf, figures.FigureRequest(1, "Figure 1: Raster image of the granular sample"))
+    (crop,) = _resolve(pdf, figures.FigureRequest(1, "Figure 1: Raster image of the generated sample"))
     assert crop.refusal is None
     assert crop.box == pytest.approx((198, 478, 402, 642), abs=1.0)  # the image padded by 2 pt, in the unrotated page's points
     assert crop.caption is not None
-    assert texts.pages[0][crop.caption.start : crop.caption.end] == "Figure 1: Raster image of the granular sample"
+    assert texts.pages[0][crop.caption.start : crop.caption.end] == "Figure 1: Raster image of the generated sample"
     assert (crop.caption.page, crop.caption.status) == (1, "verified")
     assert (crop.pdf_sha256, crop.pages_sha256, crop.render, crop.coordinates) == (
         texts.sha256,

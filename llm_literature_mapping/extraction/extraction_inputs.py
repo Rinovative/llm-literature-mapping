@@ -1,7 +1,8 @@
 """Inputs the agent steps share: PDF page texts, the page file and the quote locator.
 
 Responsibilities:
-  - Return the PDF name and page texts of a work, refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`,
+  - Return the PDF name and page texts of a work, its file found by name below `pdfs/` (`project_pdfs.pdf_files`),
+    refusing a missing PDF record or file and a sha256 mismatch (`pdf_pages`,
     also from the cache alone), and the page layouts of that file for its page texts (`pdf_layouts`)
   - Render the page file an agent reads (`render_pages`: `=== page <n> ===` before each page, the text made quotable as the
     notes say)
@@ -15,7 +16,7 @@ Design principles:
     quote starts, its source the PDF
 
 This module does NOT:
-  - Decide outcomes, write task, report or record files, or select pages by code (D11)
+  - Decide outcomes, write task, report or record files, or select pages by code
   - Refuse run or cache folders inside a project (`common.locks.require_outside` does, for every writer)
 
 Notes:
@@ -46,7 +47,8 @@ import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
-from llm_literature_mapping import evidence
+from llm_literature_mapping import common, evidence
+from llm_literature_mapping.project import project_pdfs
 from llm_literature_mapping.project import project_schema as schema
 
 ACCEPTED_STATUSES: frozenset[evidence.quotes.QuoteStatus] = frozenset({"verified", "verified_normalized", "needs_review"})
@@ -70,9 +72,9 @@ def _pdf_file(project: Path, work: schema.Work) -> tuple[schema.PdfFile, Path]:
     if pdf is None:
         msg = f"work {work.key} has no PDF record"
         raise ValueError(msg)
-    path = project / "pdfs" / pdf.name
-    if not path.is_file():
-        msg = f"work {work.key}: PDF {path} is missing"
+    path = project_pdfs.pdf_files(project).get(pdf.name)
+    if path is None:
+        msg = f"work {work.key}: PDF {project / common.paths.PDFS / pdf.name} is missing (no file of that name below {common.paths.PDFS}/)"
         raise FileNotFoundError(msg)
     return pdf, path
 

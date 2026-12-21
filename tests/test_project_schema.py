@@ -8,7 +8,9 @@ Responsibilities:
     claim slots of the settings (Claims field names, the default, repetitions refused), and the theme settings (no
     light output and no slide template by default, a repeated light output, an unknown theme and a template path
     outside the project refused), and the presentation choices (the defaults, a repeated column, empty slide columns
-    and a tier grouping or colouring without tiers refused, naming the field)
+    a tier colouring without tiers and a `group_by` key refused, naming the field), and the name of the aspect list
+    (`aspects_label`: unset, a valid sheet title, the rest refused naming the field; an implementation that still holds
+    a `physics` field refused as unknown)
   - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
     per path, outcome vocabulary, digest and binding patterns, a binding to page images of one or two ascending pages,
     only for a bibliographic field of a work with a bibliography, a binding of both kinds' fields refused, and a work
@@ -152,7 +154,6 @@ def test_locator_keeps_its_strings_as_given() -> None:
         (schema.ProjectSettings, settings_data, ("language",), "fr"),
         (schema.ProjectSettings, settings_data, ("outputs",), ["docx"]),
         (schema.Work, work_data, ("relations", 0, "role"), "cited"),
-        (schema.Work, work_data, ("relations", 0, "legacy"), {"kind": "dump"}),
         (schema.Resource, resource_data, ("kind",), "model"),
         (schema.Resource, resource_data, ("work_links",), [{"id": "l1", "work": "w", "role": "cites", "reason": "", "locator": locator_data()}]),
     ],
@@ -184,7 +185,7 @@ def test_required_fields_must_be_present(model: type[BaseModel], make: Callable[
         (schema.Work, work_data, ("metadata", "year"), "2020"),
         (schema.Work, work_data, ("classification", "core"), "true"),
         (schema.Work, work_data, ("classification", "core"), 1),
-        (schema.Work, work_data, ("display", "date_rank"), 2.5),
+        (schema.Work, work_data, ("display", "deck_slide"), 2.5),
         (schema.ProjectSettings, settings_data, ("search_allowed",), "no"),
         (schema.ProjectSettings, settings_data, ("edge_type_weights", "cites"), "1"),
         (schema.ProjectSettings, settings_data, ("schema_version",), True),
@@ -384,7 +385,7 @@ def test_resolve_field_refuses_a_malformed_path_before_resolving(path: str) -> N
 
 
 def test_schema_version_1_is_refused_with_a_message_that_names_it() -> None:
-    with pytest.raises(ValidationError, match="schema_version 1 is the format before checks and audit; migrate the legacy project again"):
+    with pytest.raises(ValidationError, match="schema_version 1 is the format before checks and audit and is no longer read"):
         schema.ProjectSettings.model_validate(with_value(settings_data, ("schema_version",), 1))
 
 
@@ -415,22 +416,48 @@ def test_outputs_are_dark_unless_listed_light_and_a_slide_template_stays_in_the_
 
 def test_presentation_defaults_keep_the_earlier_look_and_refuse_repeats_empty_slide_columns_and_tier_choices_without_tiers() -> None:
     presentation = schema.ProjectSettings.model_validate(settings_data()).presentation
-    assert (presentation.group_by, presentation.graph_colours) == ("cluster", "year")
+    assert presentation.graph_colours == "year"
     assert presentation.slide_columns == ["citation", "method", "mechanism", "tier"]
     assert presentation.xlsx_columns == ["citation", "year", "tier", "cluster", "method", "area", "contribution"]
     tiers = {"tiers": [{"key": "K1", "label": "Core", "description": "d", "core": True}]}
-    tiered = schema.ProjectSettings.model_validate(settings_data() | tiers | {"presentation": {"group_by": "tier", "graph_colours": "tier"}})
-    assert (tiered.presentation.group_by, tiered.presentation.graph_colours) == ("tier", "tier")
+    tiered = schema.ProjectSettings.model_validate(settings_data() | tiers | {"presentation": {"graph_colours": "tier"}})
+    assert tiered.presentation.graph_colours == "tier"
     refused = [
+        ({"presentation": {"group_by": "cluster"}}, r"presentation\.group_by\n  Extra inputs are not permitted"),  # the deck groups by section
         ({"presentation": {"xlsx_columns": ["year", "area", "year"]}}, r"xlsx_columns repeat columns: \['year'\]"),
         ({"presentation": {"slide_columns": []}}, r"presentation\.slide_columns\n  List should have at least 1 item"),
         ({"presentation": {"slide_columns": ["tier"]}}, r"presentation\.slide_columns needs a column besides tier"),  # dropped without tiers
-        ({"presentation": {"group_by": "tier"}}, r"presentation\.group_by\n  presentation\.group_by tier needs the project's tiers"),
         ({"presentation": {"graph_colours": "tier"}}, r"presentation\.graph_colours\n  presentation\.graph_colours tier needs the project's tiers"),
     ]
     for changes, message in refused:
         with pytest.raises(ValidationError, match=message):
             schema.ProjectSettings.model_validate(settings_data() | changes)
+
+
+def test_the_name_of_the_aspect_list_is_unset_or_a_valid_sheet_title_and_anything_else_is_refused_naming_the_field() -> None:
+    assert schema.ProjectSettings.model_validate(settings_data()).aspects_label is None
+    for label in ("Kriterien", "Aspekte im Bild", "x" * 31):  # an interior space and the longest title are valid
+        assert schema.ProjectSettings.model_validate(settings_data() | {"aspects_label": label}).aspects_label == label
+    for bad in ("", "x" * 32, "A/B", "A:B", "[A]", "A*", "A?", "A\\B", " A", "A "):
+        with pytest.raises(ValidationError, match=r"aspects_label\n  Value error, aspects_label must be 1 to 31 characters"):
+            schema.ProjectSettings.model_validate(settings_data() | {"aspects_label": bad})
+
+
+def test_a_cluster_short_or_a_tier_key_or_label_without_a_folder_name_is_refused_at_load() -> None:
+    assert schema.TopicCluster.model_validate({"key": "c1", "label": "Größe", "short": "Größe"}).short == "Größe"
+    with pytest.raises(ValidationError, match=r"short\n  Value error, '数据' has no ASCII letter or digit for a folder name"):
+        schema.TopicCluster.model_validate({"key": "c1", "label": "数据", "short": "数据"})
+    for field in ("key", "label"):
+        tier = {"key": "K1", "label": "Core", "description": "d", "core": True} | {field: "数据"}
+        with pytest.raises(ValidationError, match=rf"tiers\.0\.{field}\n  Value error, '数据' has no ASCII letter or digit"):
+            schema.ProjectSettings.model_validate(settings_data() | {"tiers": [tier]})
+
+
+def test_an_implementation_that_still_holds_a_physics_field_is_refused_as_an_unknown_field() -> None:
+    assert schema.Work.model_validate(with_value(work_data, ("implementations", 0, "aspects"), ["A1"])).implementations[0].aspects == ["A1"]
+    for name in ("physics", "transfer_physics"):
+        with pytest.raises(ValidationError, match=rf"implementations\.0\.{name}\n  Extra inputs are not permitted"):
+            schema.Work.model_validate(with_value(work_data, ("implementations", 0, name), ["P1"]))
 
 
 @pytest.mark.parametrize(
@@ -615,7 +642,6 @@ display:
   keywords: []
   specific_terms: []
   display_keywords: []
-  date_rank: null
   deck_slide: null
   detail_slide: null
 claims:
@@ -725,8 +751,8 @@ def test_work_matrix_locators_hold_a_complete_locator_per_column_key() -> None:
 
 def matrix_data(**changes: object) -> dict[str, Any]:
     return {
-        "key": "cq",
-        "label": "Quantities",
+        "key": "criteria",
+        "label": "Criteria",
         "columns": [{"key": "mass", "label": "Mass"}],
         "codes": [{"code": "R", "meaning": "r"}, {"code": "?", "meaning": "n"}],
     } | changes
@@ -738,6 +764,19 @@ def test_matrix_accepts_a_code_list_and_refuses_unusable_codes_and_column_keys()
     for bad in (*(matrix_data(codes=codes) for codes in unusable), matrix_data(columns=[{"key": "RGB", "label": "RGB"}])):
         with pytest.raises(ValidationError):
             schema.MatrixSpec.model_validate(bad)
+
+
+def test_a_colour_holds_a_light_and_a_dark_hex_value_and_a_matrix_code_may_carry_one() -> None:
+    colour = {"light": "#176356", "dark": "#77D6bd"}
+    assert schema.Colour.model_validate(colour).dark == "#77D6bd"  # either case
+    coded = [{"code": "R", "meaning": "r", "colour": colour}, {"code": "?", "meaning": "n"}]
+    codes = schema.MatrixSpec.model_validate(matrix_data(codes=coded)).codes
+    assert (codes[0].colour, codes[1].colour) == (schema.Colour(**colour), None)
+    for bad in ({"light": "#176356"}, {**colour, "dark": "77d6bd"}):  # a missing key, a value off the pattern
+        with pytest.raises(ValidationError):
+            schema.Colour.model_validate(bad)
+        with pytest.raises(ValidationError, match=r"codes\.0\.colour"):
+            schema.MatrixSpec.model_validate(matrix_data(codes=[{"code": "R", "meaning": "r", "colour": bad}]))
 
 
 def test_edge_type_weights_need_exactly_the_eight_keys_in_range() -> None:

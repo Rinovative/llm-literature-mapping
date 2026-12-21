@@ -7,7 +7,7 @@ Responsibilities:
 
 Design principles:
   - One writer per project: the refresh holds the project lock (`common.locks.hold_project`) on a project on a local
-    file system and writes through the project's slot (`common.locks.SLOT`), like `store` and `import`
+    file system and writes through the project's slot (`common.paths.SLOT`), like `store` and `import`
   - A record changes only in its publication data and only where the lookup found data that differs; a work without
     DOI or OpenAlex id, a miss and a failed lookup keep their record as it is, so a retry with the same cache folder
     changes nothing it already wrote
@@ -77,6 +77,6 @@ def refresh(folder: Path, cache: Path, *, env: Mapping[str, str] = os.environ, t
                 lines.append(f"{key}: {'not found' if found is None else 'unchanged'}")
                 continue
             record = work.model_copy(update={"metadata": metadata.model_copy(update={"publication": found})})
-            store.write_record(folder / "works" / f"{key}.yaml", record, temporary=folder / common.locks.SLOT)
+            store.write_record(folder / common.paths.WORKS / f"{key}.yaml", record, temporary=folder / common.paths.SLOT)
             lines.append(f"{key}: {'added' if metadata.publication is None else 'replaced'}")
     return tuple(lines)

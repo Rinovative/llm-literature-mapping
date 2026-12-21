@@ -1,9 +1,10 @@
-"""Tests of the citation labels, work keys and PDF names of decision D6.
+"""Tests of the citation labels, work keys and PDF names (REFERENCE.md section 2).
 
 Responsibilities:
   - Check the label forms, the transliteration (Greek by ISO 843, Cyrillic by ISO 9, another script refused in a name and
     dropped from a title), compound and title rules, each shortening step, the year range, the collision suffixes and the
-    unique PDF names next to existing works
+    unique PDF names next to existing works; a folder name (umlauts and spaces, the cut at a word boundary, the refusal of
+    a text without ASCII letter or digit)
   - Check the label format by one to four families and a missing year, its read-back in any script, the key authors of
     the families and the refusal of families whose label would not read back
 
@@ -11,7 +12,7 @@ Design principles:
   - One representative per branch with short synthetic titles; lengths are built from repeated tokens
 
 This module does NOT:
-  - Run the keys over a real dataset (the migration owns that)
+  - Run the keys over a real dataset
 """
 
 from collections.abc import Mapping
@@ -43,7 +44,7 @@ def _names(entries: list[tuple[int | None, keys.CitationAuthors, str]], existing
         ("Ayuk, Ogunmodimu (2027)", ("Ayuk", "Ogunmodimu"), False),
         ("Lin, Su et al. (2026)", ("Lin", "Su"), True),
         ("Smith et al. (2020)", ("Smith",), True),
-        ("Kim, Jun, Jung (2025)", ("Kim", "Jun"), True),  # three listed names: the first two plus et al. (D6)
+        ("Kim, Jun, Jung (2025)", ("Kim", "Jun"), True),  # three listed names: the first two plus et al.
     ],
 )
 def test_parse_citation_label_forms(label: str, names: tuple[str, ...], *, et_al: bool) -> None:
@@ -149,6 +150,23 @@ def test_title_part_never_ends_on_a_small_word() -> None:
     assert _key(2020, ("Ab",), "Graphs") == "2020_Ab_Graphs"
     assert _key(2020, ("Ab",), "Of the In") == "2020_Ab_Of_In"  # no significant word: all words stay
     assert _key(2020, ("Ab",), "The") == "2020_Ab"
+
+
+def test_a_folder_name_transliterates_joins_words_and_cuts_at_a_word_boundary() -> None:
+    assert keys.folder_name("Lösungen für Navier-Stokes (2D)") == "Loesungen_fuer_Navier_Stokes_2D"
+    assert keys.folder_name("Résumé Ergebnis Vergleichsliteratur", limit=15) == "Resume_Ergebnis"  # the next word would pass 15
+    assert keys.folder_name("Vergleichsliteratur", limit=8) == "Vergleic"  # a first word longer than the limit is cut
+    assert keys.folder_name("Partikelbewegung, Kontakte und Randgeometrie", limit=40) == "Partikelbewegung_Kontakte"  # no cut on "und"
+    long = "Granulare Prozesse und mechanisch-thermische Kopplung"  # 53 characters
+    assert keys.folder_name(long) == "Granulare_Prozesse_und_mechanisch_thermische_Kopplung"  # fits the default 60
+    assert keys.folder_name(long, limit=40) == "Granulare_Prozesse"  # the compound goes whole, then the "und" before it
+    assert keys.folder_name("Contact Models and/or Boundary Conditions", limit=22) == "Contact_Models"  # an all-small compound
+    assert keys.folder_name("mechanisch-thermische Kopplung", limit=11) == "mechanisch"  # a cut first compound, no "_" at the end
+    exact, over = f"{'a' * 30} {'b' * 29}", f"{'a' * 30} {'b' * 30}"  # 60 and 61 characters as folder names
+    assert (keys.folder_name(exact), keys.folder_name(over)) == (f"{'a' * 30}_{'b' * 29}", "a" * 30)  # the default limit is 60
+    assert keys.folder_name("Daten und Software") == "Daten_und_Software"  # an uncut name keeps its small words
+    with pytest.raises(ValueError, match="no ASCII letter or digit"):
+        keys.folder_name("— 量子 —")
 
 
 def test_missing_year_gives_nd() -> None:

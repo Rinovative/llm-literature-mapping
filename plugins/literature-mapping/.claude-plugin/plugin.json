@@ -1,6 +1,6 @@
 {
   "name": "literature-mapping",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent-operated literature mapping with the llm-literature-mapping toolbox.",
   "author": { "name": "Rino M. Albertin" },
   "repository": "https://github.com/Rinovative/llm-literature-mapping"

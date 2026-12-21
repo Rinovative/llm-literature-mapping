@@ -27,7 +27,7 @@ import pytest
 from llm_literature_mapping.evidence import evidence_quotes as quotes
 
 PAGES = (
-    "Neural operators map between function spaces and the solver learns the solution map",
+    "Diffusion models map between noise and image spaces and the sampler learns the denoising map",
     "of the underlying equation on a fixed grid. The experiment was repeated with 5 seeds, and the results are stable across all of them.",
     "A different third page discusses unrelated boundary conditions in considerable detail.",
 )
@@ -43,12 +43,12 @@ def test_status_set_is_closed() -> None:
 
 
 def test_short_quote_is_unverified() -> None:
-    check = quotes.verify_quote("function spaces", PAGES, 1)
+    check = quotes.verify_quote("image spaces", PAGES, 1)
     assert (check.status, check.page, check.reason) == ("unverified", None, "quote too short")
 
 
 def test_a_lower_minimum_verifies_a_short_quote_and_an_empty_one_never() -> None:
-    assert quotes.verify_quote("function spaces", PAGES, 1, minimum=1).status == "verified"
+    assert quotes.verify_quote("image spaces", PAGES, 1, minimum=1).status == "verified"
     assert quotes.verify_quote(" ", PAGES, 1, minimum=0).reason == "quote too short"
 
 
@@ -58,7 +58,7 @@ def test_pages_without_letters_are_no_text() -> None:
 
 
 def test_exact_quote_across_a_page_break() -> None:
-    check = quotes.verify_quote("the solver learns the solution map of the underlying equation", PAGES, 1)
+    check = quotes.verify_quote("the sampler learns the denoising map of the underlying equation", PAGES, 1)
     assert (check.status, check.page, check.score) == ("verified", 1, 100.0)
 
 

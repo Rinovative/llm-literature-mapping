@@ -1,8 +1,9 @@
 """Tests of the layout input contract: fail-closed parsing and the derived pair, coupling and box quantities.
 
 Responsibilities:
-  - Check that every distinct refusal of the closed domain raises its exception type and names its field path,
-    and that values on the numeric bounds are admitted
+  - Check that every distinct refusal of the closed domain raises its exception type and names its field path
+    (also a node's sub-theme in another cluster and each refusal of a second sub-theme), that a second sub-theme
+    round-trips and counts as use of its sub-theme, and that values on the numeric bounds are admitted
   - Check ordering and copy semantics of the parsed graph and the pure helpers built on it (node boxes as
     the union of disc and label)
 
@@ -82,6 +83,41 @@ def test_parse_graph_refuses_domain_violation(
     document = _mutated(synthetic_document, path, value)
     with pytest.raises(error, match=match):
         layout.graph.parse_graph(document)
+
+
+def test_parse_graph_refuses_a_sub_theme_outside_the_cluster_of_its_node(synthetic_document: dict[str, Any]) -> None:
+    synthetic_document["subthemes"] = {"s1": {"label": "Sub", "cluster": "beta"}}
+    synthetic_document["nodes"][1]["subtheme"] = "s1"  # a01 lies in cluster alpha
+    with pytest.raises(ValueError, match=r"nodes\[1\]\.subtheme: sub-theme 's1' lies in cluster 'beta', not in 'alpha'"):
+        layout.graph.parse_graph(synthetic_document)
+
+
+_SECOND_SUBTHEMES = {"s1": {"label": "S1", "cluster": "alpha"}, "s2": {"label": "S2", "cluster": "alpha"}, "t1": {"label": "T1", "cluster": "beta"}}
+_SECOND_REFUSALS: list[tuple[dict[str, str], str]] = [
+    ({"also_subtheme": "s2"}, r"nodes\[1\]\.also_subtheme: needs a first sub-theme"),
+    ({"subtheme": "s1", "also_subtheme": "zz"}, r"nodes\[1\]\.also_subtheme: unknown second sub-theme 'zz'"),
+    ({"subtheme": "s1", "also_subtheme": "t1"}, r"nodes\[1\]\.also_subtheme: second sub-theme 't1' lies in cluster 'beta', not in 'alpha'"),
+    ({"subtheme": "s1", "also_subtheme": "s1"}, r"nodes\[1\]\.also_subtheme: second sub-theme 's1' repeats the first"),
+]
+
+
+@pytest.mark.parametrize(("names", "match"), _SECOND_REFUSALS, ids=[match for _, match in _SECOND_REFUSALS])
+def test_parse_graph_refuses_a_second_sub_theme_that_breaks_its_contract(
+    synthetic_document: dict[str, Any], names: dict[str, str], match: str
+) -> None:
+    synthetic_document["subthemes"] = _SECOND_SUBTHEMES
+    synthetic_document["nodes"][1] |= names  # a01 lies in cluster alpha
+    with pytest.raises(ValueError, match=match):
+        layout.graph.parse_graph(synthetic_document)
+
+
+def test_a_second_sub_theme_round_trips_and_counts_as_use_of_its_sub_theme(synthetic_document: dict[str, Any]) -> None:
+    synthetic_document["subthemes"] = {key: _SECOND_SUBTHEMES[key] for key in ("s1", "s2")}
+    synthetic_document["nodes"][1] |= {"subtheme": "s1", "also_subtheme": "s2"}  # s2 is named by no other node
+    graph = layout.graph.parse_graph(synthetic_document)
+    node = next(node for node in graph.nodes if node.id == "a01")
+    assert (node.subtheme, node.also_subtheme) == ("s1", "s2")
+    assert layout.graph.get_also_subtheme_indices(graph).tolist() == [1 if item.id == "a01" else -1 for item in graph.nodes]
 
 
 def test_parse_graph_accepts_the_synthetic_document(synthetic_document: dict[str, Any]) -> None:

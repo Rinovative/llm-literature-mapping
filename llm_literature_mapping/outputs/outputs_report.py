@@ -1,7 +1,7 @@
-"""Check report of a build: the short Markdown file the owner reads to spot-check the outputs (REFERENCE.md D2).
+"""Check report of a build: the short Markdown file the owner reads to spot-check the outputs (REFERENCE.md section 6).
 
 Responsibilities:
-  - Render `reports/build-<stamp>.md` of a loaded project in its language (`render_report`): every count `status`
+  - Render `records/reports/build-<stamp>.md` of a loaded project in its language (`render_report`): every count `status`
     prints, from its own calculation on the caller's load (`outputs_status.project_status`); the shown works with an
     «unverified» or «missing» item, a stored slide text included (`outputs_checks.slide_statements`), and those whose
     bibliography was not found; 10 statements drawn with a quote for the owner to check against the PDF; the `.bib`
@@ -12,9 +12,10 @@ Responsibilities:
   - Name the report (`report_name`) and read the previous one, the newest earlier `build-*.md` of the folder
 
 Design principles:
-  - The items of a work are those of the graph projection (`outputs_graph_data.project_graph`) and its stored slide
-    texts, each with the status every output marks it by (`outputs_checks.item_status`); the aggregate counts are those
-    of `status`, which has no slide texts among its evidence items
+  - The items of a work are those of the graph projection and its stored slide texts, listed once by
+    `outputs_status.evidence_items`, each with the status every output marks it by (`outputs_checks.item_status`); the
+    aggregate counts are those of `status`, which counts the same items and the resources' items, which the lists and
+    the draw leave out
   - Every primary quote of a statement can be drawn, under the statement's own slot (an implementation's `how` and
     `transfer` are two); the draw is a sort by the hash of build stamp, work key, slot, page and quote, so the same
     input and stamp give the same report
@@ -39,16 +40,15 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 
+from llm_literature_mapping import common
 from llm_literature_mapping.project import project_checks
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 
 from . import outputs_bib as bib_module
 from . import outputs_checks as checks
-from . import outputs_graph_data as graph_data
 from . import outputs_status as status
 
-FOLDER = "reports"  # `<project>/reports/`, where `build-<stamp>.md` is written beside the other reports
 SAMPLE = 10  # statements drawn for the owner to check
 _HASH_CHARS = 10
 _RECORD = re.compile(rf"^- (\S+): ([0-9a-f]{{{_HASH_CHARS}}})$", re.MULTILINE)  # a line of the record section
@@ -108,7 +108,7 @@ def _hash(work: schema.Work) -> str:
 
 def _previous(folder: Path, name: str) -> dict[str, str] | None:
     """Return the record hashes of the newest report before `name` (empty for one without works), None when there is none or it is unreadable."""
-    earlier = sorted(path for path in (folder / FOLDER).glob("build-*.md") if path.name < name)
+    earlier = sorted(path for path in (folder / common.paths.REPORTS).glob("build-*.md") if path.name < name)
     if not earlier:
         return None
     try:
@@ -140,7 +140,7 @@ def render_report(folder: Path, loaded: store.Project, stamp: str, *, bib: bib_m
     Parameters
     ----------
     folder : Path
-        The project folder, whose `reports/` holds the earlier reports; the caller holds its lock.
+        The project folder, whose `records/reports/` holds the earlier reports; the caller holds its lock.
     loaded : store.Project
         The project as `store.load_project(folder)` returned it, also the load of the counts.
     stamp : str
@@ -163,9 +163,9 @@ def render_report(folder: Path, loaded: store.Project, stamp: str, *, bib: bib_m
     words, labels = {key: pair[0 if language == "de" else 1] for key, pair in _WORDS.items()}, checks.STATUS_LABELS[language]
     works = checks.shown_project(loaded).works
     state = status.project_status(folder, project=loaded)
-    items = [(item.owner, item.path, item.text) for item in graph_data.project_graph(loaded).evidence if item.owner in works]
-    items += [(key, path, statement.text) for key, work in works.items() for path, statement in checks.slide_statements(work)]
-    marks = [(key, checks.item_status(works[key], path)) for key, path, _ in items]
+    listed = status.evidence_items(loaded)
+    items = [(key, path, text) for key, path, text, _ in listed if key in works]  # the lists name works; a resource counts only
+    marks = [(key, mark) for key, _, _, mark in listed if key in works]
     evidence = ", ".join(f"{labels[name]} {state.evidence[name]}" for name in labels)
     held = words["no_ledger"] if state.candidates is None else f"{state.candidates[0]} ({state.candidates[1]} {words['held']})"
     lines = [

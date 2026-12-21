@@ -1,4 +1,4 @@
-"""Create a new literature project from the one template: `project.yaml`, empty taxonomy files and the working folders.
+"""Create a new literature project from the one template: `records/project.yaml`, empty taxonomy files and the working folders.
 
 Responsibilities:
   - Add the arguments of `init` and its handler to the parser `cli_main` gives
@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import get_args
 
-from llm_literature_mapping import project
+from llm_literature_mapping import common, project
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -41,6 +41,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"init failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     print(f"created {args.project}")
-    print("next: fill taxonomy/*.yaml (topic clusters, guiding questions, method groups ...) and the tiers and matrix in project.yaml")
-    print("then: import (PDFs in inbox/), search, store; status shows what is still open")
+    taxonomy, settings, inbox = common.paths.TAXONOMY, common.paths.PROJECT_FILE, common.paths.INBOX
+    print(f"next: fill {taxonomy}/*.yaml (topic clusters, guiding questions, method groups ...) and the tiers and matrix in {settings}")
+    print(f"then: import (PDFs in {inbox}/), search, store; status shows what is still open")
     return 0

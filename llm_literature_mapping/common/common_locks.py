@@ -4,11 +4,12 @@ Responsibilities:
   - Hold the exclusive `fcntl.flock` lock of a permanent lock file through a descriptor of its own for a block and yield
     the file's status (`hold`); a lock another holder has, in this process or another, refuses
   - Refuse a folder whose mount has no file system type of `LOCAL_TYPES` (`require_local`), where `flock` is known to work
-  - Name the project lock file `PROJECT_LOCK`, the mutex of every writer of a project folder, which `hold_project` holds
-  - Name the project's one reserved temporary file `SLOT`, through which every live write into the project is staged
-    under its lock, and clear what a killed holder left there (`clear_slot`), which `hold_project` does before its
-    holder loads or writes
-  - Find the project folder a path resolves into (`enclosing_project`: the nearest folder holding `PROJECT_FILE`); from it
+  - Hold the project lock file `paths.LOCK`, the mutex of every writer of a project folder (`hold_project`), after
+    `paths.require_records` refused a folder that is no project folder of this version (the layout of version 0.1.0, a
+    `records/` that is a symbolic link, no `records/project.yaml`), so no lock file is created and no slot cleared there
+  - Clear what a killed holder left at the project's one reserved temporary file `paths.SLOT`, through which every live
+    write into the project is staged under its lock (`clear_slot`), which `hold_project` does before its holder loads or writes
+  - Find the project folder a path resolves into (`enclosing_project`: the nearest folder holding `paths.PROJECT_FILE`); from it
     resolve a new file's or folder's destination in its parent's real path with the project that parent lies in,
     refusing any entry already there (`resolve_new`), and refuse a run folder, cache or new project's parent that lies
     inside any project (`require_outside`), the one check of the writers that hold no project's lock; the process's
@@ -25,7 +26,7 @@ Design principles:
   - Fail closed: a held lock, a lock path that is no regular file, a file system type outside `LOCAL_TYPES` and a
     folder of `require_outside` inside a project refuse with `LockError` (a RuntimeError, so a caller can report exactly
     these refusals in one line); any other error of the lock call propagates; an entry at
-    `SLOT` that is no regular file (a symbolic link, a folder) refuses the same way and stays
+    `paths.SLOT` that is no regular file (a symbolic link, a folder) refuses the same way and stays
   - One slot per project suffices: its writes run one at a time under the lock, and each removes its slot again; after
     a link the slot may share the published file's inode, so the cleanup only unlinks the slot's name
 
@@ -33,8 +34,8 @@ This module does NOT:
   - Wait for a lock or break a stale one
   - Check that a writer holds the lock: the low-level writers (`project_store.write_record`, the candidate ledger) stay
     caller-locked
-  - Remove any other leftover of a project: a stray file in `works/`, `candidates/`, `resources/` or `taxonomy/` is
-    still refused by the loaders
+  - Remove any other leftover of a project: a stray file in `records/works/`, `records/candidates/`, `records/resources/` or
+    `records/taxonomy/` is still refused by the loaders
 
 Notes:
   Mount table:
@@ -55,11 +56,10 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
+from . import common_paths as paths
+
 MOUNTS = Path("/proc/mounts")  # the mount table the local file system check reads
 LOCAL_TYPES = frozenset({"zfs", "ext4", "xfs", "btrfs", "tmpfs"})  # local file systems, where flock is reliable; any other type refuses
-PROJECT_LOCK = ".review.lock"  # `<project>/.review.lock`: every writer holds it through `hold_project`
-SLOT = ".project-write.file.tmp"  # `<project>/.project-write.file.tmp`: the temporary file of every live write into the project
-PROJECT_FILE = "project.yaml"  # the file that makes a folder a project folder
 _OCTAL = re.compile(r"\\([0-7]{3})")  # the escapes of /proc/mounts (a space is \040)
 _FIELDS = 3  # device, mount point and type
 
@@ -92,9 +92,9 @@ def require_local(folder: Path) -> None:
 
 
 def enclosing_project(path: Path) -> Path | None:
-    """Return the nearest folder at or above the path's real path (symlinked parents resolved) that holds `PROJECT_FILE`, else None."""
+    """Return the nearest folder at or above the path's real path (symlinked parents resolved) that holds `paths.PROJECT_FILE`, else None."""
     real = Path(os.path.realpath(path))
-    return next((folder for folder in (real, *real.parents) if (folder / PROJECT_FILE).is_file()), None)
+    return next((folder for folder in (real, *real.parents) if (folder / paths.PROJECT_FILE).is_file()), None)
 
 
 def resolve_new(path: Path) -> tuple[Path, Path | None]:
@@ -152,7 +152,7 @@ def temporary_folder() -> Path:
 
 
 def clear_slot(project: Path) -> None:
-    """Remove the regular file a killed writer left at the project's `SLOT`; call it under the project lock, before any load or write.
+    """Remove the regular file a killed writer left at the project's `paths.SLOT`; call it under the project lock, before any load or write.
 
     Raises
     ------
@@ -160,7 +160,7 @@ def clear_slot(project: Path) -> None:
         If the entry at the slot is no regular file (a symbolic link, a folder or another kind); it stays.
 
     """
-    slot = project / SLOT
+    slot = project / paths.SLOT
     try:
         found = os.lstat(slot)
     except FileNotFoundError:
@@ -228,10 +228,17 @@ def hold_project(project: Path, held: str) -> Iterator[os.stat_result]:
 
     Raises
     ------
+    ValueError
+        If the folder has the layout of version 0.1.0 or its `paths.RECORDS` is a symbolic link (`paths.require_records`);
+        before anything is created.
+    FileNotFoundError
+        If `paths.PROJECT_FILE` is no file, so the folder is no project folder (`paths.require_records`); before anything
+        is created.
     LockError
-        If the lock is held (as `hold`) or the entry at `SLOT` is no regular file (`clear_slot`).
+        If the lock is held (as `hold`) or the entry at `paths.SLOT` is no regular file (`clear_slot`).
 
     """
-    with hold(project / PROJECT_LOCK, held) as status:
+    paths.require_records(project)
+    with hold(project / paths.LOCK, held) as status:
         clear_slot(project)
         yield status

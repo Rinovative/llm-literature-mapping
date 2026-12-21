@@ -1,4 +1,4 @@
-"""Projection of a loaded project onto the graph and details model of the literature-network page (REFERENCE.md sections 7, 8).
+"""Projection of a loaded project onto the graph and details model of the literature-network page (REFERENCE.md section 6).
 
 Responsibilities:
   - Project the shown works only (`outputs_checks.shown_project`): an excluded work has no node, relation or edge
@@ -10,11 +10,17 @@ Responsibilities:
   - Derive the layout edges: one per typed relation or resource link, one per identical structural membership
     (assignment or hierarchy) with all its supporting relations; a self-reference and an invalid target keep their
     relation record, get no edge and are named in the diagnostics
-  - Place every work in its recorded primary cluster (the reserved Unassigned region without one), and every other node
-    once by the weighted incidence of works through its declared links, with the taxonomy's cluster order as tie order
+  - Place every work in its recorded primary cluster, a sub-theme's in its cluster (the reserved Unassigned region
+    without one), and every other node once by the weighted incidence of works through its declared links, with the
+    taxonomy's order of the topic clusters as tie order; the clusters are the topic clusters without parent, a work's
+    further clusters their roots without its own, and a work of a sub-theme carries that sub-theme's label and key
+    (`subtheme`, `subtheme_key`); every other node in a cluster takes by the same rule, among the works of that cluster
+    that carry a sub-theme, the sub-theme with the largest support (none without such a work); a second sub-theme of
+    the same cluster (`also_subtheme`, `also_subtheme_key`) is, for a work, the first sibling sub-theme among its further
+    clusters and, for every other node, the runner-up by the same ranking whenever there is one
   - Give every shown item its evidence status (`outputs_checks.item_status`: verified, unverified or missing) with its
-    primary locators, every work whether its bibliography was found (`outputs_checks.bibliography_found`), and order
-    the works chronologically
+    primary locators and its further passages (`project_checks.supporting_locators`), every work whether its
+    bibliography was found (`outputs_checks.bibliography_found`), and order the works chronologically
   - Carry the record values the page shows beside them: a work's contribution, keywords and links, a resource's
     provenance and links, an implementation's question and target, a guiding question's task, a relation's cited
     locator and origin, and the project's vocabulary (method families, keyword groups, tiers, matrix columns and codes)
@@ -23,17 +29,17 @@ Responsibilities:
 
 Design principles:
   - Pure: the project stays unchanged; loading and publication belong to the caller
-  - The statuses follow the one rule of `outputs_checks` (D2); the bibliography is no evidence item and the
+  - The statuses follow the one rule of `outputs_checks`; the bibliography is no evidence item and the
     classification has no status, its values are shown as recorded
   - The Unassigned region has the cluster key None, which no authored cluster key (a string) can take
-  - A node's support in a cluster is the exact sum (`math.fsum`) of its incident weights from that cluster, so how the
-    incidences group never decides a tie
+  - A node's support in a cluster, and in a sub-theme of its cluster, is the exact sum (`math.fsum`) of its incident
+    weights from that cluster or sub-theme, so how the incidences group never decides a tie
   - Canonical order by stable ids (nodes, relations, evidence, edges); clusters keep the taxonomy's authored order with
     the Unassigned region last, so the same project gives byte-identical JSON
 
 This module does NOT:
   - Load a project, read PDFs or the page-text cache, compute geometry or render a page
-  - Read the legacy position of a relation (`relation.legacy`) or summarise a large project
+  - Summarise a large project
 
 Notes:
   Item paths of the evidence items: `claims.<name>`, `matrix.scope`, `matrix.cells.<column>` (a cell with a code),
@@ -84,7 +90,7 @@ _LABELS: Mapping[schema.Language, Labels] = {"de": Labels(unassigned="Nicht zuge
 
 @dataclass(frozen=True, slots=True)
 class LocatorView:
-    """Page, place, quote and stored status of a primary locator."""
+    """Page, place, quote and stored status of a primary locator or a further passage."""
 
     page: int | None
     place: str | None
@@ -94,7 +100,7 @@ class LocatorView:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceItem:
-    """A shown item with its evidence status and primary locators; `id` is `<owner>/<path>`, `label` its own name (module notes)."""
+    """A shown item with its status, primary locators and further passages; `id` is `<owner>/<path>`, `label` its own name (module notes)."""
 
     id: str
     owner: str
@@ -103,6 +109,7 @@ class EvidenceItem:
     text: str
     locators: tuple[LocatorView, ...]
     label: str | None = None
+    supporting: tuple[LocatorView, ...] = ()  # never part of the status (`project_checks.supporting_locators`)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +169,10 @@ class ResourceFacts:
 class GraphNode:
     """A node: id, kind, record key, label, description, cluster (None: the Unassigned region) and whether it belongs to the method hierarchy.
 
-    `task` is the task of a guiding question; `work` and `resource` hold the facts of a work and of a resource.
+    `task` is the task of a guiding question; `work` and `resource` hold the facts of a work and of a resource;
+    `subtheme` and `subtheme_key` the label and key of its sub-theme within the cluster (None: none), `also_subtheme`
+    and `also_subtheme_key` those of a second sub-theme of the same cluster (set only beside a sub-theme, never equal
+    to it).
     """
 
     id: str
@@ -177,6 +187,10 @@ class GraphNode:
     work: WorkFacts | None = None
     resource: ResourceFacts | None = None
     task: str | None = None
+    subtheme: str | None = None
+    subtheme_key: str | None = None
+    also_subtheme: str | None = None
+    also_subtheme_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +258,7 @@ class Vocabulary:
     """The project's code lists the page shows: method families and keyword groups (taxonomy), tiers and the matrix (settings).
 
     `matrix_columns` and `matrix_codes` are (key, label) and (code, meaning) pairs in authored order; `tiers` (key, label, core).
+    `matrix_colours` pairs each code that has a colour with it.
     `graph_colours` is the colouring of the works the page starts with (`presentation.graph_colours` of the settings).
     """
 
@@ -253,6 +268,7 @@ class Vocabulary:
     matrix_label: str | None = None
     matrix_columns: tuple[tuple[str, str], ...] = ()
     matrix_codes: tuple[tuple[str, str], ...] = ()
+    matrix_colours: tuple[tuple[str, schema.Colour], ...] = ()
     graph_colours: Literal["year", "tier"] = "year"
 
 
@@ -304,7 +320,8 @@ def _evidence(owner: schema.Work | schema.Resource, entries: Iterator[tuple[str,
     owner_id = owner.key if isinstance(owner, schema.Work) else node_id("resource", owner.key)
     for path, text, label in entries:
         views = tuple(LocatorView(item.page, item.place, item.quote, item.status) for item in project_checks.primary_locators(owner, path))
-        yield EvidenceItem(f"{owner_id}/{path}", owner_id, path, checks.item_status(owner, path), text, views, label)
+        further = tuple(LocatorView(item.page, item.place, item.quote, item.status) for item in project_checks.supporting_locators(owner, path))
+        yield EvidenceItem(f"{owner_id}/{path}", owner_id, path, checks.item_status(owner, path), text, views, label, further)
 
 
 def _work_items(work: schema.Work) -> Iterator[tuple[str, str, str | None]]:
@@ -333,9 +350,12 @@ def _links(links: Sequence[schema.Link]) -> tuple[LinkView, ...]:
     return tuple(LinkView(link.label, link.url, link.kind) for link in links)
 
 
-def _work_node(work: schema.Work) -> GraphNode:
-    """Return the node of a work in its recorded primary cluster, with its facts."""
+def _work_node(work: schema.Work, clusters: Mapping[str, schema.TopicCluster]) -> GraphNode:
+    """Return the node of a work in the cluster of its recorded primary cluster or sub-theme, with its facts."""
     metadata, classification, display, links = work.metadata, work.classification, work.display, work.links
+    primary = clusters[classification.cluster] if classification.cluster is not None else None
+    cluster = None if primary is None else primary.parent or primary.key
+    also = (clusters[key].parent or key for key in classification.also_clusters)
     facts = WorkFacts(
         title=metadata.title,
         citation_label=metadata.citation_label,
@@ -353,7 +373,7 @@ def _work_node(work: schema.Work) -> GraphNode:
         method=classification.method,
         method_short=classification.method_short,
         method_tags=tuple(classification.method_tags),
-        also_clusters=tuple(classification.also_clusters),
+        also_clusters=tuple(key for key in dict.fromkeys(also) if key != cluster),
         keywords=tuple(display.keywords),
         specific_terms=tuple(display.specific_terms),
         display_keywords=tuple(display.display_keywords),
@@ -362,8 +382,24 @@ def _work_node(work: schema.Work) -> GraphNode:
         access=_links(links.access),
         links_note=links.note,
     )
+    sub = primary if primary is not None and primary.parent is not None else None
+    # a further sub-theme of the same cluster, in authored order (sub.parent is set, so a match is a sub-theme)
+    siblings = [] if sub is None else [clusters[key] for key in classification.also_clusters if key != sub.key and clusters[key].parent == sub.parent]
+    second = siblings[0] if siblings else None
     return GraphNode(
-        work.key, "work", work.key, work.legacy_id, display.title, display.description or "", classification.cluster, hierarchy=False, work=facts
+        work.key,
+        "work",
+        work.key,
+        work.legacy_id,
+        display.title,
+        display.description or "",
+        cluster,
+        hierarchy=False,
+        work=facts,
+        subtheme=sub.label if sub is not None else None,
+        subtheme_key=sub.key if sub is not None else None,
+        also_subtheme=second.label if second is not None else None,
+        also_subtheme_key=second.key if second is not None else None,
     )
 
 
@@ -380,7 +416,8 @@ def _resource_node(item: schema.Resource) -> GraphNode:
 
 def _nodes(project: store.Project) -> dict[str, GraphNode]:
     """Return every node by id; nodes other than works stay Unassigned until `_place`."""
-    nodes = [_work_node(work) for work in project.works.values()]
+    clusters = {cluster.key: cluster for cluster in project.taxonomy.topic_clusters}
+    nodes = [_work_node(work, clusters) for work in project.works.values()]
     nodes += [_resource_node(item) for item in project.resources.values()]
     taxonomy = project.taxonomy
     entries: tuple[tuple[NodeKind, tuple[schema.GuidingQuestion | schema.MethodGroup | schema.BuildingBlock, ...]], ...] = (
@@ -512,12 +549,13 @@ def _reach(start: str, children: Mapping[str, set[str]]) -> list[str]:
 
 
 def _place(nodes: dict[str, GraphNode], edges: list[GraphEdge], relations: list[GraphRelation], order: Mapping[str, int]) -> None:
-    """Place every node other than a work once by the weighted incidence of works through its links (module notes)."""
-    direct: defaultdict[str, list[tuple[str, float]]] = defaultdict(list)
+    """Place every node other than a work once, in a cluster and its sub-themes, by the weighted incidence of works (module notes)."""
+    labels = {node.subtheme_key: node.subtheme for node in nodes.values() if node.subtheme_key is not None and node.subtheme is not None}
+    direct: defaultdict[str, list[tuple[str, str | None, float]]] = defaultdict(list)
     for edge in edges:
         for work, other in ((nodes[edge.source], nodes[edge.target]), (nodes[edge.target], nodes[edge.source])):
             if work.kind == "work" and other.kind != "work" and work.cluster is not None:
-                direct[other.id].append((work.cluster, edge.weight))
+                direct[other.id].append((work.cluster, work.subtheme_key, edge.weight))
     children: defaultdict[str, set[str]] = defaultdict(set)
     for relation in relations:
         if relation.kind == "hierarchy" and relation.target in nodes and relation.source != relation.target:
@@ -526,14 +564,29 @@ def _place(nodes: dict[str, GraphNode], edges: list[GraphEdge], relations: list[
     for identifier, node in nodes.items():
         if node.kind == "work":
             continue
+        links = [link for reached in (_reach(identifier, children) if node.hierarchy else [identifier]) for link in direct[reached]]
         incident: defaultdict[str, list[float]] = defaultdict(list)
-        for reached in _reach(identifier, children) if node.hierarchy else [identifier]:
-            for cluster, weight in direct[reached]:
-                incident[cluster].append(weight)
+        for cluster, _, weight in links:
+            incident[cluster].append(weight)
         support = {cluster: math.fsum(weights) for cluster, weights in incident.items()}  # exact: no grouping decides a tie
         if support:
             best = min(support, key=lambda cluster: (-support[cluster], order.get(cluster, len(order)), cluster))
-            nodes[identifier] = dataclasses.replace(node, cluster=best)
+            inner: defaultdict[str, list[float]] = defaultdict(list)  # the same rule one level deeper, among the works of `best`
+            for cluster, sub, weight in links:
+                if cluster == best and sub is not None:
+                    inner[sub].append(weight)
+            sub_support = {sub: math.fsum(weights) for sub, weights in inner.items()}
+            ranked = sorted(sub_support, key=lambda key: (-sub_support[key], order.get(key, len(order)), key))
+            chosen = ranked[0] if ranked else None
+            second = ranked[1] if len(ranked) > 1 else None
+            nodes[identifier] = dataclasses.replace(
+                node,
+                cluster=best,
+                subtheme=labels[chosen] if chosen else None,
+                subtheme_key=chosen,
+                also_subtheme=labels[second] if second else None,
+                also_subtheme_key=second,
+            )
 
 
 def _vocabulary(project: store.Project) -> Vocabulary:
@@ -546,6 +599,7 @@ def _vocabulary(project: store.Project) -> Vocabulary:
         matrix_label=matrix.label if matrix is not None else None,
         matrix_columns=tuple((column.key, column.label) for column in matrix.columns) if matrix is not None else (),
         matrix_codes=tuple((code.code, code.meaning) for code in matrix.codes) if matrix is not None else (),
+        matrix_colours=tuple((code.code, code.colour) for code in matrix.codes if code.colour is not None) if matrix is not None else (),
         graph_colours=settings.presentation.graph_colours,
     )
 
@@ -577,7 +631,8 @@ def project_graph(project: store.Project) -> GraphData:
 
     """
     project = checks.shown_project(project)
-    order = {cluster.key: index for index, cluster in enumerate(project.taxonomy.topic_clusters)}
+    roots = [cluster for cluster in project.taxonomy.topic_clusters if cluster.parent is None]  # sub-themes join their cluster
+    order = {cluster.key: index for index, cluster in enumerate(project.taxonomy.topic_clusters)}  # tie order of clusters and sub-themes
     settings, works = project.settings, project.works
     weights: dict[str, float] = settings.edge_type_weights.model_dump()
     nodes = _nodes(project)
@@ -591,7 +646,7 @@ def project_graph(project: store.Project) -> GraphData:
     for node in nodes.values():
         sizes[node.cluster] += 1
     labels = _LABELS[settings.language]
-    clusters = [Cluster(item.key, item.label, item.short, sizes[item.key]) for item in project.taxonomy.topic_clusters]
+    clusters = [Cluster(item.key, item.label, item.short, sizes[item.key]) for item in roots]
     clusters.append(Cluster(None, labels.unassigned, labels.unassigned, sizes[None]))
     return GraphData(
         title=settings.title,

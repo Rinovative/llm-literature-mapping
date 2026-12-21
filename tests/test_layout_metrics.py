@@ -4,7 +4,8 @@ Responsibilities:
   - Check each counter (disc overlaps, label overlaps, labels covering discs, crossings) on a layout in
     which only that conflict exists
   - Check the edge-length statistics (equal and unequal edges, undefined for coincident nodes), the
-    silhouette of separated clusters and the bounding-box aspect
+    silhouette of separated clusters, the bounding-box aspect and the share of sub-theme members inside
+    the outline of a sub-theme they do not name (their second sub-theme's outline is none)
 
 Design principles:
   - Layouts are constructed directly as `MapLayout` with exact coordinates, so the expected values are
@@ -13,7 +14,7 @@ Design principles:
     is empty unless the test gives it a size
 
 This module does NOT:
-  - Compute a layout or test the D7 thresholds (test_layout_projects)
+  - Compute a layout or test the layout thresholds (test_layout_projects)
 """
 
 import math
@@ -101,6 +102,33 @@ def test_edge_length_statistics_and_aspect() -> None:
 def test_unequal_edge_lengths_give_their_normalised_mean_and_cv() -> None:
     metrics = _measure([("a", 0, 0), ("b", 10, 0), ("c", 30, 0)], [("a", "b"), ("b", "c")])
     assert (metrics.edge_length_mean, metrics.edge_length_cv) == (1.5, 0.333)  # lengths 1 and 2 over the median spacing 10
+
+
+def test_a_member_inside_another_sub_themes_region_counts_toward_the_intrusion_share() -> None:
+    node = {"cluster": "c", "hierarchy": False, "radius": 2, "hit_radius": 3, "label_width": 0, "label_height": 0}
+    graph = layout.graph.parse_graph(
+        {
+            "clusters": {"c": {"label": "C"}},
+            "edge_type_weights": {},
+            "label_offset": {"dx": 10, "dy": -10},
+            "nodes": [
+                node | {"id": "a", "subtheme": "s1"},
+                node | {"id": "b", "subtheme": "s2"},
+                node | {"id": "c", "subtheme": "s2"},
+                node | {"id": "d"},
+                node | {"id": "e", "subtheme": "s2", "also_subtheme": "s1"},
+            ],
+            "edges": [],
+            "subthemes": {"s1": {"label": "S1", "cluster": "c"}, "s2": {"label": "S2", "cluster": "c"}},
+        }
+    )
+    square = ((-50.0, -50.0), (50.0, -50.0), (50.0, 50.0), (-50.0, 50.0))  # counter-clockwise outlines
+    band = ((-20.0, -30.0), (220.0, -30.0), (220.0, 30.0), (-20.0, 30.0))
+    regions = {"s1": layout.result.MapSubregion(square, "S1", "c", (0.0, -62.0)), "s2": layout.result.MapSubregion(band, "S2", "c", (100.0, -42.0))}
+    # a lies in s2's outline, d has no sub-theme, e lies in s1's outline, its second sub-theme: no intrusion
+    positions = {"a": (0.0, 0.0), "b": (100.0, 0.0), "c": (200.0, 0.0), "d": (40.0, 0.0), "e": (30.0, 0.0)}
+    placed = layout.result.MapLayout(positions=positions, regions={}, paths={}, sha256="", subregions=regions)
+    assert layout.metrics.measure_layout(graph, placed).subtheme_intrusion == pytest.approx(1 / 4, abs=0.001)
 
 
 @pytest.mark.filterwarnings("error")  # the undefined statistics must not come out of a numpy 0 / 0

@@ -29,19 +29,20 @@ import pytest
 
 from llm_literature_mapping import cli
 from llm_literature_mapping.common import common_locks as locks
+from llm_literature_mapping.common import common_paths as paths
 from llm_literature_mapping.outputs import outputs_bib as bib
 from llm_literature_mapping.outputs import outputs_bib_subset as bib_subset
 from llm_literature_mapping.outputs import outputs_citations as citations
 from llm_literature_mapping.project import project_keys as keys
 from llm_literature_mapping.project import project_schema as schema
 
-KEY, OTHER = "2020_Doe_Flow", "nd_Roe_Heat"
+KEY, OTHER = "2020_Doe_Flow", "nd_Roe_Haze"
 NOW = dt.datetime(2026, 12, 19, 14, 5, tzinfo=dt.UTC)
 
 
 def _work(key: str = KEY, publication: dict[str, Any] | None = None, **metadata: object) -> schema.Work:
     """Return a work by Jane Doe from 2020 with the given publication data and metadata fields."""
-    fields = {"title": "Flow of Grains", "citation_label": "Doe (2020)", "authors": ["Jane Doe"], "year": 2020, "publication": publication}
+    fields = {"title": "Flow of Pixels", "citation_label": "Doe (2020)", "authors": ["Jane Doe"], "year": 2020, "publication": publication}
     record = {"key": key, "legacy_id": key[:4], "metadata": fields | metadata, "classification": {"core": False}, "display": {"title": "Flow"}}
     return schema.Work.model_validate(record)
 
@@ -80,7 +81,7 @@ def test_an_entry_missing_a_required_field_falls_back_to_misc_and_is_listed() ->
     undated = _work(OTHER, {"providers": ["openalex"], "type": "article", "container": "J", "container_kind": "journal"}, year=None)
     data, diagnostics = bib.render({OTHER: undated, KEY: chapter, "2021_Poe_Sand": _work("2021_Poe_Sand")}, "en")
     text = data.decode("utf-8")
-    assert f"@misc{{{KEY},\n  author = {{Jane Doe}},\n  title = {{{{Flow of Grains}}}},\n  howpublished = {{Book}},\n  year = {{2020}},\n" in text
+    assert f"@misc{{{KEY},\n  author = {{Jane Doe}},\n  title = {{{{Flow of Pixels}}}},\n  howpublished = {{Book}},\n  year = {{2020}},\n" in text
     assert "  volume = {2}\n}" in text
     assert f"@misc{{{OTHER},\n" in text
     assert diagnostics.fallbacks == ((KEY, "incollection", ("publisher",)), (OTHER, "article", ("year",)))
@@ -117,7 +118,7 @@ def test_the_doi_is_bare_and_a_page_range_takes_the_range_dash() -> None:
     work = _work(doi="https://doi.org/10.1000/ABC_1", publication=publication)
     assert _text(work).endswith(
         f"@comment{{{KEY}: from the database, not checked against the PDF}}\n@article{{{KEY},\n  author = {{Jane Doe}},\n"
-        "  title = {{Flow of Grains}},\n  journal = {J},\n  year = {2020},\n  volume = {3},\n  number = {2},\n  pages = {10--20},\n"
+        "  title = {{Flow of Pixels}},\n  journal = {J},\n  year = {2020},\n  volume = {3},\n  number = {2},\n  pages = {10--20},\n"
         "  eid = {e7},\n  doi = {10.1000/abc_1}\n}\n"
     )
     for pages in ("10--20", "10\N{EN DASH}20", "10\N{EM DASH}20"):
@@ -162,8 +163,8 @@ def test_cited_keys_are_read_from_aux_tex_and_lists(tmp_path: Path, files: dict[
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Return a project folder on a local file system by the test's mount table, and its full `.bib` beside it."""
     folder = tmp_path / "project"
-    folder.mkdir()
-    (folder / locks.PROJECT_FILE).write_text("", encoding="utf-8")
+    (folder / paths.RECORDS).mkdir(parents=True)
+    (folder / paths.PROJECT_FILE).write_text("", encoding="utf-8")
     mounts = tmp_path / "mounts"
     mounts.write_text("rootfs / ext4 rw 0 0\n", encoding="utf-8")
     monkeypatch.setattr(locks, "MOUNTS", mounts)

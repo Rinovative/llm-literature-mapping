@@ -1,13 +1,17 @@
-"""Self-contained offline literature-network page of a projection and its overview geometry (REFERENCE.md sections 7, 8).
+"""Self-contained offline literature-network page of a projection and its overview geometry (REFERENCE.md section 6).
 
 Responsibilities:
-  - Fill the owned template with the owned CSS and renderer JS beside this module, which carry the interface of the page
-    accepted for project A, and with the payloads of `outputs_graph_payloads` as one strict JSON script element
-    (`legacy_map.script_json`), the title as escaped text (`render_page`)
-  - Show the tab «Architektur» of that page exactly when the project has an architecture extension: its payload member
+  - Fill the owned template with the owned CSS and renderer JS beside this module, which carry the interface of
+    the page, and with the payloads of `outputs_graph_payloads` as one strict JSON script element
+    (`script_json`), the title as escaped text (`render_page`)
+  - Show the architecture tab (German: «Architektur») of that page exactly when the project has an architecture extension: its payload member
     switches the tab on, and the renderer removes the tab's switch without it
+  - Write the colours of the project's signal families into the page's style text (`_signal_rules`): one custom property
+    `--arch-signal-<key>` per family in its light colour (`:root`) and in its dark colour (`html[data-theme="dark"]`), and
+    the path colour rule of each family, so the theme switch needs no rebuild
   - Write the interface in the project's language: the assets as written for German, through `_ENGLISH` for English
   - Percent-encode the segments of the validated relative PDF folder before the payloads use it
+  - Serialise a value as strict, script-safe JSON for an inline script (`script_json`)
   - Return the HTML with structured diagnostics: bytes of the payload and of the rest, the geometry hash, status counts
     and the projection's diagnostics
 
@@ -19,15 +23,17 @@ Design principles:
     makes no request; links open only on a click
   - Dataset text reaches the DOM only escaped or through text APIs (the contract of the JS asset), the payload only
     through `JSON.parse`; the slots of the template are filled in one pass, so no inserted text is read as a slot
+  - Only a validated signal key (`project_architecture.Signal`) and a validated colour (`project_schema.Colour`) reach the
+    style text; no other project text does
 
 This module does NOT:
-  - Load a project, compute geometry, publish the file or check share-package paths (D6)
+  - Load a project, compute geometry or publish the file
   - Translate project texts of the architecture (they stay as authored) or render a large-project summary
 
 Notes:
   Assets: `outputs_graph_page.html` (slots `@TITLE@`, `@LANG@`, `@THEME@` (the start theme without a stored choice),
   `@CSS@`, `@JS@`, `@PAYLOAD@`), `outputs_graph_page.css`
-  and `outputs_graph_page.js`, package data of the distribution, ported from the accepted page of A and written in
+  and `outputs_graph_page.js`, package data of the distribution, written in
   German. For an English project every German interface text of the assets is replaced by its entry in `_ENGLISH` in
   one pass, the longest text first at each position; the status and item labels come with the payloads in the project
   language. The table holds visible text only: a literal the renderer compares with stored data (the access link label
@@ -38,6 +44,7 @@ Notes:
 """
 
 import html
+import json
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -50,7 +57,6 @@ from llm_literature_mapping.project import project_architecture as architecture_
 from . import outputs_graph_data as graph_data
 from . import outputs_graph_layout as graph_layout
 from . import outputs_graph_payloads as graph_payloads
-from . import outputs_legacy_map as legacy_map
 
 _SLOT = re.compile(r"@(TITLE|LANG|THEME|CSS|JS|PAYLOAD)@")
 _PDF_BASE = re.compile(r"(?:[^/\\?#:\x00-\x1f\x7f]+/)*")  # relative folder segments, each ending in '/' (module notes)
@@ -67,6 +73,7 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
         "Drag the map to pan · Ctrl + mouse wheel to zoom · Click the legend to filter",
     ),
     ("Leitfrage, Methodengruppe, Baustein, Arbeit oder Ressource suchen", "Search a guiding question, method group, block, paper or resource"),
+    ("Suche: Leitfrage, Methode, Arbeit …", "Search: question, method, paper …"),
     (">Methoden<", ">Methods<"),
     (">Code &amp; Gewichte<", ">Code &amp; weights<"),
     ("Öffentliche Verfügbarkeit", "Public availability"),
@@ -75,7 +82,6 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("Bei zwei Häkchen müssen beide Downloads belegt sein.", "With two ticks, both downloads must be documented."),
     ("Ohne belegten öffentlichen Link bleibt die Verfügbarkeit offen.", "Without a documented public link, the availability stays open."),
     (">Zurücksetzen<", ">Reset<"),
-    (">Erhaltung<", ">Conservation<"),
     ("Pro Zeile genügt einer der markierten Nachweise.", "Per row, one of the marked kinds of evidence suffices."),
     ("Jede ausgewählte Zeile muss zur Arbeit passen.", "Every selected row must fit the paper."),
     ("Schlagwörter durchsuchen", "Search keywords"),
@@ -91,8 +97,8 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     (">Gesamtnetz<", ">Whole network<"),
     ('="Verkleinern"', '="Zoom out"'),
     ('="Vergrössern"', '="Zoom in"'),
-    (">Vollbild<", ">Full screen<"),
-    (">Einpassen<", ">Fit<"),
+    ('="Vollbild"', '="Full screen"'),
+    ('="Einpassen"', '="Fit to view"'),
     ("Umgebung des ausgewählten Knotens", "Surroundings of the selected node"),
     ("Nur Knoten innerhalb der gewählten Anzahl von Verbindungsschritten zeigen", "Show only nodes within the chosen number of connection steps"),
     (">Nur Nachbarn<", ">Neighbours only<"),
@@ -103,12 +109,12 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("Anzahl Verbindungsschritte im Gesamtnetz", "Number of connection steps in the whole network"),
     ("Anzahl Verbindungsschritte", "Number of connection steps"),
     ("Reichweite der Nachbarschaft in Schritten", "Reach of the neighbourhood in steps"),
-    ("Nachbarn nach Entfernung zur Auswahl und Themencluster anordnen", "Arrange the neighbours by distance from the selection and by theme"),
+    ("Nachbarn nach Entfernung zur Auswahl und Themencluster anordnen", "Arrange the neighbours by distance from the selection and by topic"),
     (">Kompakt<", ">Compact<"),
     ("Kartenansicht", "Map view"),
-    (">Themencluster<", ">Theme clusters<"),
+    (">Themencluster<", ">Topic clusters<"),
     (">Radiale Hierarchie<", ">Radial hierarchy<"),
-    ("Themencluster isolieren", "Isolate a theme cluster"),
+    ("Themencluster isolieren", "Isolate a topic cluster"),
     ("Gruppen in der Nachbarschaft", "Groups in the neighbourhood"),
     ("Netz der methodischen Leitfragen, Bausteine, Arbeiten und Ressourcen", "Network of the guiding questions, blocks, papers and resources"),
     ("Karte horizontal verschieben", "Pan the map horizontally"),
@@ -118,12 +124,12 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("Verbindungstypen", "Connection types"),
     (
         "Kartenübersicht. Die Punkte sind nach Thema gefärbt. Klicken oder mit den Pfeiltasten den Ausschnitt verschieben.",
-        "Map overview. The dots are coloured by theme. Click or use the arrow keys to move the view.",
+        "Map overview. The dots are coloured by topic. Click or use the arrow keys to move the view.",
     ),
     ("Eingabetaste passt das gesamte Netz ein.", "Enter fits the whole network."),
     (
         "Kartenübersicht · Punktfarbe nach Thema · zum Verschieben auf eine Stelle klicken",
-        "Map overview · dot colour by theme · click a spot to move there",
+        "Map overview · dot colour by topic · click a spot to move there",
     ),
     ("Netz bedienen", "Using the network"),
     (
@@ -132,14 +138,14 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ),
     ("Ein Plus mit Zahl verweist auf weitere Schlagwörter im Eintrag.", "A plus with a number points to further keywords of the entry."),
     ("Im Filter «Schlagwörter» sind alle Begriffe nach Sachgebiet gruppiert.", "The filter «Keywords» groups all terms by subject."),
-    ("Jede Arbeit steht im Themencluster ihres Eintrags.", "Every paper stands in the theme cluster of its entry."),
+    ("Jede Arbeit steht im Themencluster ihres Eintrags.", "Every paper stands in the topic cluster of its entry."),
     (
         "Leitfragen, Methodengruppen, Bausteine und Ressourcen stehen in dem Thema, dem ihre verknüpften Arbeiten nach Verbindungsgewicht",
-        "Guiding questions, method groups, blocks and resources stand in the theme to which their linked papers, by connection weight,",
+        "Guiding questions, method groups, blocks and resources stand in the topic to which their linked papers, by connection weight,",
     ),
-    ("am stärksten angehören; bei Gleichstand entscheidet die Reihenfolge der Themen.", "belong most; on a tie, the order of the themes decides."),
+    ("am stärksten angehören; bei Gleichstand entscheidet die Reihenfolge der Themen.", "belong most; on a tie, the order of the topics decides."),
     ("Knoten ohne solche Verbindung stehen im Bereich «Nicht zugeordnet».", "Nodes without such a connection stand in the area «Unassigned»."),
-    ("Weitere Themen stehen beim ausgewählten Knoten unter der Karte.", "The further themes of the selected node stand below the map."),
+    ("Weitere Themen stehen beim ausgewählten Knoten unter der Karte.", "Further topics of the selected node appear below the map."),
     (
         "Knoten oder Hintergrund ziehen, um einen Knoten zu verschieben oder die Ansicht zu bewegen.",
         "Drag a node or the background to move the node or the view.",
@@ -151,7 +157,7 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ),
     (
         "Die Schaltflächen der Themenleiste isolieren jeweils einen Cluster mit seinen internen Verbindungen.",
-        "Each button of the theme bar isolates one cluster with its internal connections.",
+        "Each button of the topic bar isolates one cluster with its internal connections.",
     ),
     ("«Alle» öffnet wieder das gesamte gefilterte Netz.", "«All» opens the whole filtered network again."),
     ("«Nur Nachbarn» folgt sichtbaren Verbindungen in beiden Richtungen.", "«Neighbours only» follows visible connections in both directions."),
@@ -168,9 +174,9 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("«Nur Nachbarn» öffnet die kompakte Ansicht.", "«Neighbours only» opens the compact view."),
     (
         "Links oder rechts, oberhalb oder unterhalb der Auswahl liegen die Themengruppen.",
-        "The theme groups lie to the left or right of, above or below the selection.",
+        "The topic groups lie to the left or right of, above or below the selection.",
     ),
-    ("Jedes Thema hat einen eigenen Sektor auf den beiden Ringen.", "Every theme has a sector of its own on the two rings."),
+    ("Jedes Thema hat einen eigenen Sektor auf den beiden Ringen.", "Every topic has a sector of its own on the two rings."),
     (
         "Über «Kompakt» lässt sich zur räumlichen Anordnung der Hauptansicht wechseln.",
         "«Compact» switches to the spatial arrangement of the main view.",
@@ -282,7 +288,6 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("'Code & Gewichte'", "'Code & weights'"),
     ("?'Arbeit':'Arbeiten'", "?'paper':'papers'"),
     ("?'Baustein':'Bausteine'", "?'block':'blocks'"),
-    ('scope="col">Grösse<', 'scope="col">Quantity<'),
     ("'Schlagwort filtern · '", "'Filter keyword · '"),
     ("Methoden und Schlagwörter", "Methods and keywords"),
     ("Kürzel erklären", "Explain the codes"),
@@ -350,15 +355,15 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
         "Several choices show the papers and their resources of at least one chosen method.",
     ),
     ("'Der Knoten hat keine erfasste Zuordnung.'", "'The node has no recorded assignment.'"),
-    ("'Im Eintrag erfasster Themencluster'", "'Theme cluster recorded in the entry'"),
+    ("'Im Eintrag erfasster Themencluster'", "'Topic cluster recorded in the entry'"),
     ("'Schwerpunkt der verknüpften Arbeiten'", "'Focus of the linked papers'"),
-    ("' · Weitere Themen: '", "' · Further themes: '"),
-    ('title="Alle Themencluster einblenden">Alle<', 'title="Show all theme clusters">All<'),
+    ("' · Weitere Themen: '", "' · Further topics: '"),
+    ('title="Alle Themencluster einblenden">Alle<', 'title="Show all topic clusters">All<'),
     ("' Knoten dieses Clusters isolieren\">'", "' nodes · isolate this cluster\">'"),
     ("Die Auswahl steht in der Mitte.", "The selection stands in the centre."),
     (
         "Die Nachbarn verteilen sich nach Thema auf einen inneren und einen äusseren Ring.",
-        "The neighbours spread by theme over an inner and an outer ring.",
+        "The neighbours spread by topic over an inner and an outer ring.",
     ),
     ("' · ausserhalb der Filter'", "' · outside the filters'"),
     (
@@ -399,7 +404,7 @@ _ENGLISH: tuple[tuple[str, str], ...] = (
     ("Software trägt ein türkisfarbenes Achteck mit Codeklammern.", "Software has a turquoise octagon with code brackets."),
     (
         "Die Farben der Themenflächen, der Themenfilter und der kleinen Kartenübersicht bezeichnen dieselben Themen.",
-        "The colours of the theme areas, the theme filter and the small map overview name the same themes.",
+        "The same colours identify the topics in the map areas, the topic filter and the small map overview.",
     ),
     ("<b>Arbeiten</b> erscheinen als Kreise. «Jahr» verwendet Grüntöne.", "<b>Papers</b> appear as circles. «Year» uses shades of green."),
     ("Je dunkler die grüne Füllung, desto neuer die Publikation.", "The darker the green fill, the newer the publication."),
@@ -595,11 +600,29 @@ def _counts(values: list[str]) -> dict[str, int]:
     return dict(sorted(Counter(values).items()))
 
 
-def render_page(
+def _signal_rules(extension: architecture_module.Extension | None) -> str:
+    """Return the style rules of the project's signal families (module notes); only validated keys and colours enter them."""
+    if extension is None:
+        return ""
+    signals = extension.document.signals
+    light = "".join(f"--arch-signal-{key}:{signal.colour.light};" for key, signal in signals.items())
+    dark = "".join(f"--arch-signal-{key}:{signal.colour.dark};" for key, signal in signals.items())
+    paths = "".join(f'[data-signal-family="{key}"]{{--arch-path-color:var(--arch-signal-{key})}}' for key in signals)
+    return f':root{{{light}}}html[data-theme="dark"]{{{dark}}}{paths}'
+
+
+def script_json(value: object, *, sort_keys: bool) -> str:
+    """Return strict JSON for an inline <script>: every '<' is written as a Unicode escape, so no value can close the element or open a comment."""
+    text = json.dumps(value, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":"), allow_nan=False)
+    return text.replace("<", "\\u003c")  # '<' occurs only inside JSON strings, where the escape is valid
+
+
+def render_page(  # noqa: PLR0913 - the projection, its geometry, the PDF base and paths, the theme and the extension
     graph: graph_data.GraphData,
     geometry: graph_layout.OverviewGeometry,
     *,
     pdf_base: str | None = None,
+    pdf_paths: Mapping[str, str],
     dark: bool,
     architecture: architecture_module.Extension | None = None,
 ) -> Page:
@@ -614,6 +637,8 @@ def render_page(
     pdf_base : str | None
         Relative folder path from the page to the project's PDFs, ending in '/' (empty: the page's folder), not
         percent-encoded (module notes); None renders no PDF links.
+    pdf_paths : Mapping[str, str]
+        Each filed PDF's path below `pdfs/` by its name (`project_pdfs.pdf_files`); a PDF without one gets no link.
     dark : bool
         Whether the page starts dark; a theme the viewer chose with the toggle and the browser stored wins.
     architecture : project_architecture.Extension | None
@@ -642,9 +667,10 @@ def render_page(
         msg = f"pdf_base {pdf_base!r} must be a relative folder path ending in '/' (no '\\', '?', '#', ':', empty segment or root) or empty"
         raise ValueError(msg)
     base = None if pdf_base is None else "".join(f"{quote(segment, safe='')}/" for segment in pdf_base.split("/")[:-1])
-    payloads = graph_payloads.page_payloads(graph, geometry, pdf_base=base, architecture=architecture)
-    data = legacy_map.script_json(payloads, sort_keys=False)  # the adapter orders
+    payloads = graph_payloads.page_payloads(graph, geometry, pdf_base=base, pdf_paths=pdf_paths, architecture=architecture)
+    data = script_json(payloads, sort_keys=False)  # the adapter orders
     template, css, js = _assets(graph.language)
+    css += _signal_rules(architecture)
     values = {"TITLE": html.escape(graph.title), "LANG": graph.language, "THEME": "dark" if dark else "light", "CSS": css, "JS": js, "PAYLOAD": data}
     text = _SLOT.sub(lambda match: values[match.group(1)], template)
     works = [node.work for node in graph.nodes if node.work is not None]

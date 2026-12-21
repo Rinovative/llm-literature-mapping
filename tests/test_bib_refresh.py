@@ -34,7 +34,7 @@ from llm_literature_mapping.sources import sources_openalex as openalex
 from llm_literature_mapping.sources import sources_publication as publication
 
 DOI = "10.1000/flow"
-MESSAGE = {"DOI": DOI, "type": "journal-article", "title": ["Granular Flow"], "container-title": ["Journal of Flow"], "volume": "5"}
+MESSAGE = {"DOI": DOI, "type": "journal-article", "title": ["Latent Flow"], "container-title": ["Journal of Flow"], "volume": "5"}
 SOURCE = {"display_name": "Journal  of FLOW", "type": "journal", "host_organization_name": "Flow Press"}
 BIBLIO = {"volume": "6", "issue": "2", "first_page": "1", "last_page": "9"}
 CROSSREF_ONLY = schema.Publication(providers=["crossref"], type="journal-article", container="Journal of Flow", volume="5")
@@ -43,7 +43,7 @@ CROSSREF_ONLY = schema.Publication(providers=["crossref"], type="journal-article
 def _openalex(doi: str = DOI, **changes: object) -> dict[str, Any]:
     """Return the OpenAlex answer W2 of the DOI: an article in the journal of `SOURCE` with the numbering of `BIBLIO`."""
     return (
-        oa_work(2, "Granular Flow", 2020)
+        oa_work(2, "Latent Flow", 2020)
         | {"doi": f"https://doi.org/{doi}", "type": "article", "primary_location": {"source": SOURCE}, "biblio": BIBLIO}
         | changes
     )
@@ -75,7 +75,7 @@ def test_an_agreeing_openalex_answer_fills_only_the_fields_crossref_leaves_empty
 
 @pytest.mark.parametrize(
     "changes",
-    [{"primary_location": {"source": SOURCE | {"display_name": "Journal of Heat"}}}, {"type": "book-chapter"}],
+    [{"primary_location": {"source": SOURCE | {"display_name": "Journal of Haze"}}}, {"type": "book-chapter"}],
     ids=["other-venue", "other-type"],
 )
 def test_a_conflicting_openalex_answer_supplements_nothing(tmp_path: Path, changes: dict[str, Any]) -> None:
@@ -86,7 +86,7 @@ def test_a_conflicting_openalex_answer_supplements_nothing(tmp_path: Path, chang
 
 def test_without_a_crossref_container_a_marked_up_crossref_title_agrees_with_the_plain_openalex_one(tmp_path: Path) -> None:
     message = {name: value for name, value in MESSAGE.items() if name != "container-title"}
-    message["title"] = ["Granular <jats:italic>Flow</jats:italic>"]
+    message["title"] = ["Latent <jats:italic>Flow</jats:italic>"]
     found = _lookup(tmp_path, {f"{CROSSREF}/{DOI}": (200, {"message": message}), f"{OPENALEX}/doi:{DOI}": (200, _openalex())})
     assert found is not None
     assert (found.providers, found.container, found.volume, found.issue) == (["crossref", "openalex"], "Journal  of FLOW", "5", "2")
@@ -121,7 +121,7 @@ def test_a_failed_request_leaves_a_new_work_without_publication_data_and_warns(t
     def failing(url: str) -> tuple[int, bytes]:
         raise TimeoutError(url)
 
-    found = openalex.SourceWork("openalex", "W2", DOI, "Granular Flow", (), 2020, None, None, (), type="article")
+    found = openalex.SourceWork("openalex", "W2", DOI, "Latent Flow", (), 2020, None, None, (), type="article")
     data, warning = publication.enrich(http.JsonClient(tmp_path, transport=failing), found)
     assert data is None
     assert warning.startswith("no publication data, the lookup failed: ")
@@ -133,22 +133,22 @@ def project(tmp_path: Path) -> Path:
     """Return a project of four works: stale data under DOI `DOI`, an unknown DOI, a failing DOI, and none of either id."""
     folder = tmp_path / "project"
     for name in ("taxonomy", "works", "resources"):
-        (folder / name).mkdir(parents=True)
+        (folder / "records" / name).mkdir(parents=True)
     (tmp_path / "cache").mkdir()
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
-    stale = _work("2020_Alpha_Flow", "Granular Flow", doi=DOI)
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+    stale = _work("2020_Alpha_Flow", "Latent Flow", doi=DOI)
     stale["metadata"]["publication"] = CROSSREF_ONLY.model_dump(mode="json") | {"volume": "4"}
     works = [stale, _work("2021_Beta_Unknown", "Unknown", doi="10.1000/unknown"), _work("2022_Gamma_Down", "Down", doi="10.1000/down")]
     for work in [*works, _work("2023_Delta_Plain", "Plain")]:
-        store.write_record(folder / "works" / f"{work['key']}.yaml", schema.Work.model_validate(work))
+        store.write_record(folder / "records" / "works" / f"{work['key']}.yaml", schema.Work.model_validate(work))
     return folder
 
 
 def test_a_refresh_replaces_changed_data_keeps_what_it_cannot_look_up_and_changes_nothing_on_a_retry(project: Path) -> None:
     api = FakeApi({f"{CROSSREF}/{DOI}": (200, {"message": MESSAGE}), f"{CROSSREF}/10.1000/down": (403, "forbidden")})
-    works = project / "works"
+    works = project / "records" / "works"
     kept = {name: (works / f"{name}.yaml").read_bytes() for name in ("2021_Beta_Unknown", "2022_Gamma_Down", "2023_Delta_Plain")}
     lines = bib_refresh.refresh(project, project.parent / "cache", env={}, transport=api)
     assert lines[:2] == ("2020_Alpha_Flow: replaced", "2021_Beta_Unknown: not found")
@@ -164,9 +164,9 @@ def test_a_refresh_replaces_changed_data_keeps_what_it_cannot_look_up_and_change
 
 def test_the_command_refuses_a_project_where_the_lock_cannot_exclude_a_writer(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     common.locks.MOUNTS.write_text("server:/export / nfs4 rw 0 0\n", encoding="utf-8")
-    before = {path: path.read_bytes() for path in (project / "works").iterdir()}
+    before = {path: path.read_bytes() for path in (project / "records" / "works").iterdir()}
     with pytest.raises(SystemExit) as refused:
         cli.main(["bib-refresh", "--project", str(project), "--cache", str(project.parent / "cache")])
     assert refused.value.code == 1
     assert "bib-refresh failed: " in capsys.readouterr().err
-    assert {path: path.read_bytes() for path in (project / "works").iterdir()} == before
+    assert {path: path.read_bytes() for path in (project / "records" / "works").iterdir()} == before

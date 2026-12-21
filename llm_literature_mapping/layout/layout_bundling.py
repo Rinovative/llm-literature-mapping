@@ -8,17 +8,20 @@ Responsibilities:
 
 Design principles:
   - Closed form without iteration: the same positions and regions always give the same paths
-  - A port is where the line between two region centres leaves the region ellipse
+  - A port is where the ray from a region outline's centroid toward the other region's centroid leaves the outline
+    (the centroid of a convex polygon lies inside it, so the ray always leaves through one edge)
 
 This module does NOT:
   - Compute positions or regions, draw bands or write files
 """
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 
 from . import layout_graph as inputs
+from . import layout_outline as outline
 
 BETA = 0.85  # straightening of the bundled control polygon (d3.curveBundle)
 SAMPLES = 4  # per B-spline segment; four control points give 5 segments, hence 21 points
@@ -34,12 +37,20 @@ def round_coordinate(value: float) -> float:
 
 
 def get_port(own: inputs.FloatArray, other: inputs.FloatArray) -> inputs.FloatArray:
-    """Return the point on the boundary of region `own` (cx, cy, rx, ry) in the direction of the centre of region `other`."""
-    centre = own[:2]
-    direction = other[:2] - centre
+    """Return where the ray from the centroid of outline `own` toward the centroid of outline `other` leaves `own`.
+
+    Both are convex counter-clockwise polygons (p x 2); the ray leaves through the first edge whose outward normal
+    faces its direction.
+    """
+    centre = outline.get_centroid(own)
+    direction = outline.get_centroid(other) - centre
     norm = float(np.hypot(direction[0], direction[1]))
     direction = direction / norm if norm > 0 else np.array([1.0, 0.0])
-    return centre + direction / math.hypot(direction[0] / own[2], direction[1] / own[3])
+    edge = np.roll(own, -1, 0) - own
+    normal = np.stack([edge[:, 1], -edge[:, 0]], 1)
+    facing = normal @ direction
+    reach = ((own - centre) * normal).sum(1)[facing > 0] / facing[facing > 0]
+    return centre + float(reach.min()) * direction
 
 
 def _basis(control: inputs.FloatArray) -> inputs.FloatArray:
@@ -64,13 +75,13 @@ def _trim_start(points: inputs.FloatArray, centre: inputs.FloatArray, radius: fl
     return np.vstack([a + s * f, points[k:]])
 
 
-def _rounded(points: inputs.FloatArray) -> Path:
-    """Round the polyline and drop points repeated after rounding."""
+def round_points(points: inputs.FloatArray) -> Path:
+    """Round the points of a polyline or polygon and drop points repeating their predecessor after rounding."""
     rounded = [(round_coordinate(x), round_coordinate(y)) for x, y in points]
     return tuple(p for k, p in enumerate(rounded) if k == 0 or p != rounded[k - 1])
 
 
-def compute_bundled_paths(graph: inputs.LayoutGraph, positions: inputs.FloatArray, regions: inputs.FloatArray) -> dict[str, Path]:
+def compute_bundled_paths(graph: inputs.LayoutGraph, positions: inputs.FloatArray, regions: Sequence[inputs.FloatArray]) -> dict[str, Path]:
     """Compute the drawn polyline of every drawn pair.
 
     Parameters
@@ -79,8 +90,8 @@ def compute_bundled_paths(graph: inputs.LayoutGraph, positions: inputs.FloatArra
         Validated layout input.
     positions : FloatArray
         Node positions (n x 2, graph node order).
-    regions : FloatArray
-        Cluster regions (cx, cy, rx, ry per cluster, K x 4, sorted cluster-key order).
+    regions : Sequence[FloatArray]
+        Cluster outlines (p x 2 each, sorted cluster-key order).
 
     Returns
     -------
@@ -97,10 +108,10 @@ def compute_bundled_paths(graph: inputs.LayoutGraph, positions: inputs.FloatArra
         if cluster_of[i] == cluster_of[j]:
             points = np.vstack([positions[i], positions[j]])
         else:
-            region_i, region_j = regions[cluster_of[i]], regions[cluster_of[j]]
+            region_i, region_j = regions[int(cluster_of[i])], regions[int(cluster_of[j])]
             control = np.vstack([positions[i], get_port(region_i, region_j), get_port(region_j, region_i), positions[j]])
             line = control[0] + (control[-1] - control[0]) * (np.arange(4)[:, None] / 3)
             points = _basis(BETA * control + (1 - BETA) * line)
         points = _trim_start(_trim_start(points, positions[i], radius[i])[::-1], positions[j], radius[j])[::-1]
-        paths[f"{source}{inputs.PATH_SEPARATOR}{target}"] = _rounded(points)
+        paths[f"{source}{inputs.PATH_SEPARATOR}{target}"] = round_points(points)
     return paths

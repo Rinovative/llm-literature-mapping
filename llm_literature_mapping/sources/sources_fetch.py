@@ -1,4 +1,4 @@
-"""Fetch of open-access PDFs for the named candidates and works, checked and published for the import (REFERENCE.md section 4).
+"""Fetch of open-access PDFs for the named candidates and works, checked and published for the import (REFERENCE.md section 3).
 
 Responsibilities:
   - Choose the candidates to fetch (`targets`): the named ones, given by candidate id or by work key (the candidate the
@@ -18,23 +18,24 @@ Responsibilities:
   - Check the bytes before publication: the `%PDF-` header, PDFium opens them without a password, usable text
     (`evidence.text.usable_pages`) and the candidate's title, which must not clean to nothing, on the first pages
     (`sources_identify.pdf_title_score`)
-  - Run the fetch (`run_fetch`) under the project lock: `fetched/` and `reports/` checked and created where missing and
-    each synced with every folder above it up to the mount on every run (`common.files.ensure_folders`), so both
+  - Run the fetch (`run_fetch`) under the project lock: `records/fetched/` and `records/reports/` checked and created where
+    missing and each synced with every folder above it up to the mount on every run (`common.files.ensure_folders`), so both
     entries are durable before the first publication, per candidate its recorded locations in order until one passes,
-    the PDF published as `fetched/<id>-<12 hex of its sha256>.pdf`, the receipt `fetched/<id>.yaml`
-    (`project_schema.FetchReceipt`) written after every attempt, and the German report `reports/fetch.md` with the
-    import command for the fetched files, one manual line per candidate without one and the works without candidate
-    with their reasons (`render_report`)
+    the PDF published as `records/fetched/<id>-<12 hex of its sha256>.pdf`, the receipt `records/fetched/<id>.yaml`
+    (`project_schema.FetchReceipt`) written after every attempt, and the report `records/reports/fetch.md` with the
+    import command for the fetched files and the fetch command of each retryable candidate (both naming
+    `--env-file <absolute path>` exactly when the run was given one, `env_file_option`), one manual line per candidate
+    without one and the works without candidate with their reasons (`render_report`)
 
 Design principles:
   - One writer per project: the whole run holds the project lock (`common.locks.hold_project`) and needs a project
     folder on a local file system, as the search does; every PDF, receipt and the report is staged at the project's
-    slot (`common.locks.SLOT`)
+    slot (`common.paths.SLOT`)
   - Open access only, from no other source: a location is tried only when `is_oa` is true and its `pdf_url` starts with
-    `https://`; no landing page, URL rewriting, cookie, credential or API key, so nothing personal enters a request; a
-    lookup sends only the work's OpenAlex id or DOI and the search's field list, without an API key, and its answers are
-    kept for the run alone
-  - Fail closed: `fetched/` and `reports/` must be real folders (the load refuses a symbolic link,
+    `https://`; no landing page, URL rewriting, cookie, credential or API key in a download, so nothing personal enters
+    it; a lookup sends only the work's OpenAlex id or DOI, the search's field list and the OpenAlex API key when the
+    environment given holds one (`OPENALEX_API_KEY`, as for the import), and its answers are kept for the run alone
+  - Fail closed: `records/fetched/` and `records/reports/` must be real folders (the load refuses a symbolic link,
     `project_store.linked_folders`) before the first request and every receipt of a chosen candidate valid before the
     first download, else the run is refused; an existing file under the PDF's name with other content (or a symbolic
     link) refuses it too; the outcome of a location is one of `fetched`, `rejected` and `failed`, and only a network
@@ -103,8 +104,7 @@ from . import sources_openalex as openalex
 from . import sources_search as search
 from . import sources_typography as typography
 
-FOLDER = "fetched"  # `<project>/fetched/`: the PDFs and their receipts
-REPORT = Path("reports") / "fetch.md"
+REPORT = common.paths.REPORTS / "fetch.md"
 MAX_REDIRECTS = 5
 MAX_BYTES = 50 * 2**20  # 50 MiB
 TIMEOUT = 60.0  # seconds
@@ -121,6 +121,7 @@ _TOO_MANY = 429
 _SERVER_ERRORS = range(500, 600)
 _HELD = "another writer of the project runs"
 _LOOKUP = schema.Discovery(run="fetch", route="seed")  # a work of the project, looked up by the fetch
+_NO_ENV: Mapping[str, str] = MappingProxyType({})  # the default environment of `run_fetch`: no API key
 
 type Outcome = Literal["fetched", "rejected", "failed"]
 
@@ -169,7 +170,8 @@ class FetchReport:
     project: Path
     path: Path
     entries: tuple[Entry, ...]
-    without: Mapping[str, str]  # the key of each work without candidate, with the reason in German
+    without: Mapping[str, str]  # the key of each work without candidate, with the reason
+    env_file: Path | None = None  # the environment file the run was given, which the report's commands name
 
     def counts(self) -> dict[str, int]:
         """Return the chosen candidates, those with a verified PDF, those left to the owner, the retryable ones and the works without candidate."""
@@ -359,17 +361,17 @@ def _look_up(
     elif metadata.doi:
         path = f"/works/doi:{schema.normalize_doi(metadata.doi)}"
     else:
-        return "weder OpenAlex-Id noch DOI", ledger
+        return "neither OpenAlex id nor DOI", ledger
     try:
         data = client.get(openalex.HOST, path, {"select": search.SELECT})
     except http_source.SourceError as error:  # a failed request, also the refused redirect of a merged id: a rerun asks again
-        return f"Abfrage bei OpenAlex fehlgeschlagen: {error}", ledger
+        return f"OpenAlex lookup failed: {error}", ledger
     if data is None:
-        return "OpenAlex kennt das Werk nicht", ledger
+        return "OpenAlex does not know the work", ledger
     if (candidate := search.openalex_candidate(data, _LOOKUP)) is None:
-        return "OpenAlex-Antwort unbrauchbar (ohne W-Id oder Titel, oder mit ungültiger DOI)", ledger
+        return "OpenAlex answer unusable (no W id or title, or an invalid DOI)", ledger
     outcome, ledger = candidates.record(folder, ledger, candidate)
-    return ("DOI-Konflikt der Antwort im Kandidatenregister" if outcome == "conflict" else ledger.candidates[candidate.id]), ledger
+    return ("DOI of the answer conflicts with the candidate ledger" if outcome == "conflict" else ledger.candidates[candidate.id]), ledger
 
 
 def _check(data: bytes, title: str) -> str | None:
@@ -405,7 +407,7 @@ def _verified(folder: Path, receipt: schema.FetchReceipt | None) -> str | None:
     if receipt is None or receipt.pdf is None:
         return None
     last = next(attempt for attempt in reversed(receipt.attempts) if attempt.outcome == "fetched")
-    path = folder / FOLDER / receipt.pdf
+    path = folder / common.paths.FETCHED / receipt.pdf
     found = path.is_file() and not path.is_symlink() and path.stat().st_size == last.size and _sha256(path) == last.sha256
     return receipt.pdf if found else None
 
@@ -413,22 +415,22 @@ def _verified(folder: Path, receipt: schema.FetchReceipt | None) -> str | None:
 def _publish(folder: Path, candidate_id: str, data: bytes, digest: str) -> str:
     """Publish the PDF under its name and return the name; an existing file of that name and digest is kept."""
     name = schema.fetched_pdf_name(candidate_id, digest)
-    path = folder / FOLDER / name
+    path = folder / common.paths.FETCHED / name
     if path.is_symlink() or (path.exists() and (not path.is_file() or _sha256(path) != digest)):
         msg = f"{path} exists with other content; move it away to fetch candidate {candidate_id}"
         raise ValueError(msg)
     if not path.exists():
-        common.files.write_new_bytes(path, data, temporary=folder / common.locks.SLOT)
+        common.files.write_new_bytes(path, data, temporary=folder / common.paths.SLOT)
     return name
 
 
 def _output_folders(folder: Path) -> None:
-    """Create `fetched/` and `reports/` where missing, once neither is a file, and sync them up to the mount on every run.
+    """Create `records/fetched/` and `records/reports/` where missing, once neither is a file, and sync them up to the mount on every run.
 
     The load refused a symbolic link at either (`project_store.linked_folders`). The sync (`common.files.ensure_folders`)
     makes both entries durable before the first publication, also when an earlier run died between a `mkdir` and it.
     """
-    paths = (folder / FOLDER, folder / REPORT.parent)
+    paths = (folder / common.paths.FETCHED, folder / common.paths.REPORTS)
     for path in paths:
         if path.exists() and not path.is_dir():
             msg = f"{path} is no folder; fetch writes only into a real folder there: move it away"
@@ -436,9 +438,16 @@ def _output_folders(folder: Path) -> None:
     common.files.ensure_folders(*paths)
 
 
-def _receipt(folder: Path, candidate_id: str) -> schema.FetchReceipt | None:
-    """Return the validated receipt of a candidate, None without one."""
-    path = folder / FOLDER / f"{candidate_id}.yaml"
+def receipt(folder: Path, candidate_id: str) -> schema.FetchReceipt | None:
+    """Return the validated receipt of a candidate in the project folder, None without one (`import` shares this loader).
+
+    Raises
+    ------
+    ValueError
+        If the receipt does not parse or validate, or names another candidate than its file name.
+
+    """
+    path = folder / common.paths.FETCHED / f"{candidate_id}.yaml"
     if not path.exists():
         return None
     try:
@@ -475,52 +484,69 @@ def _fetch(folder: Path, candidate: schema.Candidate, receipt: schema.FetchRecei
             outcome = "rejected" if download.data is not None else download.outcome
             attempts.append(schema.FetchAttempt.model_validate({**found, "outcome": outcome, "reason": reason}))
         receipt = schema.FetchReceipt(candidate=candidate.id, attempts=attempts, pdf=pdf)
-        store.write_record(folder / FOLDER / f"{candidate.id}.yaml", receipt, temporary=folder / common.locks.SLOT)  # before the next location
+        store.write_record(
+            folder / common.paths.FETCHED / f"{candidate.id}.yaml", receipt, temporary=folder / common.paths.SLOT
+        )  # before the next location
         if attempts[-1].outcome == "fetched":
             break
     return Entry(candidate, receipt, _verified(folder, receipt))
 
 
-def _manual_line(project: Path, entry: Entry) -> str:
+def env_file_option(env_file: Path | None) -> tuple[str, ...]:
+    """Return the `--env-file <absolute path>` arguments of a generated command, none when its generating command got no file."""
+    return () if env_file is None else ("--env-file", str(env_file.absolute()))
+
+
+def _manual_line(project: Path, entry: Entry, env_file: Path | None) -> str:
     """Return the report line of a candidate without a fetched PDF: what to download where, and why it was not fetched."""
     candidate = entry.candidate
     landing = next((location.landing_url for location in candidate.locations if location.landing_url), None)
-    link = f"https://doi.org/{candidate.doi}" if candidate.doi else landing or "keine Adresse"
+    link = f"https://doi.org/{candidate.doi}" if candidate.doi else landing or "no address"
     latest = entry.latest()
-    reasons = "; ".join(f"{attempt.url}: {attempt.reason}" for attempt in latest) or "keine Open-Access-PDF-Adresse"
+    reasons = "; ".join(f"{attempt.url}: {attempt.reason}" for attempt in latest) or "no open-access PDF address"
     failed = any(attempt.outcome == "failed" for attempt in latest)
-    retry = f" (erneut versuchbar: `llm-literature-mapping fetch --project {shlex.quote(str(project))} {candidate.id}` wiederholen)" if failed else ""
-    year = candidate.year if candidate.year is not None else "ohne Jahr"
-    return f"- {candidate.id} «{candidate.title}» ({year}): {link}; Gründe: {reasons}{retry}; PDF nach `{project / 'inbox'}/` legen"
+    command = shlex.join(["llm-literature-mapping", "fetch", "--project", str(project), *env_file_option(env_file), candidate.id])
+    retry = f" (retryable: repeat `{command}`)" if failed else ""
+    year = candidate.year if candidate.year is not None else "no year"
+    return f"- {candidate.id} «{candidate.title}» ({year}): {link}; reasons: {reasons}{retry}; put the PDF in `{project / common.paths.INBOX}/`"
 
 
 def render_report(report: FetchReport) -> str:
-    """Return the German Markdown of the fetch report: counts, fetched files with the import command, manual lines, works without candidate."""
+    """Return the Markdown of the fetch report in English: counts, fetched files with the import command, manual lines, works without candidate."""
     names = {
-        "chosen": "gewählt",
-        "fetched": "PDF geladen",
-        "manual": "von Hand zu beschaffen",
-        "retryable": "davon erneut versuchbar",
-        "without_candidate": "Werke ohne Kandidat",
+        "chosen": "chosen",
+        "fetched": "PDF fetched",
+        "manual": "to obtain by hand",
+        "retryable": "of these retryable",
+        "without_candidate": "works without candidates",
     }
-    lines = ["# Abruf offener PDFs", "", "| Ergebnis | Kandidaten |", "| --- | ---: |"]
+    lines = ["# Fetch of open-access PDFs", "", "| Outcome | Candidates |", "| --- | ---: |"]
     lines += [f"| {names[name]} | {count} |" for name, count in report.counts().items()]
-    fetched = [report.project / FOLDER / entry.pdf for entry in report.entries if entry.pdf is not None]
-    lines += ["", "## Geladene PDFs", ""]
-    lines += [f"- {path.relative_to(report.project)}" for path in fetched] or ["Keine."]
+    fetched = [report.project / common.paths.FETCHED / entry.pdf for entry in report.entries if entry.pdf is not None]
+    lines += ["", "## Fetched PDFs", ""]
+    lines += [f"- {path.relative_to(report.project)}" for path in fetched] or ["None."]
     if fetched:
-        command = f"llm-literature-mapping import --project {shlex.quote(str(report.project))} --cache <cache> {shlex.join(map(str, fetched))}"
-        lines += ["", "Import (`<cache>`: der Cache-Ordner des Imports, ausserhalb des Projekts):", "", "```", command, "```"]
-    lines += ["", "## Von Hand zu beschaffen", ""]
-    lines += [_manual_line(report.project, entry) for entry in report.entries if entry.pdf is None] or ["Keine."]
+        head = shlex.join(["llm-literature-mapping", "import", "--project", str(report.project), *env_file_option(report.env_file)])
+        command = f"{head} --cache <cache> {shlex.join(map(str, fetched))}"
+        lines += ["", "Import (`<cache>`: the import's cache folder, outside the project):", "", "```", command, "```"]
+    lines += ["", "## To obtain by hand", ""]
+    lines += [_manual_line(report.project, entry, report.env_file) for entry in report.entries if entry.pdf is None] or ["None."]
     if report.without:
-        inbox = report.project / "inbox"
-        lines += ["", "## Werke ohne Kandidat", ""]
-        lines += [f"- {key}: kein Kandidat ({why}); PDF nach `{inbox}/` legen" for key, why in report.without.items()]
+        inbox = report.project / common.paths.INBOX
+        lines += ["", "## Works without candidates", ""]
+        lines += [f"- {key}: no candidate ({why}); put the PDF in `{inbox}/`" for key, why in report.without.items()]
     return "\n".join([*lines, ""])
 
 
-def run_fetch(folder: Path, downloader: Downloader, names: Sequence[str] = (), lookup: http_source.Transport = http_source.fetch) -> FetchReport:
+def run_fetch(  # noqa: PLR0913 - the project, the downloader, the names, the lookup transport and the key's environment and file
+    folder: Path,
+    downloader: Downloader,
+    names: Sequence[str] = (),
+    lookup: http_source.Transport = http_source.fetch,
+    *,
+    env: Mapping[str, str] = _NO_ENV,
+    env_file: Path | None = None,
+) -> FetchReport:
     """Fetch the PDFs of the named candidates and works (every work without PDF when none) and publish receipts and report (module Notes).
 
     Parameters
@@ -534,17 +560,23 @@ def run_fetch(folder: Path, downloader: Downloader, names: Sequence[str] = (), l
     lookup : http_source.Transport
         The request function of the OpenAlex lookups of works without candidate, through a client whose cache is a
         temporary folder of the run.
+    env : Mapping[str, str]
+        The environment (the caller's, overlaid by its environment file); its `OPENALEX_API_KEY`, when set, goes with
+        every lookup. Empty by default: no key.
+    env_file : Path | None
+        The environment file the caller read `env` from, which the report's import and retry commands then name
+        (`env_file_option`); None for none.
 
     Returns
     -------
     FetchReport
-        One entry per chosen candidate, the works without candidate and the path of `reports/fetch.md`.
+        One entry per chosen candidate, the works without candidate and the path of `records/reports/fetch.md`.
 
     Raises
     ------
     ValueError
-        If the project or its candidate ledger does not load, a name is none of the two (`targets`) or `fetched/` or
-        `reports/` is a symbolic link or no folder (all before any request), a receipt of a chosen candidate is invalid
+        If the project or its candidate ledger does not load, a name is none of the two (`targets`) or `records/fetched/` or
+        `records/reports/` is a symbolic link or no folder (all before any request), a receipt of a chosen candidate is invalid
         (before any download), or a file under a PDF's name holds other content.
     common.locks.LockError
         If the process's temporary folder, where downloaded bytes wait for PDFium, lies inside a project folder
@@ -558,7 +590,7 @@ def run_fetch(folder: Path, downloader: Downloader, names: Sequence[str] = (), l
         project, ledger = store.load_project(folder), candidates.load(folder)
         named = targets(project, ledger, names)
         _output_folders(folder)
-        client = http_source.JsonClient(Path(cache), transport=lookup)
+        client = http_source.JsonClient(Path(cache), api_key=env.get(http_source.KEY_VARIABLE) or None, transport=lookup)
         chosen: dict[str, schema.Candidate] = {}
         without: dict[str, str] = {}
         for name, held in named:
@@ -567,8 +599,8 @@ def run_fetch(folder: Path, downloader: Downloader, names: Sequence[str] = (), l
                 without[name] = found
             else:
                 chosen.setdefault(found.id, found)  # a candidate two names lead to is fetched once
-        receipts = {candidate_id: _receipt(folder, candidate_id) for candidate_id in chosen}
+        receipts = {candidate_id: receipt(folder, candidate_id) for candidate_id in chosen}
         entries = tuple(_fetch(folder, candidate, receipts[candidate.id], downloader) for candidate in chosen.values())
-        report = FetchReport(folder, folder / REPORT, entries, without)
-        common.files.replace_text(report.path, render_report(report), temporary=folder / common.locks.SLOT)
+        report = FetchReport(folder, folder / REPORT, entries, without, env_file)
+        common.files.replace_text(report.path, render_report(report), temporary=folder / common.paths.SLOT)
     return report

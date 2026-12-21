@@ -1,8 +1,8 @@
-"""D7 acceptance tests of the map layout on both literature projects (REFERENCE.md section 8 and D7).
+"""Acceptance tests of the map layout on the two anonymised example graphs (`docs/development.md`, Map layout).
 
 Responsibilities:
-  - Lay out the committed, anonymised graph fixtures of both projects (tests/fixtures/layout/project_a.json
-    and project_b.json: legacy node codes and coded clusters, no names) and check the D7 quality
+  - Lay out the committed, anonymised graph fixtures (tests/fixtures/layout/graph_large.json
+    and graph_small.json: legacy node codes and coded clusters, no names) and check the layout quality
     gates: no disc, label or label-on-disc overlap, no more crossings than the accepted prototype, no worse
     cluster separation and the target screen aspect
   - Check that two runs on the same graph give the same hash
@@ -47,8 +47,8 @@ class _Run:
 
 
 _REFERENCES = {
-    "project_a": _Reference(crossings=66922, silhouette=0.669),
-    "project_b": _Reference(crossings=11165, silhouette=0.680),
+    "graph_large": _Reference(crossings=66922, silhouette=0.669),
+    "graph_small": _Reference(crossings=11165, silhouette=0.680),
 }
 
 

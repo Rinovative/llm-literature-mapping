@@ -14,7 +14,7 @@ Design principles:
   - Exit status 0 when no PDF was refused, 1 when one was or the cache folder is missing
 
 This module does NOT:
-  - Require a placement: the Slurm job step that ICE requires is checked by `ice/recover_texts.py`
+  - Require a placement: that OCR runs in a Slurm job step on ICE is a site rule (`docs/ice.md`), not checked here
   - Create the cache folder, choose the PDFs, break a held lock or recover a PDF whose cache entry is usable (a
     repaired text layer, an OCR entry or a text layer with text that is not garbled, `evidence.text.usable_pages`)
     unless `--force` names it: a usable entry gives the outcome `has_text` and nothing runs, while a blank or garbled

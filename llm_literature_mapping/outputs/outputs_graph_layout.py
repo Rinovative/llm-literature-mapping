@@ -1,12 +1,13 @@
-"""Overview geometry of the literature-network page, computed at build time (REFERENCE.md section 8).
+"""Overview geometry of the literature-network page, computed at build time (`docs/development.md`).
 
 Responsibilities:
   - Turn the projection of a project into the layout input (`get_layout_graph`): disc radii by node kind, label boxes
     from fixed text metrics, the layout edges with their type weights and the clusters that hold nodes, the Unassigned
-    region under its layout key
+    region under its layout key, and the sub-themes of the works with their label and cluster
   - Run the existing two-stage layout and bundling and publish rounded node positions with their label lines and
-    boxes, the cluster regions with their keys, straight within-cluster paths and bundled cross-cluster routes
-    (`compute_overview`)
+    boxes, the cluster outlines with their keys and centres, the sub-theme outlines with their keys, clusters, caption
+    anchors and caption lines,
+    straight within-cluster paths and bundled cross-cluster routes (`compute_overview`)
   - Add one band per unordered cluster pair (its two cluster keys, its directed member pairs, its record counts by
     edge type and a trunk between the two region ports) and one caption per region, whose box keeps clear of every
     node, label, other caption and other region
@@ -42,11 +43,17 @@ Notes:
   with the metrics of its role; every other node's label is its name with the metrics of its kind. All roles share the
   line height and the halo, so the one label offset of the layout centres every first line on its node.
   Captions: the font size grows with the larger side of the map so that a caption stays readable at fit; slots lie
-  outside the region ellipse at fixed angles and distances, sorted by a preference for the side facing away from the
-  map centre and upwards, and the first clear slot wins. When none is clear, a fallback tries the same angles at every
-  whole step out to the first ring beyond all blocked boxes and regions, which is therefore always clear; it ranks a
-  slot whose centre is nearer to another region after the others instead of excluding it, and the caption stays in the
-  record of its own region.
+  outside the region outline at fixed outward directions, each from the outline's support point in that direction, and
+  at fixed distances, sorted by a preference for the side facing away from the map centre (the mean of the outline
+  centroids) and upwards, and the first clear slot wins; clear means clear of discs, labels, earlier captions and every
+  other outline (box against convex polygon, exact), and a preferred slot's centre lies nearer its own outline than any
+  other. When none is clear, a fallback tries the same directions at every whole step out to the first ring beyond all
+  blocked boxes and outlines, which is therefore always clear; it ranks a slot whose centre is nearer to another
+  outline after the others instead of excluding it, and the caption stays in the record of its own region.
+  Regions: every published region and sub-region is the finalized outline of the layout (the convex hull of its rounded
+  vertices, `layout_result`); a region's centre is the rounded centroid of its published outline, a sub-region's caption
+  anchor the layout's. A band's trunk joins the ports of the two published outlines, the ports the routes of its pair
+  take as their second and next-to-last control points.
 
 """
 
@@ -124,6 +131,10 @@ LABEL_METRICS: Mapping[str, TextMetrics] = {
 }
 
 
+# Only the line limits of a sub-region caption apply here: the page paints it at a fixed screen size inside its region.
+_SUBREGION_WRAP = TextMetrics(font_size=0.0, line_height=0.0, char_width=0.0, halo=0.0, max_chars=28, max_lines=2)
+
+
 @dataclass(frozen=True, slots=True)
 class NodeGeometry:
     """Centre, disc and hit radius of a node with its label lines, the role of each line and the label box (None without label text)."""
@@ -139,15 +150,29 @@ class NodeGeometry:
 
 @dataclass(frozen=True, slots=True)
 class Region:
-    """Ellipse of a cluster (key None: the Unassigned region) with its caption lines and box (None for an empty caption)."""
+    """Outline of a cluster (key None: the Unassigned region), its centre, caption lines and box (None for an empty caption).
+
+    The centre (x, y) is the outline's centroid, rounded; the page moves its camera there.
+    """
 
     cluster: str | None
     x: float
     y: float
-    rx: float
-    ry: float
+    outline: layout.bundling.Path
     lines: tuple[str, ...]
     box: Box | None
+
+
+@dataclass(frozen=True, slots=True)
+class Subregion:
+    """Outline of a sub-theme inside the outline of its cluster, with its key, label, caption anchor and caption lines."""
+
+    key: str
+    cluster: str | None
+    label: str
+    outline: layout.bundling.Path
+    anchor: tuple[float, float]
+    lines: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,9 +189,9 @@ class Band:
 class OverviewGeometry:
     """The published overview geometry.
 
-    `bounds` encloses the hit discs, label boxes, region ellipses and caption boxes (None for an empty projection);
+    `bounds` encloses the hit discs, label boxes, region outlines and caption boxes (None for an empty projection);
     `regions` holds one region per cluster that holds nodes and `bands` one band per unordered cluster pair, both in
-    canonical cluster order (module design principles).
+    canonical cluster order (module design principles); `subregions` one region per sub-theme with nodes, by key.
     """
 
     label_metrics: Mapping[str, TextMetrics]
@@ -176,6 +201,7 @@ class OverviewGeometry:
     regions: tuple[Region, ...]
     paths: Mapping[str, layout.bundling.Path]
     bands: tuple[Band, ...]
+    subregions: tuple[Subregion, ...] = ()
 
     @property
     def sha256(self) -> str:
@@ -259,50 +285,47 @@ def _overlaps(boxes: np.ndarray, others: np.ndarray) -> np.ndarray:
     return ((a[..., 0] < b[..., 2]) & (b[..., 0] < a[..., 2]) & (a[..., 1] < b[..., 3]) & (b[..., 1] < a[..., 3])).any(1)
 
 
-def _ellipse_distance(boxes: np.ndarray, ellipses: np.ndarray) -> np.ndarray:
-    """Normalised distance (C x K) from every ellipse centre to the nearest point of every box; < 1 means they meet.
-
-    Scaling both axes by the semi-axes keeps a box axis-aligned, so clamping the centre into the box is exact.
-    """
-    cx, cy, rx, ry = (ellipses[None, :, k] for k in range(4))
-    nearest_x = np.clip(cx, boxes[:, None, 0], boxes[:, None, 2])
-    nearest_y = np.clip(cy, boxes[:, None, 1], boxes[:, None, 3])
-    return np.hypot((nearest_x - cx) / rx, (nearest_y - cy) / ry)
+def _extent(outline: np.ndarray) -> np.ndarray:
+    """Bounding box (x0, y0, x1, y1) of a polygon (p x 2)."""
+    return np.concatenate([outline.min(0), outline.max(0)])
 
 
-def _caption(index: int, ellipses: np.ndarray, size: tuple[float, float], gap: float, blocked: np.ndarray) -> np.ndarray | None:
+def _caption(index: int, outlines: list[np.ndarray], size: tuple[float, float], gap: float, blocked: np.ndarray) -> np.ndarray | None:
     """Box of the first clear caption slot of region `index` (module notes); None only if even the last ring is not.
 
-    A slot is clear when its box, grown by the gap, meets no blocked box and no other region. A preferred slot must
-    also have its centre nearer (in normalised ellipse distance) to its own region than to any other; a fallback slot
-    whose centre is not is only ranked after those whose centre is.
+    A slot is clear when its box, grown by the gap, meets no blocked box and no other region's outline. A preferred
+    slot must also have its centre nearer to its own outline than to any other; a fallback slot whose centre is not is
+    only ranked after those whose centre is.
     """
     width, height = size
-    cx, cy, rx, ry = ellipses[index]
-    away = ellipses[index, :2] - ellipses[:, :2].mean(0)
-    out = math.atan2(away[1], away[0]) if len(ellipses) > 1 and math.hypot(*away) > 1 else -math.pi / 2
+    own, others = outlines[index], [item for k, item in enumerate(outlines) if k != index]
+    centroids = np.array([layout.outline.get_centroid(item) for item in outlines])
+    away = centroids[index] - centroids.mean(0)
+    out = math.atan2(away[1], away[0]) if len(outlines) > 1 and math.hypot(*away) > 1 else -math.pi / 2
     angle = (np.arange(CAPTION_ANGLES) * (2 * math.pi / CAPTION_ANGLES))[:, None]
-    nx, ny = np.cos(angle) / rx, np.sin(angle) / ry
-    norm = np.hypot(nx, ny)
-    nx, ny = nx / norm, ny / norm
+    nx, ny = np.cos(angle), np.sin(angle)  # outward directions, each from the outline's support point in it
+    support = np.array([layout.outline.get_support(own, np.array([x, y])) for x, y in zip(nx[:, 0], ny[:, 0], strict=True)])
 
     def turn(target: float) -> np.ndarray:
         return np.abs(np.arctan2(np.sin(angle - target), np.cos(angle - target)))
 
-    grow, others = np.array([-gap, -gap, gap, gap]), np.delete(ellipses, index, 0)
-    extent = np.vstack([blocked, np.hstack([ellipses[:, :2] - ellipses[:, 2:], ellipses[:, :2] + ellipses[:, 2:]])])
-    # Along its outward normal, every slot box of ring `last` (grown by the gap) starts farther from its boundary point
-    # than the diagonal of the extent of all blocked boxes and regions, so it meets none of them: the fallback ends there.
+    def distances(boxes: np.ndarray, items: list[np.ndarray]) -> np.ndarray:
+        return np.stack([layout.outline.get_distances(boxes, item) for item in items], 1) if items else np.zeros((len(boxes), 0))
+
+    grow = np.array([-gap, -gap, gap, gap])
+    extent = np.vstack([blocked, *(_extent(item) for item in outlines)])
+    # Along its outward direction, every slot box of ring `last` (grown by the gap) starts farther from its support point
+    # than the diagonal of the extent of all blocked boxes and outlines, so it meets none of them: the fallback ends there.
     last = int((math.hypot(*(extent[:, 2:].max(0) - extent[:, :2].min(0))) + gap) // (height + gap)) + 1
     for steps, fallback in ((np.array(CAPTION_STEPS), False), (np.arange(last + 1), True)):
         reach = np.abs(nx) * width / 2 + np.abs(ny) * height / 2 + gap + steps[None, :] * (height + gap)
-        mx, my = (cx + rx * np.cos(angle) + nx * reach).ravel(), (cy + ry * np.sin(angle) + ny * reach).ravel()
+        mx, my = (support[:, :1] + nx * reach).ravel(), (support[:, 1:] + ny * reach).ravel()
         preference = (CAPTION_UP * turn(-math.pi / 2) + CAPTION_OUT * turn(out) + CAPTION_STEP_COST * steps[None, :]).ravel()
         boxes = np.stack([mx - width / 2, my - height / 2, mx + width / 2, my + height / 2], 1)
-        clash = _overlaps(boxes + grow, blocked) | (_ellipse_distance(boxes + grow, others) < 1).any(1)
+        clash = _overlaps(boxes + grow, blocked) | (distances(boxes + grow, others) == 0.0).any(1)
         centres = np.stack([mx, my, mx, my], 1)
-        own = _ellipse_distance(centres, ellipses[index : index + 1])[:, 0]
-        foreign = (_ellipse_distance(centres, others) < own[:, None]).any(1)
+        near = layout.outline.get_distances(centres, own)
+        foreign = (distances(centres, others) < near[:, None]).any(1)
         if not fallback:
             clash |= foreign
         order = np.lexsort((np.arange(len(preference)), preference, foreign))
@@ -326,11 +349,11 @@ def _bands(graph: layout.graph.LayoutGraph, regions: Mapping[str, layout.result.
             key = (min(a, b), max(a, b))
             pairs[key].add(f"{edge.source}{SEPARATOR}{edge.target}")
             types[key][edge.type] += 1
-    ellipse = {key: np.array([region.x, region.y, region.rx, region.ry]) for key, region in regions.items()}
+    outlines = {key: np.array(region.outline, dtype=np.float64) for key, region in regions.items()}
     round_ = layout.bundling.round_coordinate
     bands: list[Band] = []
     for a, b in sorted(pairs):
-        trunk = [layout.bundling.get_port(ellipse[a], ellipse[b]), layout.bundling.get_port(ellipse[b], ellipse[a])]
+        trunk = [layout.bundling.get_port(outlines[a], outlines[b]), layout.bundling.get_port(outlines[b], outlines[a])]
         path = tuple((round_(x), round_(y)) for x, y in trunk)
         bands.append(Band((published[a], published[b]), path, tuple(sorted(pairs[a, b])), dict(sorted(types[a, b].items()))))
     return tuple(bands)
@@ -373,23 +396,28 @@ def get_layout_graph(graph: graph_data.GraphData) -> layout.graph.LayoutGraph:
         return unassigned if key is None else key
 
     labels = {layout_key(cluster.key): cluster.label for cluster in graph.clusters}
-    nodes = []
+    nodes, subthemes = [], {}
     for node in graph.nodes:
         radius, hit_radius = NODE_RADII[node.kind]
         lines, roles = _label(node)
         width, height = _size(lines, tuple(LABEL_METRICS[role] for role in roles))
         sizes = {"radius": radius, "hit_radius": hit_radius, "label_width": width, "label_height": height}
         nodes.append({"id": node.id, "cluster": layout_key(node.cluster), "hierarchy": node.hierarchy} | sizes)
+        if node.subtheme_key is not None:
+            nodes[-1]["subtheme"] = node.subtheme_key
+            subthemes[node.subtheme_key] = {"label": node.subtheme or "", "cluster": layout_key(node.cluster)}
+        if node.also_subtheme_key is not None:
+            nodes[-1]["also_subtheme"] = node.also_subtheme_key
+            subthemes[node.also_subtheme_key] = {"label": node.also_subtheme or "", "cluster": layout_key(node.cluster)}
     used = sorted({layout_key(node.cluster) for node in graph.nodes} & set(labels))
-    return layout.graph.parse_graph(
-        {
-            "clusters": {key: {"label": labels[key]} for key in used},
-            "edge_type_weights": dict(graph.edge_type_weights),
-            "label_offset": {"dx": LABEL_GAP, "dy": -(LABEL_HALO + LABEL_LINE / 2)},
-            "nodes": nodes,
-            "edges": [{"source": edge.source, "target": edge.target, "type": edge.type} for edge in graph.edges],
-        }
-    )
+    document: dict[str, Any] = {
+        "clusters": {key: {"label": labels[key]} for key in used},
+        "edge_type_weights": dict(graph.edge_type_weights),
+        "label_offset": {"dx": LABEL_GAP, "dy": -(LABEL_HALO + LABEL_LINE / 2)},
+        "nodes": nodes,
+        "edges": [{"source": edge.source, "target": edge.target, "type": edge.type} for edge in graph.edges],
+    }
+    return layout.graph.parse_graph(document | ({"subthemes": subthemes} if subthemes else {}))
 
 
 def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
@@ -428,25 +456,27 @@ def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
     positions = np.array([mapped.positions[node.id] for node in lgraph.nodes], dtype=np.float64)
     hit = np.array([node.hit_radius for node in lgraph.nodes], dtype=np.float64)[:, None]
     labels = layout.graph.get_label_boxes(lgraph, positions)
-    ellipses = np.array([[region.x, region.y, region.rx, region.ry] for region in mapped.regions.values()], dtype=np.float64)
+    outlines = [np.array(region.outline, dtype=np.float64) for region in mapped.regions.values()]
     blocked = np.vstack([np.hstack([positions - hit, positions + hit]), labels])
-    extent = np.vstack([blocked, np.hstack([ellipses[:, :2] - ellipses[:, 2:], ellipses[:, :2] + ellipses[:, 2:]])])
+    extent = np.vstack([blocked, *(_extent(item) for item in outlines)])
     lo, hi = extent[:, :2].min(0), extent[:, 2:].max(0)
     metrics = _caption_metrics(float((hi - lo).max()))
     published = {key: None if key == unassigned else key for key in mapped.regions}  # the Unassigned region back to None
     regions: list[Region] = []
-    for index, key in enumerate(mapped.regions):  # sorted layout keys: the canonical order and the row order of the ellipses
+    round_ = layout.bundling.round_coordinate
+    for index, key in enumerate(mapped.regions):  # sorted layout keys: the canonical order and the order of the outlines
         region, lines = mapped.regions[key], _wrap(lgraph.clusters[key], metrics=metrics)
         box = None
         if lines:
-            found = _caption(index, ellipses, _size(lines, (metrics,) * len(lines)), CAPTION_GAP * metrics.font_size, blocked)
+            found = _caption(index, outlines, _size(lines, (metrics,) * len(lines)), CAPTION_GAP * metrics.font_size, blocked)
             if found is None:
                 msg = f"no caption slot of region {published[key]!r} is clear of nodes, labels, captions and other regions"
                 raise RuntimeError(msg)
             blocked = np.vstack([blocked, found])
             extent = np.vstack([extent, found])
             box = _outward(found)
-        regions.append(Region(published[key], region.x, region.y, region.rx, region.ry, lines, box))
+        x, y = layout.outline.get_centroid(outlines[index])
+        regions.append(Region(published[key], round_(x), round_(y), region.outline, lines, box))
     texts = {node.id: _label(node) for node in graph.nodes}
     nodes = {
         node.id: NodeGeometry(
@@ -455,7 +485,12 @@ def compute_overview(graph: graph_data.GraphData) -> OverviewGeometry:
         for node, label in zip(lgraph.nodes, labels, strict=True)
     }
     bounds = _outward(np.concatenate([extent[:, :2].min(0), extent[:, 2:].max(0)]))
-    return OverviewGeometry(LABEL_METRICS, metrics, bounds, nodes, tuple(regions), dict(mapped.paths), _bands(lgraph, mapped.regions, published))
+    subregions = tuple(
+        Subregion(key, published[item.cluster], item.label, item.outline, item.anchor, _wrap(item.label, metrics=_SUBREGION_WRAP))
+        for key, item in mapped.subregions.items()
+    )
+    bands = _bands(lgraph, mapped.regions, published)
+    return OverviewGeometry(LABEL_METRICS, metrics, bounds, nodes, tuple(regions), dict(mapped.paths), bands, subregions)
 
 
 def to_json(geometry: OverviewGeometry) -> str:

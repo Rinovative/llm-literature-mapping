@@ -4,22 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-literature-mapping"
-version = "0.1.0"
+version = "0.1.1"
 description = "Agent-operated literature mapping: one evidence-checked dataset per literature project, rendered as graph, inventory and slide overview."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE.md"]
 authors = [{ name = "Rino M. Albertin" }]
+# `uv tool install` resolves these ranges, not uv.lock: each lower bound is the version a release was tested with and
+# each upper bound the next major version, so an untested major release never reaches an installed command.
 dependencies = [
-  "numpy",
-  "onnxruntime",  # the CPU inference runtime of rapidocr
-  "openpyxl",
-  "pillow",  # page images of the agent route (pypdfium2 renders to PIL)
-  "pydantic",
-  "pypdfium2",
-  "python-pptx",
-  "pyyaml",
-  "rapidfuzz",
-  "rapidocr",  # text recovery of PDF pages without a text layer; ships its models
+  "numpy>=2.5.5,<3",
+  "onnxruntime>=1.32.0,<2",  # the CPU inference runtime of rapidocr
+  "openpyxl>=3.1.5,<4",
+  "pillow>=13.0.0,<14",  # page images of the agent route (pypdfium2 renders to PIL)
+  "pydantic>=2.14.4,<3",
+  "pypdfium2>=5.15.2,<6",
+  "python-pptx>=1.0.2,<2",
+  "pyyaml>=6.0.5,<7",
+  "rapidfuzz>=4.0.1,<5",
+  "rapidocr>=3.10.1,<4",  # text recovery of PDF pages without a text layer; ships its models
 ]
 
 [project.scripts]
@@ -29,7 +33,7 @@ llm-literature-mapping = "llm_literature_mapping.cli:main"
 dev = [
   "basedpyright",
   "mypy",
-  "playwright==1.49.1",  # matches the Chromium build the legacy-page browser checks were validated with
+  "playwright==1.49.1",  # matches the Chromium build the page's browser tests were validated with
   "pytest",
   "pytest-xdist",
   "ruff==0.15.11",

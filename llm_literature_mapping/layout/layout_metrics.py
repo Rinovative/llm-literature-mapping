@@ -1,9 +1,10 @@
-"""Quality metrics of a map layout, measured on its rounded positions (REFERENCE.md D7).
+"""Quality metrics of a map layout, measured on its rounded positions.
 
 Responsibilities:
   - Count disc overlaps, label-box overlaps and labels covering another node's disc
   - Count edge crossings on the straight centre-to-centre segments of the drawn pairs
   - Report the edge-length spread, the cluster separation (mean silhouette) and the aspect of the bounding box
+  - Report the share of sub-theme members lying inside the outline of a sub-theme of their cluster they do not name
 
 Design principles:
   - Metrics are a pure function of the graph and the published layout; floats are rounded to three decimals
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import layout_graph as inputs
+from . import layout_outline as outline
 from . import layout_result as result
 
 CHUNK = 256  # segments compared with all others per crossing pass (bounds the pairwise arrays)
@@ -48,6 +50,9 @@ class LayoutMetrics:
         Mean silhouette of the node positions by cluster; 0.0 for a single cluster.
     aspect : float
         Width over height of the bounding box of discs and labels.
+    subtheme_intrusion : float
+        Share of the sub-theme members whose position lies inside (or on) the outline of a sub-theme of the same cluster
+        that they name neither as sub-theme nor as second sub-theme; 0.0 without sub-themes.
 
     """
 
@@ -59,6 +64,7 @@ class LayoutMetrics:
     edge_length_cv: float
     silhouette: float
     aspect: float
+    subtheme_intrusion: float
 
 
 def _orient(p: inputs.FloatArray, q: inputs.FloatArray, r: inputs.FloatArray) -> inputs.FloatArray:
@@ -127,6 +133,25 @@ def _edge_length_statistics(positions: inputs.FloatArray, pairs: inputs.IntArray
     return mean, float(length.std() / mean)
 
 
+def _subtheme_intrusion(graph: inputs.LayoutGraph, layout: result.MapLayout) -> float:
+    """Share of the sub-theme members inside the outline of a sub-theme of their cluster they do not name (0.0 without members)."""
+    members = [node for node in graph.nodes if node.subtheme is not None]
+    if not members:
+        return 0.0
+    outlines = {key: np.array(region.outline, dtype=np.float64) for key, region in layout.subregions.items()}
+
+    def intrudes(node: inputs.LayoutNode) -> bool:
+        point = np.array([layout.positions[node.id] * 2], dtype=np.float64)  # the position as a rect of zero size
+        return any(
+            key not in (node.subtheme, node.also_subtheme)
+            and region.cluster == node.cluster
+            and outline.get_distances(point, outlines[key])[0] == 0.0
+            for key, region in layout.subregions.items()
+        )
+
+    return sum(map(intrudes, members)) / len(members)
+
+
 def measure_layout(graph: inputs.LayoutGraph, layout: result.MapLayout) -> LayoutMetrics:
     """Measure the quality of a layout on its rounded positions.
 
@@ -164,4 +189,5 @@ def measure_layout(graph: inputs.LayoutGraph, layout: result.MapLayout) -> Layou
         edge_length_cv=round(length_cv, METRIC_DECIMALS),
         silhouette=round(_silhouette(positions, inputs.get_cluster_indices(graph)), METRIC_DECIMALS),
         aspect=round(float((x1 - x0) / (y1 - y0)), METRIC_DECIMALS),
+        subtheme_intrusion=round(_subtheme_intrusion(graph, layout), METRIC_DECIMALS),
     )

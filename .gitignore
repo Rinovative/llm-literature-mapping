@@ -9,9 +9,9 @@
 # ================================
 # Never versioned: literature PDFs, built outputs, secrets
 # ================================
-# PDFs, built xlsx/pptx/html outputs and API keys live outside the checkout
-# (../storage, ../runtime); CI refuses PDF, xlsx, pptx, env and secrets/ paths
-# anywhere in the Git history. All patterns are case-insensitive, like the CI check.
+# PDFs, built xlsx/pptx/html outputs and API keys live outside the checkout;
+# CI refuses PDF, xlsx, pptx, env, secrets/ and .secrets/ paths anywhere in the
+# Git history. All patterns are case-insensitive, like the CI check.
 *.[pP][dD][fF]
 *.[xX][lL][sS][xX]
 *.[pP][pP][tT][xX]
@@ -19,6 +19,7 @@
 .[eE][nN][vV].*
 *.[eE][nN][vV]
 [sS][eE][cC][rR][eE][tT][sS]/
+.[sS][eE][cC][rR][eE][tT][sS]/
 
 # ================================
 # Sibling data and runtime folders

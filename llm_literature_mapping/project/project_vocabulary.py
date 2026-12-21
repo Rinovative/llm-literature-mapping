@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Read a vocabulary file (`VocabularyFile`: the approved `areas` and `methods`, each entry a name and when to choose
-    it) and install it as the project's `taxonomy/areas.yaml` and `taxonomy/methods.yaml` (`install`)
+    it) and install it as the project's `records/taxonomy/areas.yaml` and `records/taxonomy/methods.yaml` (`install`)
   - Merge it with the installed entries (`merged`): the approved ones current in their order, then every installed one
     the approved list no longer names, kept as retired, so the value a work stores stays valid
 
@@ -19,7 +19,7 @@ This module does NOT:
   - Judge or rewrite stored classification values, or decide the approved lists (the owner does)
 
 Notes:
-  Each file is replaced atomically through the project's slot (`common.locks.SLOT`), which a hard kill can leave and
+  Each file is replaced atomically through the project's slot (`common.paths.SLOT`), which a hard kill can leave and
   which the next holder of the project lock removes before it loads the project, so a rerun completes.
 
 """
@@ -101,7 +101,7 @@ def install(folder: Path, vocabulary: Path) -> Installed:
         taxonomy = replace(loaded.taxonomy, areas=tuple(lists["areas"]), methods=tuple(lists["methods"]))
         store.validate_records(loaded.settings, taxonomy, loaded.works, loaded.resources)
         for name, entries in lists.items():
-            store.write_record(folder / "taxonomy" / f"{name}.yaml", entries, temporary=folder / common.locks.SLOT)
+            store.write_record(folder / common.paths.TAXONOMY / f"{name}.yaml", entries, temporary=folder / common.paths.SLOT)
         store.load_project(folder)
     return Installed(
         current={name: [entry.name for entry in entries if not entry.retired] for name, entries in lists.items()},

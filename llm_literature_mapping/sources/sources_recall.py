@@ -1,11 +1,11 @@
-"""Recall of a search project against the works of a reference project, the D1 recall test (REFERENCE.md section 9).
+"""Recall of a search project against the works of a reference project, the scoring of the author's internal recall test.
 
 Responsibilities:
   - Export the reference of a project (`export_reference`): per work its key, tier, normalised DOI, OpenAlex id, title
     and year, sorted by key, with the project's name and its core tiers; a work without a tier of `project.yaml` refuses
     the export with one error that lists every such work
   - Score a search project against a reference (`score`): count the reference works found per tier and pooled over the
-    core tiers, the pass rule of D1, and every miss with its cause and the project's candidates of the same title
+    core tiers, the pass rule, and every miss with its cause and the project's candidates of the same title
   - Render the German report of a score (`render_markdown`) and its verdict line (`verdict`)
 
 Design principles:
@@ -22,12 +22,15 @@ This module does NOT:
   - Run or isolate the search, query an API for coverage, or write files (scripts/recall_test.py writes them)
 
 Notes:
+  The recall test measures how much of a known reference set a search finds; it is an internal tool of the author, not
+  needed to use the tool (`docs/development.md`).
   Counts (`TierRecall`):
     `total` works, `identified` those with an OpenAlex id, `found` those a candidate or a work of the search project
     matches.
   Pass rule:
     `required` is the smallest integer at least 9/10 of the core total (exact fraction, 162 for 179); the search passes
-    when the core works found reach it. The isolated search project (REFERENCE.md section 9) holds the search to score only.
+    when the core works found reach it. The isolated search project (`scripts/recall_test.py`, Notes) holds the search to
+    score only.
 
 """
 
@@ -46,7 +49,7 @@ from llm_literature_mapping.project import project_store as store
 
 from . import sources_typography as typography
 
-REQUIRED_SHARE = Fraction(9, 10)  # D1: the share of the core works a search must find
+REQUIRED_SHARE = Fraction(9, 10)  # the share of the core works a search must find
 _HELD = "a search or another writer of the project runs"
 
 
@@ -106,7 +109,7 @@ class Miss(_Record):
 
 
 class Recall(_Record):
-    """The recall of a search project against a reference, per tier and pooled over the core tiers, with the D1 verdict."""
+    """The recall of a search project against a reference, per tier and pooled over the core tiers, with the verdict."""
 
     reference_project: str
     tiers: dict[str, TierRecall]
@@ -148,7 +151,7 @@ def export_reference(folder: Path) -> Reference:
         doi = None if metadata.doi is None else schema.normalize_doi(metadata.doi) or None
         works.append(ReferenceWork(key=key, tier=tier, doi=doi, openalex_id=metadata.openalex_id, title=metadata.title, year=metadata.year))
     if unknown:
-        raise ValueError("\n".join([f"reference {folder}: works without a tier of project.yaml {tiers}:", *unknown]))
+        raise ValueError("\n".join([f"reference {folder}: works without a tier of {common.paths.PROJECT_FILE} {tiers}:", *unknown]))
     core = [tier.key for tier in project.settings.tiers if tier.core]
     return Reference(name=project.settings.name, core_tiers=core, works=sorted(works, key=lambda work: work.key))
 

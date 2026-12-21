@@ -3,9 +3,9 @@
 Responsibilities:
   - Add the arguments of `import` and its handler to the parser `cli_main` gives
   - Read the OpenAlex API key from the environment, or from `--env-file` lines `NAME=value`, and warn in one line without it
-  - Run the import of the given PDF files and folders (by default the project's `inbox/` and `fetched/`) and print the
+  - Run the import of the given PDF files and folders (by default the project's `inbox/` and `records/fetched/`) and print the
     counts per outcome and the report path; the report lists each PDF left where it is with its reason and the
-    commands of a pending text recovery
+    commands of a pending text recovery, whose import names the same `--env-file`
 
 Design principles:
   - Thin orchestration: the identification, the decisions, the records, the filed PDFs and the report live in
@@ -22,7 +22,7 @@ Notes:
   Usage (on ICE on the login node: the identification calls the scholarly APIs):
     llm-literature-mapping import --project P --cache C [--env-file F] [PATH ...]
   A `no_text` PDF first needs the text recovery the report names (`llm-literature-mapping recover-texts`, on ICE
-  `ice/recover_texts.py` in a Slurm job step); a new import then takes it.
+  in a Slurm job step); a new import then takes it.
 
 """
 
@@ -40,7 +40,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cache", type=Path, required=True, help="existing cache folder outside every project folder")
     parser.add_argument("--env-file", type=Path, help="file with NAME=value lines, for example OPENALEX_API_KEY")
     parser.add_argument(
-        "paths", type=Path, nargs="*", metavar="PATH", help="PDF file or folder (read recursively); none takes the project's inbox/ and fetched/"
+        "paths", type=Path, nargs="*", metavar="PATH", help="PDF file or folder (read recursively); none takes inbox/ and records/fetched/"
     )
     parser.set_defaults(handler=run)
 
@@ -51,7 +51,7 @@ def run(args: argparse.Namespace) -> int:
         env = dict(os.environ) | (sources.http.read_env_file(args.env_file) if args.env_file else {})
         if not env.get(sources.http.KEY_VARIABLE):
             print(f"warning: {sources.http.KEY_VARIABLE} is not set; the shared OpenAlex quota without a key is small", file=sys.stderr)
-        report = sources.importer.import_pdfs(args.project, args.paths, args.cache, env=env)
+        report = sources.importer.import_pdfs(args.project, args.paths, args.cache, env=env, env_file=args.env_file)
     except (ValueError, OSError, RuntimeError) as error:  # a held lock is a RuntimeError
         print(f"import failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

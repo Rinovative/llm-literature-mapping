@@ -10,7 +10,7 @@ Design principles:
   - The next id is one more than the largest taken number of the list's prefix, so allocation is deterministic; only ids
     of the schema's form (at most nine digits) count, so a longer selector of a check or audit path is no id
   - An implementation id carries its work's key (`<work key>-i<n>`), so the ids of different works never collide; the
-    legacy ids of migrated implementations are of another form and are not counted
+    `legacy_id` of an implementation of an earlier project is of another form and is not counted
 
 This module does NOT:
   - Validate ids or their uniqueness (`project_schema` refuses a repeated id) or renumber existing items

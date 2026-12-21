@@ -45,7 +45,7 @@ from llm_literature_mapping.sources import sources_http as http
 from llm_literature_mapping.sources import sources_search as search
 
 HOST = "api.openalex.org"
-TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "physics", "keywords")
+TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 SETTINGS: dict[str, Any] = {
     "schema_version": 2,
     "name": "demo",
@@ -123,14 +123,16 @@ def parents_url(ids: Sequence[int]) -> str:
 
 def make_project(folder: Path, bounds: dict[str, Any], *, allowed: bool = True) -> Path:
     for name in ("taxonomy", "works", "resources"):
-        (folder / name).mkdir(parents=True)
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS | {"search_allowed": allowed, "search": bounds}))
+        (folder / "records" / name).mkdir(parents=True)
+    store.write_record(
+        folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS | {"search_allowed": allowed, "search": bounds})
+    )
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for key, openalex_id, doi in ((KNOWN, "W11", "10.1000/known"), (OTHER, "W12", "10.1000/other"), ("2019_No_Id", None, None)):
         metadata = {"title": key, "citation_label": key, "doi": doi, "openalex_id": openalex_id}
         record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": True}, "display": {"title": key}}
-        store.write_record(folder / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+        store.write_record(folder / "records" / "works" / f"{key}.yaml", schema.Work.model_validate(record))
     return folder
 
 
@@ -140,11 +142,11 @@ def client(cache: Path, api: Api) -> http.JsonClient:
 
 
 def report(project: Path, run: str) -> str:
-    return (project / "reports" / f"search-{run}.md").read_text(encoding="utf-8")
+    return (project / "records" / "reports" / f"search-{run}.md").read_text(encoding="utf-8")
 
 
 def ledger_files(project: Path) -> dict[str, bytes]:
-    return {path.name: path.read_bytes() for path in (project / "candidates").glob("*.yaml")}
+    return {path.name: path.read_bytes() for path in (project / "records" / "candidates").glob("*.yaml")}
 
 
 @pytest.fixture(autouse=True)
@@ -159,7 +161,7 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 W2 = work(
     2,
     doi="https://doi.org/10.1/ABC",
-    display_name="A  <jats:italic>neural</jats:italic> operator",
+    display_name="A  <jats:italic>diffusion</jats:italic> model",
     authorships=[{"author": {"display_name": "Ada  Lovelace"}}, {"author": {}}],
     abstract_inverted_index={"mass": [2], "We": [0], "conserve": [1]},
     best_oa_location=LOCATION_B,
@@ -190,18 +192,18 @@ def test_a_query_run_pages_queries_and_records_hits_with_route_query_and_rank(tm
     ways = {key: [(d.route, d.query, d.rank, d.parent) for d in candidate.discoveries] for key, candidate in ledger.candidates.items()}
     assert ways["W4"] == [("query", "alpha", 3, None)]
     assert ways["W3"] == [("query", "alpha", 2, None), ("query", "beta", 2, None)]  # the second query's way, not a second hit
-    assert (ways["W6"], result.hits[1].how) == ([("query", "beta", 1, None)], ("Suche «alpha», Rang 2", "Suche «beta», Rang 2"))
+    assert (ways["W6"], result.hits[1].how) == ([("query", "beta", 1, None)], ("query «alpha», rank 2", "query «beta», rank 2"))
     w2 = ledger.candidates["W2"]
-    assert (w2.doi, w2.title, w2.authors, w2.abstract) == ("10.1/abc", "A neural operator", ["Ada Lovelace"], "We conserve mass")
+    assert (w2.doi, w2.title, w2.authors, w2.abstract) == ("10.1/abc", "A diffusion model", ["Ada Lovelace"], "We conserve mass")
     assert [location.pdf_url for location in w2.locations] == ["https://example.org/b.pdf", None]
     assert [ledger.candidates[key].abstract for key in ("W3", "W4")] == [None, None]  # a gap, no position at all
     text = report(project, "s1")
-    assert result.path == project / "reports" / "search-s1.md"
-    assert "| neue Kandidaten | 4 |" in text
-    assert "- W2 «A neural operator» (2020): Suche «alpha», Rang 1" in text
-    assert "- W3 «Work 3» (2020): Suche «alpha», Rang 2; Suche «beta», Rang 2" in text
-    assert "weitere Seiten" in text
-    assert not (project / "candidates" / "runs").exists()
+    assert result.path == project / "records" / "reports" / "search-s1.md"
+    assert "| new candidates | 4 |" in text
+    assert "- W2 «A diffusion model» (2020): query «alpha», rank 1" in text
+    assert "- W3 «Work 3» (2020): query «alpha», rank 2; query «beta», rank 2" in text
+    assert "further pages" in text
+    assert not (project / "records" / "candidates" / "runs").exists()
 
 
 def test_a_rerun_replays_the_cache_and_another_run_id_finds_the_same_candidates_as_seen(tmp_path: Path) -> None:
@@ -213,7 +215,7 @@ def test_a_rerun_replays_the_cache_and_another_run_id_finds_the_same_candidates_
     assert (offline.calls, ledger_files(project), again.counts()) == ([], files, first.counts())  # still new: its first discovery is this run's
     second = search.run_queries(project, "s2", ["alpha", "beta"], client(tmp_path / "cache" / "s2", Api(query_answers())))
     assert second.counts() == {"seen": 4, "unusable": 1}
-    assert "Keine." in report(project, "s2").split("## Neue Kandidaten")[1].split("## Schon bekannt")[0]
+    assert "None." in report(project, "s2").split("## New candidates")[1].split("## Already known")[0]
     assert [d.run for d in candidates.load(project).candidates["W6"].discoveries] == ["s1", "s2"]
 
 
@@ -232,12 +234,12 @@ def test_a_held_an_excluded_and_a_conflicting_hit_are_reported_and_the_first_two
     ledger = candidates.load(project)
     assert sorted(ledger.candidates) == ["W11", "W20", "W21", "W22"]  # W23 holds W21's DOI and stays out
     assert [d.run for d in ledger.candidates["W20"].discoveries] == ["s0", "s1"]
-    assert [hit.how for hit in result.hits if hit.candidate.id == "W21"] == [("Suche «alpha», Rang 4", "Suche «beta», Rang 2")]
+    assert [hit.how for hit in result.hits if hit.candidate.id == "W21"] == [("query «alpha», rank 4", "query «beta», rank 2")]
     text = report(project, "s1")
-    assert f"- W11 «Work 11» (2020): von Werk {KNOWN} gehalten; Suche «alpha», Rang 1" in text
-    assert "- W20 «Work 20» (2020): ausgeschlossen; Suche «alpha», Rang 3" in text
-    assert "- W23 «Work 23» (2020): DOI-Konflikt mit einem anderen Kandidaten, nicht erfasst" in text
-    assert text.split("## Schon bekannt")[0].count("- W") == 1  # only W21 is listed as new
+    assert f"- W11 «Work 11» (2020): held by work {KNOWN}; query «alpha», rank 1" in text
+    assert "- W20 «Work 20» (2020): excluded; query «alpha», rank 3" in text
+    assert "- W23 «Work 23» (2020): DOI conflict with another candidate, not recorded" in text
+    assert text.split("## Already known")[0].count("- W") == 1  # only W21 is listed as new
 
 
 def test_a_hit_without_the_doi_its_recorded_candidate_keeps_is_held_by_the_work_of_that_doi(tmp_path: Path) -> None:
@@ -268,9 +270,9 @@ def test_a_snowball_of_named_works_records_references_and_confirmed_citations_wi
     found = {key: [(d.route, d.parent, d.query) for d in candidate.discoveries] for key, candidate in ledger.candidates.items()}
     assert found == {"W12": [("reference", "W11", None)], "W40": [("reference", "W11", None)], "W50": [("citation", "W11", None)]}
     text = report(project, "s1")
-    assert "- W40 «Work 40» (2020): Referenz von W11" in text
-    assert "- W50 «Work 50» (2020): zitiert W11" in text
-    assert f"von Werk {OTHER} gehalten" in text
+    assert "- W40 «Work 40» (2020): reference of W11" in text
+    assert "- W50 «Work 50» (2020): cites W11" in text
+    assert f"held by work {OTHER}" in text
 
 
 def test_a_snowball_without_names_takes_every_work_with_an_openalex_id_and_notes_what_openalex_leaves_out(tmp_path: Path) -> None:
@@ -284,8 +286,8 @@ def test_a_snowball_without_names_takes_every_work_with_an_openalex_id_and_notes
     result = search.run_snowball(project, "s1", [], client(tmp_path / "cache" / "s1", api))
     assert api.calls == [parents_url([11, 12]), citations_url("W11"), citations_url("W12")]
     assert (result.counts(), result.hits) == ({"unrequested": 1}, ())
-    assert result.notes == ("W12: von OpenAlex nicht geliefert, keine Referenzen gelesen",)
-    assert not (project / "candidates").exists()
+    assert result.notes == ("W12: not delivered by OpenAlex, no references read",)
+    assert not (project / "records" / "candidates").exists()
 
 
 def test_the_search_bounds_cut_parents_references_and_citation_pages_and_each_cut_is_noted(tmp_path: Path) -> None:
@@ -301,7 +303,8 @@ def test_the_search_bounds_cut_parents_references_and_citation_pages_and_each_cu
     assert api.calls == list(answers)
     assert result.counts() == {"new": 3}
     assert len(result.notes) == 3
-    assert [cut in note for cut, note in zip(("1 Elternwerke", "10 Referenzen", "weitere Seiten"), result.notes, strict=True)] == [True] * 3
+    cuts = ("parent works not read (beyond parents_per_level 1): 1", "references not read (beyond references_per_parent 60): 10", "further pages")
+    assert [cut in note for cut, note in zip(cuts, result.notes, strict=True)] == [True] * 3
 
 
 def test_a_list_answer_without_a_results_list_is_no_answer_and_is_not_cached(tmp_path: Path) -> None:
@@ -319,7 +322,7 @@ def test_a_failed_page_keeps_the_hits_before_it_and_a_rerun_goes_on_from_the_cac
     with pytest.raises(http.SourceError, match="connection reset"):
         search.run_queries(project, "s1", ["alpha"], client(cache, Api(query_answers(), fail=query_url("alpha", "c2"))))
     assert sorted(candidates.load(project).candidates) == ["W2", "W3"]  # the first page's hits, and no report
-    assert not (project / "reports").exists()
+    assert not (project / "records" / "reports").exists()
     result = search.run_queries(project, "s1", ["alpha"], client(cache, Api({query_url("alpha", "c2"): query_answers()[query_url("alpha", "c2")]})))
     assert result.counts() == {"new": 3, "unusable": 1}  # the first page again from the cache
     assert sorted(candidates.load(project).candidates) == ["W2", "W3", "W4"]
@@ -333,7 +336,7 @@ def test_a_query_with_url_syntax_a_second_line_or_a_bad_length_is_refused_before
     api = Api({})
     with pytest.raises(ValueError, match="a query holds 1 to 200 characters"):
         search.run_queries(project, "s1", ["alpha", query], client(tmp_path / "cache" / "s1", api))
-    assert (api.calls, (project / "candidates").exists()) == ([], False)
+    assert (api.calls, (project / "records" / "candidates").exists()) == ([], False)
 
 
 def test_a_snowball_name_that_names_no_parent_is_refused_listing_every_name_before_any_request(tmp_path: Path) -> None:
@@ -341,7 +344,7 @@ def test_a_snowball_name_that_names_no_parent_is_refused_listing_every_name_befo
     api = Api({})
     with pytest.raises(ValueError, match="nope, 2019_No_Id"):  # an unknown name and a work without OpenAlex id
         search.run_snowball(project, "s1", ["nope", KNOWN, "2019_No_Id"], client(tmp_path / "cache" / "s1", api))
-    assert (api.calls, (project / "candidates").exists()) == ([], False)
+    assert (api.calls, (project / "records" / "candidates").exists()) == ([], False)
 
 
 def test_a_project_that_does_not_allow_search_a_bad_run_id_and_a_held_lock_are_refused_before_any_request(tmp_path: Path) -> None:
@@ -352,9 +355,9 @@ def test_a_project_that_does_not_allow_search_a_bad_run_id_and_a_held_lock_are_r
     project = make_project(tmp_path / "project", BOUNDS)
     with pytest.raises(ValueError, match="does not match"):
         search.run_queries(project, "Bad_Run", ["alpha"], client(tmp_path / "cache" / "s2", api))
-    with common.locks.hold(project / common.locks.PROJECT_LOCK, "test"), pytest.raises(common.locks.LockError, match="is held"):
+    with common.locks.hold(project / common.paths.LOCK, "test"), pytest.raises(common.locks.LockError, match="is held"):
         search.run_queries(project, "s1", ["alpha"], client(tmp_path / "cache" / "s3", api))
-    assert (api.calls, (project / "candidates").exists(), (project / "reports").exists()) == ([], False, False)
+    assert (api.calls, (project / "records" / "candidates").exists(), (project / "records" / "reports").exists()) == ([], False, False)
 
 
 def test_a_cache_folder_inside_another_project_refuses_the_run_client_also_when_its_run_folder_links_out_of_it(tmp_path: Path) -> None:
@@ -378,7 +381,7 @@ def test_the_command_runs_queries_and_a_snowball_and_exits_1_on_a_refusal(
     assert cli.main([*base, "--run", "s1", "--query", "alpha", "--query", "beta"]) == 0
     out = capsys.readouterr().out
     assert "new: 4" in out
-    assert f"report: {project / 'reports' / 'search-s1.md'}" in out
+    assert f"report: {project / 'records' / 'reports' / 'search-s1.md'}" in out
     assert cli.main([*base, "--run", "s2", "--snowball"]) == 0  # every work with an OpenAlex id
     assert api.calls[-3:] == [parents_url([11, 12]), citations_url("W11"), citations_url("W12")]
     capsys.readouterr()

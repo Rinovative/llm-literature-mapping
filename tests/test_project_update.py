@@ -6,6 +6,10 @@ Responsibilities:
   - Check that a page is a hint: a quote on another page verified there, a page outside the document no refusal and no
     hint; a quote on a PDF without usable text `no_text` before its length is judged
   - Check that a replaced section drops the stored checks and alternatives of its paths and keeps the others
+  - Check that a stored classification moves the work's PDF into its cluster folder, where a later quote is checked
+  - Check a given place (statement and relation quote) kept, `page <n>` without one, further passages located and
+    counted in the given order (an unfound one `unverified` with its place), and a further passage without quote and a
+    blank place refused
   - Check a new work by DOI and by OpenAlex id (metadata as OpenAlex gives it, key and PDF name from that record, the
     given PDF filed with its sha256, its publication data from Crossref with the agreeing OpenAlex supplement, the
     found OpenAlex answer reused), one whose publication lookup times out (stored without publication data, with a
@@ -14,6 +18,11 @@ Responsibilities:
   - Check a PDF given with the key of a work without PDF (filed under `<key>.pdf` with its sha256, a statement located
     in it), its refusal for a work with a PDF, and the title warning the command prints for a PDF whose title is not on
     its first pages (none when it is)
+  - Check that a given PDF is staged at the project's write slot and linked from there (no PDF and no slot file after a
+    failed publication) and that a second PDF whose bytes changed after planning refuses the call before the first PDF
+    or any record is written
+  - Check that a foreign entry where a stored PDF moves to or where a new PDF is written refuses the call naming that
+    path before any PDF, record or exclusion is written, and that the same call files both once the place is free
   - Check the ids of relations and implementations allocated next to the stored ones, a quote without page found on
     its page, and the refusal of a reference to an unknown work, a cluster outside the project's list, an unknown key
     of an entry, a display or an implementation and a given locator status, each reason listed and every record left
@@ -33,7 +42,9 @@ This module does NOT:
 
 import hashlib
 import json
+import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,13 +53,15 @@ import yaml
 
 from llm_literature_mapping import cli, common
 from llm_literature_mapping.project import project_candidates as candidates
+from llm_literature_mapping.project import project_pdfs as pdfs
 from llm_literature_mapping.project import project_schema as schema
 from llm_literature_mapping.project import project_store as store
 from llm_literature_mapping.project import project_update as update
 
-ALPHA, BETA = "2020_Smith_Granular_flow", "2019_Lee_Graph_networks"
-QUOTE = "The graph network predicts particle trajectories accurately"
+ALPHA, BETA = "2020_Smith_Diffusion_models", "2019_Lee_Graph_networks"
+QUOTE = "The graph network predicts denoised image samples accurately"
 NOWHERE = "a sentence the paper never prints anywhere"
+FURTHER = "image samples accurately in every test case"  # a second passage of page 2
 SETTINGS = {
     "schema_version": 2,
     "name": "demo",
@@ -57,7 +70,7 @@ SETTINGS = {
     "search_allowed": False,
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
 }
-TAXONOMY = ("guiding_questions", "method_groups", "building_blocks", "method_families", "physics", "keywords")
+TAXONOMY = ("guiding_questions", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "edges/1"}}
 NEW_DOI = "https://api.openalex.org/works/doi:10.1000/new"
 NEW_ID = "https://api.openalex.org/works/W5"
@@ -114,28 +127,28 @@ def local_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def project(tmp_path: Path) -> Path:
     """Return a project with Alpha (a PDF, a claim, a display description and relation r3) and Beta (no PDF), and a cache folder beside it."""
     folder = tmp_path / "project"
-    for name in ("taxonomy", "works", "resources", "pdfs"):
+    for name in ("records/taxonomy", "records/works", "records/resources", "pdfs"):
         (folder / name).mkdir(parents=True)
     (tmp_path / "cache").mkdir()
-    store.write_record(folder / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
     for name in TAXONOMY:
-        (folder / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
-    store.write_record(folder / "taxonomy" / "topic_clusters.yaml", [schema.TopicCluster(key="c1", label="Cluster one", short="C1")])
-    data = _pdf(["Granular flow by A. Smith", f"{QUOTE} in every test case."])
+        (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+    store.write_record(folder / "records" / "taxonomy" / "topic_clusters.yaml", [schema.TopicCluster(key="c1", label="Cluster one", short="C1")])
+    data = _pdf(["Diffusion models by A. Smith", f"{QUOTE} in every test case."])
     (folder / "pdfs" / f"{ALPHA}.pdf").write_bytes(data)
     pdf = {"name": f"{ALPHA}.pdf", "sha256": hashlib.sha256(data).hexdigest()}
     alpha = {
         "key": ALPHA,
         "legacy_id": ALPHA,
-        "metadata": {"title": "Granular flow", "citation_label": "Smith (2020)", "pdf": pdf},
+        "metadata": {"title": "Diffusion models", "citation_label": "Smith (2020)", "pdf": pdf},
         "classification": {"core": True},
-        "display": {"title": "Granular flow", "description": "kept"},
+        "display": {"title": "Diffusion models", "description": "kept"},
         "claims": {"use": {"text": "old", "locator": UNVERIFIED}},
         "relations": [{"id": "r3", "role": "cites", "target": BETA, "detail": "d", "citing": UNVERIFIED}],
     }
     beta = {"key": BETA, "legacy_id": BETA, "metadata": {"title": "Graph networks", "citation_label": "Lee (2019)"}, "classification": {"core": True}}
     for work in (alpha, beta | {"display": {"title": "Graph networks"}}):
-        store.write_record(folder / "works" / f"{work['key']}.yaml", schema.Work.model_validate(work))
+        store.write_record(folder / "records" / "works" / f"{work['key']}.yaml", schema.Work.model_validate(work))
     return folder
 
 
@@ -150,7 +163,7 @@ def _store(project: Path, data: dict[str, Any], answers: dict[str, Any] | None =
 
 
 def _records(project: Path) -> dict[str, bytes]:
-    """Return every file of the project but the lock files (`.review.lock`), which a writer creates once."""
+    """Return every file of the project but the lock file (`records/.lock`), which a writer creates once."""
     files = [path for path in project.rglob("*") if path.is_file() and not path.name.startswith(".")]
     return {path.relative_to(project).as_posix(): path.read_bytes() for path in files}
 
@@ -173,6 +186,16 @@ def test_a_given_section_replaces_the_stored_one_and_each_quote_gets_its_status(
     assert stored.statuses == {"no_text": 1, "unverified": 1, "verified": 1}
 
 
+def test_a_stored_classification_moves_the_pdf_into_its_cluster_folder_where_the_quote_check_finds_it(project: Path) -> None:
+    _store(project, {"works": [{"key": ALPHA, "classification": {"core": True, "contribution": "procedure", "cluster": "c1"}}]})
+    assert pdfs.pdf_files(project) == {f"{ALPHA}.pdf": project / "pdfs" / "01_C1" / f"{ALPHA}.pdf"}
+    assert sorted(path.name for path in (project / "pdfs").iterdir()) == ["01_C1"]
+    _store(project, {"works": [{"key": ALPHA, "claims": {"result": {"text": "t", "quote": QUOTE, "page": 2}}}]})
+    result = store.load_project(project).works[ALPHA].claims.result
+    assert result is not None
+    assert result.locator.status == "verified"  # the page texts read from the PDF in its folder (`extraction_inputs.pdf_pages`)
+
+
 def test_a_page_is_a_hint_and_one_outside_the_document_counts_as_none(project: Path) -> None:
     claims = {
         "result": {"text": "t", "quote": QUOTE, "page": 1},  # the quote stands on page 2
@@ -188,7 +211,7 @@ def test_a_page_is_a_hint_and_one_outside_the_document_counts_as_none(project: P
 
 def test_a_quote_on_a_pdf_without_usable_text_is_no_text_whatever_its_length(project: Path) -> None:
     (project.parent / "scan.pdf").write_bytes(_pdf([" "]))
-    new = {"title": "Scanned Granular Survey", "year": 2001, "authors": ["Bo Park"]}
+    new = {"title": "Scanned Diffusion Survey", "year": 2001, "authors": ["Bo Park"]}
     stored = _store(project, {"works": [{"new": new, "pdf": "scan.pdf", "claims": {"result": {"text": "t", "quote": "short"}}}]})
     assert stored.statuses == {"no_text": 1}
 
@@ -199,7 +222,7 @@ def test_a_replaced_section_drops_the_checks_and_alternatives_of_its_paths_and_k
     checks = [check | {"field": "claims.use.text"}, check | {"field": "display.description"}]
     alternatives = [{"field": "relations[r3].detail", "value": "other", "source": {"artifact": "agent", "ref": "a"}}]
     alpha = store.load_project(project).works[ALPHA].model_dump(mode="json") | {"checks": checks, "alternatives": alternatives}
-    store.write_record(project / "works" / f"{ALPHA}.yaml", schema.Work.model_validate(alpha))
+    store.write_record(project / "records" / "works" / f"{ALPHA}.yaml", schema.Work.model_validate(alpha))
     _store(project, {"works": [{"key": ALPHA, "claims": {"result": {"text": "t"}}, "relations": []}]})  # the paths of both resolve no more
     work = store.load_project(project).works[ALPHA]
     assert ([check.field for check in work.checks], work.alternatives) == (["display.description"], [])
@@ -207,12 +230,12 @@ def test_a_replaced_section_drops_the_checks_and_alternatives_of_its_paths_and_k
 
 @pytest.mark.parametrize("new", [{"doi": "10.1000/new"}, {"openalex": "W5"}], ids=["doi", "openalex-id"])
 def test_a_new_work_by_doi_or_openalex_id_takes_the_provider_metadata_its_key_and_files_its_pdf(project: Path, new: dict[str, str]) -> None:
-    data = _pdf(["Particle Dynamics with Graph Networks by Ann Kim", f"{QUOTE}."])
+    data = _pdf(["Image Synthesis with Graph Networks by Ann Kim", f"{QUOTE}."])
     (project.parent / "kim.pdf").write_bytes(data)
     answer = {
         "id": "https://openalex.org/W5",
         "doi": "https://doi.org/10.1000/NEW",
-        "title": "Particle Dynamics with Graph Networks",
+        "title": "Image Synthesis with Graph Networks",
         "publication_year": 2022,
         "authorships": [{"author": {"display_name": "Ann Kim"}}],
         "type": "article",
@@ -222,7 +245,7 @@ def test_a_new_work_by_doi_or_openalex_id_takes_the_provider_metadata_its_key_an
     entry = {"new": new, "pdf": "kim.pdf", "claims": {"result": {"text": "t", "quote": QUOTE, "page": 2}}}
     api = FakeApi({NEW_DOI: answer, NEW_ID: answer, NEW_CROSSREF: registered})
     stored = update.store_files(project, project.parent / "cache", [_file(project, {"works": [entry]})], env={}, transport=api)
-    key = "2022_Kim_Particle_Dynamics"
+    key = "2022_Kim_Image_Synthesis"
     work = store.load_project(project).works[key]
     assert work.metadata.publication == schema.Publication(
         providers=["crossref", "openalex"], type="journal-article", container="J. Flow", container_kind="journal", volume="5", publisher="Flow Press"
@@ -240,7 +263,7 @@ def test_a_new_work_by_doi_or_openalex_id_takes_the_provider_metadata_its_key_an
 
 
 def test_a_new_work_whose_publication_lookup_times_out_is_stored_without_it_and_with_a_warning(project: Path) -> None:
-    answer = {"id": "https://openalex.org/W5", "doi": "https://doi.org/10.1000/new", "title": "Particle Dynamics with Graph Networks"}
+    answer = {"id": "https://openalex.org/W5", "doi": "https://doi.org/10.1000/new", "title": "Image Synthesis with Graph Networks"}
     api = FakeApi({NEW_DOI: answer | {"publication_year": 2022, "authorships": [{"author": {"display_name": "Ann Kim"}}]}})
 
     def timing_out(url: str) -> tuple[int, bytes]:
@@ -250,7 +273,7 @@ def test_a_new_work_whose_publication_lookup_times_out_is_stored_without_it_and_
 
     path = _file(project, {"works": [{"new": {"doi": "10.1000/new"}}]})
     stored = update.store_files(project, project.parent / "cache", [path], env={}, transport=timing_out)
-    key = "2022_Kim_Particle_Dynamics"
+    key = "2022_Kim_Image_Synthesis"
     assert stored.lines == (f"new {key} (identified from openalex)",)
     assert store.load_project(project).works[key].metadata.publication is None
     (warning,) = stored.warnings
@@ -275,8 +298,73 @@ def test_a_pdf_given_with_the_key_of_a_work_without_pdf_is_attached_and_one_with
     assert (stored.lines, stored.warnings) == ((f"stored {BETA}",), ())
 
 
+def test_a_failed_publication_of_a_pdf_leaves_neither_the_pdf_nor_the_slot_file(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (project.parent / "lee.pdf").write_bytes(_pdf(["Graph networks by J. Lee", f"{QUOTE}."]))
+    before = _records(project)
+
+    link = os.link
+    sources: list[Path] = []
+
+    def failing(source: str, target: str | Path) -> None:
+        if Path(target).parent == project / "pdfs":  # the cache and the records link as usual
+            sources.append(Path(source))
+            msg = f"cannot link {source} to {target}"
+            raise OSError(msg)
+        link(source, target)
+
+    monkeypatch.setattr(common.files.os, "link", failing)  # after the bytes are staged at the slot
+    with pytest.raises(OSError, match="cannot link"):
+        _store(project, {"works": [{"key": BETA, "pdf": "lee.pdf"}]})
+    assert sources == [project / common.paths.SLOT]  # staged at the project's reserved slot, not at a random sibling file
+    assert not (project / "pdfs" / f"{BETA}.pdf").exists()
+    assert not (project / common.paths.SLOT).exists()
+    assert _records(project) == before
+
+
+def test_a_second_pdf_whose_bytes_changed_after_planning_refuses_the_call_before_the_first_is_written(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gamma = "2021_Ng_Diffusion_graphs"  # a second work without PDF, beside Beta
+    metadata = {"title": "Diffusion graphs", "citation_label": "Ng (2021)"}
+    work = {"key": gamma, "legacy_id": gamma, "metadata": metadata, "classification": {"core": True}, "display": {"title": "Diffusion graphs"}}
+    store.write_record(project / "records" / "works" / f"{gamma}.yaml", schema.Work.model_validate(work))
+    (project.parent / "lee.pdf").write_bytes(_pdf(["Graph networks by J. Lee", f"{QUOTE}."]))
+    source = project.parent / "ng.pdf"
+    source.write_bytes(_pdf(["Diffusion graphs by T. Ng", f"{QUOTE}."]))
+    before = _records(project)
+    validate = store.validate_records
+
+    def validating_then_changing(
+        settings: schema.ProjectSettings, taxonomy: store.Taxonomy, works: Mapping[str, schema.Work], resources: Mapping[str, schema.Resource]
+    ) -> None:  # the last check of the records, after both PDFs are planned
+        validate(settings, taxonomy, works, resources)
+        source.write_bytes(_pdf(["Diffusion graphs by T. Ng", "another page 2."]))
+
+    monkeypatch.setattr(store, "validate_records", validating_then_changing)
+    with pytest.raises(ValueError, match=r"ng\.pdf: sha256 .* the file changed after planning"):
+        _store(project, {"works": [{"key": BETA, "pdf": "lee.pdf"}, {"key": gamma, "pdf": "ng.pdf"}]})
+    assert not (project / "pdfs" / f"{BETA}.pdf").exists()  # the first PDF, unchanged, is not filed either
+    assert _records(project) == before
+
+
+@pytest.mark.parametrize("blocked", [f"01_C1/{ALPHA}.pdf", f"{BETA}.pdf"], ids=["stored-pdf-moves-there", "new-pdf-place"])
+def test_a_blocked_filing_place_refuses_the_call_before_the_first_write_and_the_free_one_files(project: Path, blocked: str) -> None:
+    (project.parent / "lee.pdf").write_bytes(_pdf(["Graph networks by J. Lee", f"{QUOTE}."]))
+    (project / "pdfs" / blocked).mkdir(parents=True)  # a foreign entry where a PDF goes
+    classified = {"key": ALPHA, "classification": {"core": True, "contribution": "procedure", "cluster": "c1"}}  # moves Alpha's PDF to 01_C1/
+    data = {"works": [classified, {"key": BETA, "pdf": "lee.pdf"}], "exclude": [BETA]}
+    before = _records(project)
+    with pytest.raises(ValueError, match=f"cannot be filed.*: pdfs/{re.escape(blocked)}$"):
+        _store(project, data)
+    assert _records(project) == before  # no PDF, record or exclusion written
+    (project / "pdfs" / blocked).rmdir()
+    _store(project, data)
+    assert pdfs.pdf_files(project) == {f"{ALPHA}.pdf": project / "pdfs" / "01_C1" / f"{ALPHA}.pdf", f"{BETA}.pdf": project / "pdfs" / f"{BETA}.pdf"}
+    assert store.load_project(project).settings.exclusions == [BETA]
+
+
 def test_a_filed_pdf_whose_title_is_not_on_its_first_pages_is_stored_with_a_warning(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (project.parent / "other.pdf").write_bytes(_pdf(["Turbulent heat transfer in pipes", "nothing else"]))
+    (project.parent / "other.pdf").write_bytes(_pdf(["Noise schedules for image diffusion", "nothing else"]))
     path = _file(project, {"works": [{"key": BETA, "pdf": "other.pdf"}]})
     assert cli.main(["store", "--project", str(project), "--cache", str(project.parent / "cache"), str(path)]) == 0
     assert store.load_project(project).works[BETA].metadata.pdf is not None  # filed anyway
@@ -290,11 +378,11 @@ def test_a_new_work_no_provider_resolves_is_stored_with_title_and_year_and_refus
     with pytest.raises(ValueError, match="needs title and year"):
         _store(project, {"works": [{"new": {"doi": "10.1000/unknown"}}]})
     with pytest.raises(ValueError, match="at least one author"):
-        _store(project, {"works": [{"new": {"doi": "10.1000/unknown", "title": "Old Granular Survey", "year": 2001}}]})
-    stored = _store(project, {"works": [{"new": {"doi": "10.1000/unknown", "title": "Old Granular Survey", "year": 2001, "authors": ["Bo Park"]}}]})
-    work = store.load_project(project).works["2001_Park_Old_Granular"]
-    assert (work.metadata.title, work.metadata.year, work.metadata.identified_from) == ("Old Granular Survey", 2001, None)
-    assert stored.lines == ("new 2001_Park_Old_Granular (unidentified)",)
+        _store(project, {"works": [{"new": {"doi": "10.1000/unknown", "title": "Old Diffusion Survey", "year": 2001}}]})
+    stored = _store(project, {"works": [{"new": {"doi": "10.1000/unknown", "title": "Old Diffusion Survey", "year": 2001, "authors": ["Bo Park"]}}]})
+    work = store.load_project(project).works["2001_Park_Old_Diffusion"]
+    assert (work.metadata.title, work.metadata.year, work.metadata.identified_from) == ("Old Diffusion Survey", 2001, None)
+    assert stored.lines == ("new 2001_Park_Old_Diffusion (unidentified)",)
 
 
 def test_two_new_works_with_one_pdf_and_a_given_file_that_is_no_pdf_refuse_the_call(project: Path) -> None:
@@ -346,6 +434,33 @@ def test_a_refused_entry_lists_every_reason_and_leaves_every_record_unchanged(pr
     assert _records(project) == before
 
 
+def test_a_given_place_and_further_passages_are_stored_with_the_statuses_of_the_quote_check(project: Path) -> None:
+    supporting = [{"quote": FURTHER, "page": 2, "place": "Sec. 4"}, {"quote": NOWHERE, "page": 1, "place": "Abstract"}]
+    result = {"text": "t", "quote": QUOTE, "page": 2, "place": "Table 1", "supporting": supporting}
+    claims = {"result": result, "limit": {"text": "t", "quote": QUOTE}}
+    relations = [{"role": "extends", "target": BETA, "detail": "d", "quote": QUOTE, "place": "Sec. 2"}]
+    stored = _store(project, {"works": [{"key": ALPHA, "claims": claims, "relations": relations}]})
+    work = store.load_project(project).works[ALPHA]
+    assert work.claims.result is not None
+    assert work.claims.limit is not None
+    located = [(item.status, item.page, item.place) for item in (work.claims.result.locator, *work.claims.result.supporting)]
+    assert located == [("verified", 2, "Table 1"), ("verified", 2, "Sec. 4"), ("unverified", 1, "Abstract")]  # in the given order
+    assert (work.claims.limit.locator.place, work.relations[0].citing.place) == ("page 2", "Sec. 2")  # no place: the page
+    assert stored.statuses == {"unverified": 1, "verified": 4}  # further passages are counted like primary quotes
+
+
+def test_a_further_passage_without_quote_and_a_blank_place_are_refused(project: Path) -> None:
+    before = _records(project)
+    for statement, reason in (
+        ({"text": "t", "quote": QUOTE, "supporting": [{"page": 2, "place": "Sec. 4"}]}, r"supporting\.0\.quote"),
+        ({"text": "t", "quote": QUOTE, "supporting": [{"quote": " ", "page": 2}]}, r"supporting\.0\.quote"),
+        ({"text": "t", "quote": QUOTE, "place": " "}, r"result\.place"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            _store(project, {"works": [{"key": ALPHA, "claims": {"result": statement}}]})
+    assert _records(project) == before
+
+
 def test_a_yaml_syntax_error_refuses_the_call_naming_the_file(project: Path) -> None:
     broken = project.parent / "broken.yaml"
     broken.write_text("works: [\n", encoding="utf-8")
@@ -370,7 +485,7 @@ def test_the_slide_section_locates_its_statements_replaces_the_stored_slide_and_
     second = store.load_project(project).works[ALPHA].slide
     assert second is not None
     assert (second.problem, second.footnote, second.figures, second.scope is not None) == (None, None, [], True)  # replaced whole
-    _store(project, {"works": [{"key": ALPHA, "display": {"title": "Granular flow"}}]})  # a slide not given stays
+    _store(project, {"works": [{"key": ALPHA, "display": {"title": "Diffusion models"}}]})  # a slide not given stays
     assert store.load_project(project).works[ALPHA].slide == second
     _store(project, {"works": [{"key": ALPHA, "slide": None}]})
     assert store.load_project(project).works[ALPHA].slide is None
@@ -380,7 +495,7 @@ def test_the_slide_section_locates_its_statements_replaces_the_stored_slide_and_
 
 def test_the_command_excludes_a_candidate_and_a_work(project: Path) -> None:
     candidates.create(project)
-    found = {"id": "W77", "title": "Unrelated", "discoveries": [{"run": "q1", "route": "query", "query": "granular flow"}]}
+    found = {"id": "W77", "title": "Unrelated", "discoveries": [{"run": "q1", "route": "query", "query": "diffusion models"}]}
     store.write_record(candidates.file(project, "W77"), schema.Candidate.model_validate(found))
     path = _file(project, {"exclude": ["W77", BETA]})
     assert cli.main(["store", "--project", str(project), "--cache", str(project.parent / "cache"), str(path)]) == 0

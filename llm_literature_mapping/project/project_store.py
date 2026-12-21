@@ -1,25 +1,27 @@
-"""Loading, cross-file validation and writing of a literature project folder (REFERENCE.md sections 3 and 5).
+"""Loading, cross-file validation and writing of a literature project folder (REFERENCE.md sections 2 and 4).
 
 Responsibilities:
   - Read `project.yaml`, the seven taxonomy files, the two optional classification vocabularies (`areas.yaml`,
-    `methods.yaml`), `works/` and `resources/` through a safe YAML loader and the schema models
+    `methods.yaml`), `works/` and `resources/` (all in the project's `records/`, `common_paths`) through a safe YAML loader
+    and the schema models, once `common_paths.require_records` passed the folder (no 0.1.0 layout, a real `records/`
+    holding `project.yaml`)
   - Judge a classification bundle against the project's admitted domain (`classification_problems`), the one validator
     of the review's gate and apply
   - Read any YAML file or text with that loader and refuse its repeated keys (`read_yaml`, `parse_yaml`, public for other YAML inputs)
   - Load the optional architecture extension (`project_architecture.load`) against the stored work keys and report its
     violations with the others
-  - Check the references between the files and refuse the folder with one error that lists every violation; the same
-    checks on records in memory (`validate_records`), for a producer that validates a composed project before writing it
+  - Check the references between the files and refuse the folder with one error that lists every violation (unique
+    guiding question tasks and display keywords from the terms of `keywords.yaml`, which the network page filters
+    and links by, and a sub-theme's parent, a topic cluster without parent, included); the same checks on records in
+    memory (`validate_records`), for a producer that validates a composed project before writing it
   - Dump a record as deterministic YAML and replace its file atomically
-  - Own the PDF source list `reports/pdf_sources.tsv` (`PDF_SOURCES`), which the migration writes and the import of PDFs
+  - Own the PDF source list `records/reports/pdf_sources.tsv` (`PDF_SOURCES`), which the import of PDFs
     extends: its header and the line of a row (`pdf_sources_row`)
-  - Own the one verified PDF copy (`copy_pdf`: copy into a new file, hash the copy, refuse a digest that differs from the
-    record's sha256), which the migration and the re-key use
 
 Design principles:
   - Fail closed: a stray file in `taxonomy/`, `works/` or `resources/` (a temporary file a killed write left there
-    included; live writes stage at the project's slot `common.locks.SLOT`, which a load leaves alone), a folder writers
-    write into that is a symbolic link or holds `project.yaml`, another project's (`WRITE_FOLDERS`,
+    included; live writes stage at the project's slot `common.paths.SLOT`, which a load leaves alone), `records/` or a folder
+    writers write into that is a symbolic link or holds `records/project.yaml`, another project's (`common.paths.WRITE_FOLDERS`,
     `linked_folders`, which the candidate ledger's load uses too), a repeated YAML key, a YAML constructor error
     (a merge key `<<` included), a key that differs from its file name or repeats another record's key, or a dangling
     reference refuses the folder
@@ -32,19 +34,15 @@ Design principles:
     record; a string with a character `str.isprintable` rejects (line breaks included) is double-quoted, the one YAML style
     that restores every character
   - The loaded project is immutable; its mappings are sorted by key
-  - A PDF copy never replaces a file: `copy_pdf` creates its target exclusively, so no later copy overwrites a verified one
   - A stored classification is not judged on load: legacy and imported values stay readable as unchecked input, and
     only the review's decision must lie in the admitted domain; a retired vocabulary entry is no new choice but stays
     valid for the work that stores it, and a list of retired entries alone requires and admits no new value
 
 This module does NOT:
-  - Create or migrate project folders, assign keys, verify quotes or write any file but the one of `write_record` and the
-    new copy of `copy_pdf`
+  - Create project folders, assign keys, verify quotes or write any file but the one of `write_record`
 """
 
-import hashlib
 import os
-import shutil
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -59,20 +57,19 @@ from llm_literature_mapping import common
 from . import project_architecture as architecture_module
 from . import project_schema as schema
 
-PDF_SOURCES = Path("reports") / "pdf_sources.tsv"  # the file a project's PDFs were taken from, per work
+PDF_SOURCES = common.paths.REPORTS / "pdf_sources.tsv"  # the file a project's PDFs were taken from, per work
 PDF_SOURCES_HEADER: tuple[str, ...] = ("key", "pdf_name", "legacy_path", "sha256")
 VOCABULARIES = ("areas", "methods")  # the optional taxonomy files of the classification fields of the same name; a missing one is empty
-# The folders the writers write into: real folders, never a symbolic link
-WRITE_FOLDERS = ("works", "resources", "taxonomy", "pdfs", "reports", "fetched", "candidates")
 _NO_WRAP = 10**9  # a width no string reaches, so the dumper never folds a long string
 # Data that references point into, by the name `_check_references` gives its source, and what the skipped checks are called.
 _REFERENCE_TARGETS: Mapping[str, str] = MappingProxyType(
     {
-        "project": "tiers and the matrix of project.yaml",
+        "project": f"tiers and the matrix of {common.paths.PROJECT_FILE}",
         "guiding_questions": "guiding question ids",
         "topic_clusters": "topic cluster keys",
         "building_blocks": "building block ids",
-        "physics": "physics codes",
+        "aspects": "aspect codes",
+        "keywords": "work display keywords",
         "works": "implementation legacy ids",
     },
 )
@@ -87,7 +84,7 @@ class Taxonomy:
     method_groups: tuple[schema.MethodGroup, ...]
     building_blocks: tuple[schema.BuildingBlock, ...]
     method_families: tuple[schema.CodeLabel, ...]
-    physics: tuple[schema.CodeLabel, ...]
+    aspects: tuple[schema.CodeLabel, ...]
     keywords: tuple[schema.KeywordGroup, ...]
     areas: tuple[schema.VocabularyEntry, ...] = ()
     methods: tuple[schema.VocabularyEntry, ...] = ()
@@ -115,7 +112,8 @@ class _Known:
     implementations: frozenset[str] | None
     questions: frozenset[str] | None
     blocks: frozenset[str] | None
-    physics: frozenset[str] | None
+    aspects: frozenset[str] | None
+    keywords: frozenset[str] | None
     clusters: frozenset[str] | None
     tiers: frozenset[str] | None
     columns: frozenset[str] | None
@@ -259,11 +257,11 @@ def _read[T](path: Path, adapter: TypeAdapter[T], errors: list[str], folder: Pat
 
 def _read_taxonomy(folder: Path, errors: list[str]) -> tuple[Taxonomy, set[str]]:
     """Read the taxonomy files, a missing vocabulary as empty, and refuse any other entry; return them and the files that did not load."""
-    directory = folder / "taxonomy"
+    directory = folder / common.paths.TAXONOMY
     files = {f"{field.name}.yaml" for field in fields(Taxonomy)}
     if directory.is_dir():
         errors.extend(
-            f"taxonomy/{path.name}: not a taxonomy file; only the seven taxonomy files and the vocabularies belong here"
+            f"{common.paths.TAXONOMY}/{path.name}: not a taxonomy file; only the seven taxonomy files and the vocabularies belong here"
             for path in sorted(directory.iterdir())
             if path.name not in files
         )
@@ -283,7 +281,7 @@ def _read_taxonomy(folder: Path, errors: list[str]) -> tuple[Taxonomy, set[str]]
         method_groups=read("method_groups", TypeAdapter(list[schema.MethodGroup])),
         building_blocks=read("building_blocks", TypeAdapter(list[schema.BuildingBlock])),
         method_families=read("method_families", TypeAdapter(list[schema.CodeLabel])),
-        physics=read("physics", TypeAdapter(list[schema.CodeLabel])),
+        aspects=read("aspects", TypeAdapter(list[schema.CodeLabel])),
         keywords=read("keywords", TypeAdapter(list[schema.KeywordGroup])),
         areas=read("areas", TypeAdapter(list[schema.VocabularyEntry])),
         methods=read("methods", TypeAdapter(list[schema.VocabularyEntry])),
@@ -291,8 +289,8 @@ def _read_taxonomy(folder: Path, errors: list[str]) -> tuple[Taxonomy, set[str]]
     return taxonomy, unloaded
 
 
-def _read_records[R: (schema.Work, schema.Resource)](folder: Path, name: str, model: type[R], errors: list[str]) -> dict[str, R | None]:
-    """Read every `<key>.yaml` of a record folder; any other entry is refused.
+def _read_records[R: (schema.Work, schema.Resource)](folder: Path, name: Path, model: type[R], errors: list[str]) -> dict[str, R | None]:
+    """Read every `<key>.yaml` of a record folder (`name`, relative to the project folder); any other entry is refused.
 
     Returns every file by its name without `.yaml`, never by the key it holds: its record, or None when it did not load. A
     record whose key differs from its file name stays under the file name beside that violation.
@@ -361,16 +359,21 @@ def _cycles(children: Mapping[str, Sequence[str]]) -> list[str]:
 def _check_taxonomy(errors: list[str], taxonomy: Taxonomy, known: _Known) -> None:
     groups = {group.id for group in taxonomy.method_groups}
     for group in taxonomy.method_groups:
-        where = f"taxonomy/method_groups.yaml: {group.id}."
+        where = f"{common.paths.TAXONOMY}/method_groups.yaml: {group.id}."
         _need_all(errors, where + "guides", group.guides, known.questions, "a guiding question id")
         _need_all(errors, where + "members", group.members, known.blocks, "a building block id")
         _need_all(errors, where + "children", group.children, groups, "a method group id")
     errors.extend(
-        f"taxonomy/method_groups.yaml: children form a cycle: {cycle}"
+        f"{common.paths.TAXONOMY}/method_groups.yaml: children form a cycle: {cycle}"
         for cycle in _cycles({group.id: group.children for group in taxonomy.method_groups})
     )
+    roots = {cluster.key for cluster in taxonomy.topic_clusters if cluster.parent is None}  # two levels: a parent has none
+    for cluster in taxonomy.topic_clusters:
+        if cluster.parent is not None:
+            where = f"{common.paths.TAXONOMY}/topic_clusters.yaml: {cluster.key}.parent"
+            _need(errors, where, cluster.parent, roots, "the key of a topic cluster without parent")
     for block in taxonomy.building_blocks:
-        where = f"taxonomy/building_blocks.yaml: {block.id}.hierarchy"
+        where = f"{common.paths.TAXONOMY}/building_blocks.yaml: {block.id}.hierarchy"
         for index, step in enumerate(block.hierarchy):
             _need(errors, f"{where}[{index}].child", step.child, known.blocks, "a building block id")
             _need_all(errors, f"{where}[{index}].evidence", step.evidence, known.implementations, "an implementation legacy id")
@@ -381,13 +384,15 @@ def _check_work(errors: list[str], where: str, work: schema.Work, known: _Known)
         field = f"{where}implementations[{index}]."
         for position, assignment in enumerate(implementation.assignments):
             _need(errors, f"{field}assignments[{position}].block", assignment.block, known.blocks, "a building block id")
-        _need_all(errors, f"{field}physics", implementation.physics, known.physics, "a physics code")
-        _need_all(errors, f"{field}transfer_physics", implementation.transfer_physics, known.physics, "a physics code")
+        _need_all(errors, f"{field}aspects", implementation.aspects, known.aspects, "an aspect code")
+        _need_all(errors, f"{field}transfer_aspects", implementation.transfer_aspects, known.aspects, "an aspect code")
     for index, relation in enumerate(work.relations):
         if relation.role == "uses_block":
             _need(errors, f"{where}relations[{index}].target", relation.target, known.blocks, "a building block id")
         else:
             _need(errors, f"{where}relations[{index}].target", relation.target, known.works, "a work key")
+    keyword_file = f"{common.paths.TAXONOMY}/keywords.yaml"
+    _need_all(errors, f"{where}display.keywords", work.display.keywords, known.keywords, f"a term of a group in {keyword_file}")
     classification = work.classification
     if classification.cluster is not None:
         _need(errors, f"{where}classification.cluster", classification.cluster, known.clusters, "a topic cluster key")
@@ -419,8 +424,10 @@ def _check_references(
     errors: list[str] = []
     loaded_works = {name: work for name, work in works.items() if work is not None}
     loaded_resources = {name: resource for name, resource in resources.items() if resource is not None}
+    works_at, resources_at, taxonomy_at = common.paths.WORKS, common.paths.RESOURCES, common.paths.TAXONOMY
+    settings_file = common.paths.PROJECT_FILE.as_posix()
     implementations = [
-        (f"works/{name}.yaml: implementations[{index}].legacy_id", implementation.legacy_id)
+        (f"{works_at}/{name}.yaml: implementations[{index}].legacy_id", implementation.legacy_id)
         for name, work in loaded_works.items()
         for index, implementation in enumerate(work.implementations)
     ]
@@ -437,42 +444,48 @@ def _check_references(
         implementations=ids("works", (implementation_id for _, implementation_id in implementations)),
         questions=ids("guiding_questions", (entry.id for entry in taxonomy.guiding_questions)),
         blocks=ids("building_blocks", (entry.id for entry in taxonomy.building_blocks)),
-        physics=ids("physics", (entry.code for entry in taxonomy.physics)),
+        aspects=ids("aspects", (entry.code for entry in taxonomy.aspects)),
+        keywords=ids("keywords", (term for group in taxonomy.keywords for term in group.terms)),
         clusters=ids("topic_clusters", (entry.key for entry in taxonomy.topic_clusters)),
         tiers=ids("project", (tier.key for tier in tiers)),
         columns=ids("project", columns),
         codes=ids("project", codes),
     )
-    _unique(errors, "work key", ((f"works/{name}.yaml: key", work.key) for name, work in loaded_works.items()))
-    _unique(errors, "resource key", ((f"resources/{name}.yaml: key", resource.key) for name, resource in loaded_resources.items()))
-    _unique(errors, "work legacy id", ((f"works/{name}.yaml: legacy_id", work.legacy_id) for name, work in loaded_works.items()))
+    _unique(errors, "work key", ((f"{works_at}/{name}.yaml: key", work.key) for name, work in loaded_works.items()))
+    _unique(errors, "resource key", ((f"{resources_at}/{name}.yaml: key", resource.key) for name, resource in loaded_resources.items()))
+    _unique(errors, "work legacy id", ((f"{works_at}/{name}.yaml: legacy_id", work.legacy_id) for name, work in loaded_works.items()))
     _unique(errors, "implementation legacy id", implementations)
     _unique(
         errors,
         "resource legacy id",
-        ((f"resources/{name}.yaml: legacy_id", resource.legacy_id) for name, resource in loaded_resources.items() if resource.legacy_id is not None),
+        (
+            (f"{resources_at}/{name}.yaml: legacy_id", resource.legacy_id)
+            for name, resource in loaded_resources.items()
+            if resource.legacy_id is not None
+        ),
     )
     for file, kind, values in (
-        ("taxonomy/guiding_questions.yaml", "guiding question id", [entry.id for entry in taxonomy.guiding_questions]),
-        ("taxonomy/topic_clusters.yaml", "topic cluster key", [entry.key for entry in taxonomy.topic_clusters]),
-        ("taxonomy/method_groups.yaml", "method group id", [entry.id for entry in taxonomy.method_groups]),
-        ("taxonomy/building_blocks.yaml", "building block id", [entry.id for entry in taxonomy.building_blocks]),
-        ("taxonomy/method_families.yaml", "method family code", [entry.code for entry in taxonomy.method_families]),
-        ("taxonomy/physics.yaml", "physics code", [entry.code for entry in taxonomy.physics]),
-        ("taxonomy/areas.yaml", "area", [entry.name for entry in taxonomy.areas]),
-        ("taxonomy/methods.yaml", "method", [entry.name for entry in taxonomy.methods]),
-        ("project.yaml", "tier key", [tier.key for tier in tiers]),
-        ("project.yaml", "matrix column key", columns),
-        ("project.yaml", "matrix code", codes),
+        (f"{taxonomy_at}/guiding_questions.yaml", "guiding question id", [entry.id for entry in taxonomy.guiding_questions]),
+        (f"{taxonomy_at}/guiding_questions.yaml", "guiding question task", [entry.task for entry in taxonomy.guiding_questions]),
+        (f"{taxonomy_at}/topic_clusters.yaml", "topic cluster key", [entry.key for entry in taxonomy.topic_clusters]),
+        (f"{taxonomy_at}/method_groups.yaml", "method group id", [entry.id for entry in taxonomy.method_groups]),
+        (f"{taxonomy_at}/building_blocks.yaml", "building block id", [entry.id for entry in taxonomy.building_blocks]),
+        (f"{taxonomy_at}/method_families.yaml", "method family code", [entry.code for entry in taxonomy.method_families]),
+        (f"{taxonomy_at}/aspects.yaml", "aspect code", [entry.code for entry in taxonomy.aspects]),
+        (f"{taxonomy_at}/areas.yaml", "area", [entry.name for entry in taxonomy.areas]),
+        (f"{taxonomy_at}/methods.yaml", "method", [entry.name for entry in taxonomy.methods]),
+        (settings_file, "tier key", [tier.key for tier in tiers]),
+        (settings_file, "matrix column key", columns),
+        (settings_file, "matrix code", codes),
     ):
         _unique(errors, kind, ((file, value) for value in values))
     if settings is not None:
-        _need_all(errors, "project.yaml: exclusions", settings.exclusions, known.works, "a work key")
+        _need_all(errors, f"{settings_file}: exclusions", settings.exclusions, known.works, "a work key")
     _check_taxonomy(errors, taxonomy, known)
     for name, work in loaded_works.items():
-        _check_work(errors, f"works/{name}.yaml: ", work, known)
+        _check_work(errors, f"{works_at}/{name}.yaml: ", work, known)
     for name, resource in loaded_resources.items():
-        where = f"resources/{name}.yaml: "
+        where = f"{resources_at}/{name}.yaml: "
         if resource.described_by is not None:
             _need(errors, f"{where}described_by.work", resource.described_by.work, known.works, "a work key")
         for index, link in enumerate(resource.work_links):
@@ -509,8 +522,12 @@ def validate_records(
         every violation with file and field.
 
     """
-    errors = [f"works/{name}.yaml: key {work.key!r} differs from the file name" for name, work in works.items() if work.key != name]
-    errors += [f"resources/{name}.yaml: key {record.key!r} differs from the file name" for name, record in resources.items() if record.key != name]
+    errors = [f"{common.paths.WORKS}/{name}.yaml: key {work.key!r} differs from the file name" for name, work in works.items() if work.key != name]
+    errors += [
+        f"{common.paths.RESOURCES}/{name}.yaml: key {record.key!r} differs from the file name"
+        for name, record in resources.items()
+        if record.key != name
+    ]
     errors += _check_references(settings, taxonomy, (), works, resources)[0]
     if errors:
         lines = ["Invalid project records:", *(f"- {error}" for error in errors)]
@@ -568,6 +585,8 @@ def classification_problems(
 
     scalar("tier", value.tier, tiers)
     scalar("cluster", value.cluster, {cluster.key for cluster in taxonomy.topic_clusters})
+    if value.cluster is not None and (subthemes := [cluster.key for cluster in taxonomy.topic_clusters if cluster.parent == value.cluster]):
+        problems.append(f"cluster {value.cluster!r} has sub-themes: name one of {subthemes}")
     listed("also_clusters", value.also_clusters, {cluster.key for cluster in taxonomy.topic_clusters})
     if (value.cluster is None and value.also_clusters) or value.cluster in value.also_clusters:
         problems.append("also_clusters hold neither the primary cluster nor any cluster without a primary")
@@ -584,18 +603,18 @@ def classification_problems(
 
 
 def linked_folders(folder: Path) -> list[str]:
-    """Return a violation for each folder of `WRITE_FOLDERS` that is a symbolic link or holds `project.yaml`.
+    """Return a violation for `RECORDS` and each folder of `common.paths.WRITE_FOLDERS` that is a symbolic link or holds `records/project.yaml`.
 
     The one check of `load_project` and `project_candidates.load`: a writer that loaded the folder under its lock writes
     only into the project it locks, never through a link into another one or into another project rooted in one of
-    these folders (an entry `project.yaml` there, of any kind; nothing deeper is searched).
+    these folders (an entry `records/project.yaml` there, of any kind; nothing deeper is searched).
     """
-    paths = [folder / name for name in WRITE_FOLDERS]
-    nested = f"holds {common.locks.PROJECT_FILE}, so it is another project's folder; a writer writes only into its own project"
+    paths = [folder / name for name in (common.paths.RECORDS, *common.paths.WRITE_FOLDERS)]
+    nested = f"holds {common.paths.PROJECT_FILE}, so it is another project's folder; a writer writes only into its own project"
     return [
         f"{path.relative_to(folder).as_posix()}/: {'a symbolic link; a writer writes only into real folders' if path.is_symlink() else nested}"
         for path in paths
-        if path.is_symlink() or os.path.lexists(path / common.locks.PROJECT_FILE)
+        if path.is_symlink() or os.path.lexists(path / common.paths.PROJECT_FILE)
     ]
 
 
@@ -605,7 +624,7 @@ def load_project(folder: Path) -> Project:
     Parameters
     ----------
     folder : Path
-        Project folder with `project.yaml`, `taxonomy/`, `works/` and `resources/`.
+        Project folder with `records/` holding `project.yaml`, `taxonomy/`, `works/` and `resources/`.
 
     Returns
     -------
@@ -615,17 +634,23 @@ def load_project(folder: Path) -> Project:
     Raises
     ------
     ValueError
-        If a file is invalid or refused (`architecture.json` and its files included), a folder writers write into is a
-        symbolic link or holds `project.yaml` (`linked_folders`), or a reference does not resolve; the message lists every
-        violation with file and field. The reference checks run on every record that loaded; a check whose target data did
-        not load is skipped, and the message names the skipped checks.
+        If the folder has the layout of version 0.1.0 or its `records/` is a symbolic link (`common.paths.require_records`;
+        the only line of the message), a file is invalid or refused (`architecture.json` and its files included), `records/`
+        or a folder writers write into holds `records/project.yaml` or such a folder is a symbolic link (`linked_folders`),
+        or a reference does not resolve; the message lists every violation with file and field. The reference checks run
+        on every record that loaded; a check whose target data did not load is skipped, and the message names the
+        skipped checks.
+    FileNotFoundError
+        If `records/project.yaml` is no file, so the folder is no project folder (`common.paths.require_records`); before
+        anything is read.
 
     """
+    common.paths.require_records(folder)
     errors = linked_folders(folder)
-    settings = _read(folder / "project.yaml", TypeAdapter(schema.ProjectSettings), errors, folder)
+    settings = _read(folder / common.paths.PROJECT_FILE, TypeAdapter(schema.ProjectSettings), errors, folder)
     taxonomy, unloaded = _read_taxonomy(folder, errors)
-    works = _read_records(folder, "works", schema.Work, errors)
-    resources = _read_records(folder, "resources", schema.Resource, errors)
+    works = _read_records(folder, common.paths.WORKS, schema.Work, errors)
+    resources = _read_records(folder, common.paths.RESOURCES, schema.Resource, errors)
     if settings is None:
         unloaded.add("project")
     if None in works.values():
@@ -660,7 +685,7 @@ def dump_record(record: BaseModel | Sequence[BaseModel]) -> str:
 def write_record(path: Path, record: BaseModel | Sequence[BaseModel], *, temporary: Path | None = None) -> None:
     """Replace the file with the dump of the record, atomically; a new file is created.
 
-    A live project's writer holds its lock and passes the project's slot (`common.locks.SLOT`) as `temporary`; a writer
+    A live project's writer holds its lock and passes the project's slot (`common.paths.SLOT`) as `temporary`; a writer
     of a private staging tree passes None (a random temporary name). The lock is the caller's and is not checked here.
     """
     common.files.replace_text(path, dump_record(record), temporary=temporary)
@@ -679,23 +704,3 @@ def pdf_sources_row(values: Sequence[str]) -> str:
         msg = f"a PDF source field holds a tab or line break: {values}"
         raise ValueError(msg)
     return "\t".join(values) + "\n"
-
-
-def copy_pdf(source: Path, target: Path, sha256: str | None) -> None:
-    """Copy a PDF into a new file and, when its record holds a sha256, verify the copy against it.
-
-    Raises
-    ------
-    FileExistsError
-        If `target` exists (a dangling symlink included); it stays as it is.
-    ValueError
-        If `sha256` is set and the copy's digest differs; the copy stays at `target`.
-
-    """
-    with source.open("rb") as reading, target.open("xb") as writing:  # "x" creates the target or refuses it, never replaces a file
-        shutil.copyfileobj(reading, writing)
-    with target.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    if sha256 is not None and digest != sha256:
-        msg = f"{source}: sha256 {digest} differs from the record's {sha256}"
-        raise ValueError(msg)

@@ -50,7 +50,7 @@ def _statement(quote: str, artifact: str = "pdf") -> dict[str, Any]:
 
 def test_the_quote_rule_names_the_primary_locators_of_each_kind_of_item() -> None:
     implementation = {"legacy_id": "I2", "name": "N", "question": "Q", "task": "T", "how": _statement("how"), "transfer": _statement("premise")}
-    matrix = {"cells": {"mass": "R", "energy": "?", "momentum": "R+B"}, "locators": {"mass": _locator("cell")}}
+    matrix = {"cells": {"mass": "R", "energy": "?", "contrast": "R+B"}, "locators": {"mass": _locator("cell")}}
     evidence = {"id": "e3", "role": "experiment", "description": "d", "locators": [_locator("a"), _locator("b")]}
     work = _work(claims={"result": _statement("claim")}, matrix=matrix, implementations=[implementation], application_evidence=[evidence])
     quotes = {
@@ -59,7 +59,7 @@ def test_the_quote_rule_names_the_primary_locators_of_each_kind_of_item() -> Non
         "relations[r1]": ["q"],
         "application_evidence[e3]": ["a", "b"],
         "matrix.cells.mass": ["cell"],
-        "matrix.cells.momentum": [],  # a positive code whose locator is still absent
+        "matrix.cells.contrast": [],  # a positive code whose locator is still absent
     }
     for path, expected in quotes.items():
         assert (checks.quote_required(work, path), [locator.quote for locator in checks.primary_locators(work, path)]) == (True, expected)

@@ -3,8 +3,10 @@
 Responsibilities:
   - Read update files (`UpdateFile`: `works` entries for an existing work by `key` or a new one by `new`, and `exclude`)
     and refuse a call with every reason of every file and entry before anything is written
-  - Turn each statement `{text, quote?, page?}` into a `schema.Locator` against the work's usable PDF page texts
-    (`evidence.quotes.verify_quote`), `unverified` without a quote and `no_text` without a PDF or usable text
+  - Turn each statement `{text, quote?, page?, place?, supporting?}`, relation and matrix quote into a `schema.Locator`
+    against the work's usable PDF page texts (`evidence.quotes.verify_quote`), `unverified` without a quote and
+    `no_text` without a PDF or usable text; each further passage of a statement (`supporting`, `{quote, page?,
+    place?}`) the same way, in the given order, counted like a primary quote
   - Resolve a `new` work with OpenAlex by id or DOI, Crossref as the DOI fallback (an arXiv id by its DataCite DOI),
     name it by `project_keys.assign_names` next to the project's keys, legacy ids and PDF names, and file its given PDF
     under that name with its sha256; a resolved new work gets its publication data (`sources_publication.enrich`), a
@@ -15,13 +17,17 @@ Responsibilities:
     each work whose title is not there; the PDF is filed anyway and nothing of the warning is stored
   - Replace the given sections of a work (classification, display, claims, implementations, relations, matrix, links,
     slide) together with their stored checks and alternatives, allocating the ids of list items without one (`project_ids`),
-    and append exclusions of candidates (`candidates/exclusions.yaml`) and works (`project.yaml` `exclusions`)
-  - Write the records under the project lock with the store's atomic writes
+    and append exclusions of candidates (`records/candidates/exclusions.yaml`) and works (`records/project.yaml` `exclusions`)
+  - Write the records and each given PDF under the project lock through the project's write slot, a PDF from its bytes
+    read again before the first write, which must still have the sha256 planned (else a reason of the refusal); a new PDF
+    is written to `pdfs/<name>`, then the project's PDFs are moved into their folders (`project_pdfs.file_pdfs`)
 
 Design principles:
   - All or nothing: the records of the call pass the schema, the classification domain
-    (`project_store.classification_problems`) and the cross-file checks (`project_store.validate_records`) before the
-    first write; a refused call writes nothing
+    (`project_store.classification_problems`) and the cross-file checks (`project_store.validate_records`), the filing
+    of the projected project (stored works overlaid by the planned ones, each new PDF at `pdfs/<name>`) finds no
+    blocked target (`project_pdfs.filing_problem`), and each given PDF read again still has its planned sha256, before
+    the first write; a refused call writes nothing
   - The record models are the one validator: an update file declares only what `store` turns into record data itself
     (targets, ids, locators, a given PDF), every other value reaches `schema.Work` as given
   - No agent call and no retry: a quote's status is what the quote check gives; a failed request fails the call, but
@@ -40,8 +46,8 @@ Notes:
   A relative `pdf` path is read relative to its update file; its bytes must start with `%PDF-`. A page is a hint: the
   quote is checked on it first, then on every page; a quote found (`verified`, `verified_normalized`) or a similar
   passage (`needs_review`) is located on the page where it starts (a found quote on the hinted page, else on the first
-  page that holds it), any other status keeps the hint, and a hint outside the document counts as none. The place of a
-  located quote is its page (`page <n>`). A new work's key surnames are the last words of its authors
+  page that holds it), any other status keeps the hint, and a hint outside the document counts as none. A quote's place
+  is the agent's given place (non-blank), else for a located quote its page (`page <n>`). A new work's key surnames are the last words of its authors
   (`project_keys.display_families`), so a work needs at least one author; one that no provider resolves is stored only
   with `title` and `year` and without `identified_from`, and reported as unidentified.
 
@@ -50,7 +56,7 @@ Notes:
 import hashlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, Self
 
@@ -71,6 +77,7 @@ from llm_literature_mapping.sources import sources_typography as typography
 from . import project_candidates as candidates
 from . import project_ids as ids
 from . import project_keys as keys
+from . import project_pdfs as pdfs
 from . import project_schema as schema
 from . import project_store as store
 
@@ -94,10 +101,20 @@ class _In(BaseModel):
 class _Quote(_In):
     quote: str | None = None
     page: _Page | None = None
+    place: schema.NonBlank | None = None
+
+
+class _Passage(_In):
+    """A further quote of a statement: its quote is required."""
+
+    quote: schema.NonBlank
+    page: _Page | None = None
+    place: schema.NonBlank | None = None
 
 
 class _Statement(_Quote):
     text: str
+    supporting: list[_Passage] = []
 
 
 class _Implementation(_In):
@@ -215,11 +232,12 @@ def _refusal(errors: Sequence[str]) -> ValueError:
     return ValueError("\n".join(["store refused; nothing was written:", *(f"- {error}" for error in errors)]))
 
 
-def _locator(quote: str | None, page: int | None, entry: _Entry, statuses: Counter[str]) -> dict[str, Any]:
+def _locator(given: _Quote | _Passage, entry: _Entry, statuses: Counter[str]) -> dict[str, Any]:
     """Return the locator of a quote against the entry's usable page texts (module Notes: a page is a hint) and count its status."""
+    quote, page, place = given.quote, given.page, given.place
     source = _AGENT if entry.texts is None else schema.SourceRef(artifact="pdf", ref=entry.texts[0])
     if quote is None or entry.texts is None or not entry.texts[1]:  # no usable text gives `no_text` before any check of the quote
-        locator = schema.Locator(page=page, quote=quote, status="unverified" if quote is None else "no_text", source=source)
+        locator = schema.Locator(page=page, place=place, quote=quote, status="unverified" if quote is None else "no_text", source=source)
     else:
         pages = entry.texts[1]
         hint = page if page is not None and page <= len(pages) else None
@@ -228,13 +246,14 @@ def _locator(quote: str | None, page: int | None, entry: _Entry, statuses: Count
             check = evidence.quotes.verify_quote(quote, pages, None)
         located = check.status in inputs.ACCEPTED_STATUSES
         at = check.page if located else hint
-        locator = schema.Locator(page=at, place=f"page {at}" if located else None, quote=quote, status=check.status, source=source)
+        locator = schema.Locator(page=at, place=place or (f"page {at}" if located else None), quote=quote, status=check.status, source=source)
     statuses[locator.status] += 1
     return locator.model_dump(mode="json")
 
 
 def _statement(given: _Statement, entry: _Entry, statuses: Counter[str]) -> dict[str, Any]:
-    return {"text": given.text, "locator": _locator(given.quote, given.page, entry, statuses), "supporting": []}
+    locator = _locator(given, entry, statuses)
+    return {"text": given.text, "locator": locator, "supporting": [_locator(passage, entry, statuses) for passage in given.supporting]}
 
 
 def _apply_sections(entry: _Entry, stored: Mapping[str, Any], statuses: Counter[str]) -> None:
@@ -264,14 +283,14 @@ def _apply_sections(entry: _Entry, stored: Mapping[str, Any], statuses: Counter[
         for relation in given.relations:
             relation_id = relation.id or ids.next_id("relations", taken)
             taken.add(relation_id)
-            citing = _locator(relation.quote, relation.page, entry, statuses)
-            data["relations"].append(relation.model_dump(mode="json", exclude={"quote", "page"}) | {"id": relation_id, "citing": citing})
+            citing = _locator(relation, entry, statuses)
+            data["relations"].append(relation.model_dump(mode="json", exclude={"quote", "page", "place"}) | {"id": relation_id, "citing": citing})
     if (matrix := given.matrix) is not None:
         data["matrix"] = {
             "scope": None if matrix.scope is None else _statement(matrix.scope, entry, statuses),
             "cells": matrix.cells,
             "labels": matrix.labels,
-            "locators": {column: _locator(quoted.quote, quoted.page, entry, statuses) for column, quoted in matrix.quotes.items()},
+            "locators": {column: _locator(quoted, entry, statuses) for column, quoted in matrix.quotes.items()},
         }
     if given.links is not None:
         data["links"] = given.links.model_dump(mode="json")
@@ -353,6 +372,14 @@ def _read_pdf(entry: _Entry, held: Mapping[str, str]) -> list[str]:
     return problems + ([f"its PDF is the PDF of {held[entry.pdf[1]]}"] if entry.pdf[1] in held else [])
 
 
+def _planned_bytes(source: Path, sha256: str, errors: list[str]) -> bytes:
+    """Return the bytes of a planned PDF read again, after appending a reason when they differ from the sha256 planned (the file changed since)."""
+    data = source.read_bytes()
+    if (digest := hashlib.sha256(data).hexdigest()) != sha256:
+        errors.append(f"{source}: sha256 {digest} differs from the planned {sha256}; the file changed after planning")
+    return data
+
+
 def _attach(entry: _Entry, project: store.Project, files: Sequence[str], held: dict[str, str]) -> list[str]:
     """Plan the given PDF of an existing work without PDF under the import's attached name; return the problems."""
     key, pdf = entry.data["key"], entry.data["metadata"].get("pdf")
@@ -375,7 +402,7 @@ def _plan_new(
     held = {schema.normalize_doi(work.metadata.doi): f"work {key}" for key, work in works if work.metadata.doi}
     held |= {work.metadata.openalex_id: f"work {key}" for key, work in works if work.metadata.openalex_id}
     held |= {work.metadata.pdf.sha256: f"work {key}" for key, work in works if work.metadata.pdf and work.metadata.pdf.sha256}
-    files = [path.name for path in (folder / "pdfs").iterdir()] if (folder / "pdfs").is_dir() else []
+    files = list(pdfs.pdf_files(folder))
     named: list[tuple[_Entry, tuple[int | None, keys.CitationAuthors, str]]] = []
     for index, entry in enumerate(entries):
         if (new := entry.given.new) is None:
@@ -484,8 +511,9 @@ def store_files(folder: Path, cache: Path, paths: Sequence[Path], *, env: Mappin
     Raises
     ------
     ValueError
-        If a file, an entry or the resulting records are refused (the message lists every reason; nothing is written),
-        or the project does not load.
+        If a file, an entry, a given PDF whose file no longer has its planned sha256, the resulting records or a
+        blocked place of their PDFs (`project_pdfs.filing_problem`, checked once the records pass) are refused (the
+        message lists every reason found; nothing is written), or the project does not load.
     common.locks.LockError
         If another writer holds the project lock, or the cache folder lies inside a project.
     http.SourceError
@@ -516,22 +544,29 @@ def store_files(folder: Path, cache: Path, paths: Sequence[Path], *, env: Mappin
                 lookups += [f"{data['key']}: {warning}"] if warning else []
         works, statuses, warnings = _plan_works(entries, project, folder, cache, errors)
         excluded = _exclusions(files, project, ledger, errors)
+        projected = replace(project, works={**project.works, **works})  # the project the writes give
         try:
-            store.validate_records(project.settings, project.taxonomy, {**project.works, **works}, project.resources)
+            store.validate_records(project.settings, project.taxonomy, projected.works, project.resources)
         except ValueError as error:
             errors.append(str(error))
+        else:  # only records that pass give their PDF folders (a cluster outside the taxonomy has none)
+            written = [entry.data["metadata"]["pdf"]["name"] for entry in entries if entry.pdf is not None]
+            if (problem := pdfs.filing_problem(folder, projected, written)) is not None:
+                errors.append(problem)
+        # each planned PDF read again before the first write: a changed one refuses the call, the writes file the bytes checked
+        planned = [(entry.data["metadata"]["pdf"]["name"], _planned_bytes(*entry.pdf, errors)) for entry in entries if entry.pdf is not None]
         if errors:
             raise _refusal(errors)
-        slot = folder / common.locks.SLOT
-        common.files.ensure_folders(folder / "pdfs")
-        for entry in entries:
-            if entry.pdf is not None:
-                store.copy_pdf(entry.pdf[0], folder / "pdfs" / entry.data["metadata"]["pdf"]["name"], entry.pdf[1])
+        slot = folder / common.paths.SLOT
+        common.files.ensure_folders(folder / common.paths.PDFS)
+        for name, content in planned:
+            common.files.write_new_bytes(folder / common.paths.PDFS / name, content, temporary=slot)
         for key, work in works.items():
-            store.write_record(folder / "works" / f"{key}.yaml", work, temporary=slot)
+            store.write_record(folder / common.paths.WORKS / f"{key}.yaml", work, temporary=slot)
         for candidate in excluded[0]:
             ledger = candidates.exclude(folder, ledger, candidate, _EXCLUDED)
         if excluded[1]:
             settings = project.settings.model_copy(update={"exclusions": [*project.settings.exclusions, *excluded[1]]})
-            store.write_record(folder / "project.yaml", settings, temporary=slot)
+            store.write_record(folder / common.paths.PROJECT_FILE, settings, temporary=slot)
+        pdfs.file_pdfs(folder, store.load_project(folder))
     return Stored(tuple(entry.line for entry in entries), dict(sorted(statuses.items())), (*excluded[0], *excluded[1]), (*lookups, *warnings))

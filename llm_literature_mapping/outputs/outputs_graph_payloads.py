@@ -1,11 +1,10 @@
-"""Adapter from the projection and the overview geometry onto the payloads the literature-network renderer reads (REFERENCE.md sections 7, 8).
+"""Adapter from the projection and the overview geometry onto the payloads the literature-network renderer reads (REFERENCE.md section 6).
 
 Responsibilities:
-  - Map a projection (`outputs_graph_data`) and its overview geometry (`outputs_graph_layout`) onto the payload shapes of
-    `outputs_legacy_dataset.project_payloads`, the specification of the renderer's `dataset`, `clusterAtlas`,
-    `paperWebAccess` and matrix legend (`page_payloads`)
-  - Add what the renderer needs beyond those shapes: the build-time positions, regions, captions and routes of the
-    geometry, the evidence status of every shown item with its locators (decision 3), the contribution of a work, the
+  - Map a projection (`outputs_graph_data`) and its overview geometry (`outputs_graph_layout`) onto the renderer's
+    `dataset`, `clusterAtlas`, `paperWebAccess` and matrix legend (`page_payloads`)
+  - Add what the renderer needs beyond those tables: the build-time positions, regions, captions and routes of the
+    geometry, the evidence status of every shown item with its locators, the contribution of a work, the
     colouring the page starts with (`ui.paperColors`, year or tier) and the project's labels in its language
   - Add the project's architecture extension as `architecture` when it has one (module notes)
 
@@ -14,44 +13,50 @@ Design principles:
   - The adapter adds no data of its own: every value is a projection or geometry value, a fixed word of the project
     language, or derived from them by the rules in the notes
   - Page ids are the projection's node ids, so the geometry, the atlas and the rows join without a translation table
-  - Only fields the renderer reads are written; the payloads stay the bridge's shapes for those fields
+  - Only fields the renderer reads are written
 
 This module does NOT:
   - Load a project, compute statuses or geometry, or render or write the page (`outputs_graph_page`)
-  - Read the legacy sidecar or a relation's legacy position
 
 Notes:
-  Differences from `project_payloads` for the same project (the closed list the parity test checks):
+  Rules of the payloads:
     1. Ids: every row, key and reference uses the projection's node id (work key, `resource:`, `question:`,
-      `group:`, `block:` plus the encoded key) instead of the legacy id; assignment (`comparisons`) and component-use
+      `group:`, `block:` plus the encoded key), not the record's `legacy_id`; assignment (`comparisons`) and component-use
       rows carry their block's node id in `block`, its name only for display.
-    2. Texts and titles are bare: the D2 markers (` [ungeprüft]` and the bibliography label) are replaced by the status
-      fields of decision 3 (`outputs_checks`): `bibliographyFound` and `contribution` on a paper, `item` (the evidence
-      item id) on every relation, idea, use and resource connection row (`workItem` for a resource's describing work),
-      and `evidence` (owner -> items with path, label, text, status and locators); a derived idea target's label is the
-      word of the project language.
-    3. Matrix: the conservation keys are the matrix column keys (no migration `graph_columns`); the empty cell keeps
-      `EMPTY_CELL` with a label of the project language.
-    4. Sidecar-only values are derived: `dateKey` from the publication date (YYYYMMDD, YYYYMM00, else year * 10000,
+    2. Texts and titles are bare, without a status marker (` [unverified]`, the bibliography label); the status fields
+      of `outputs_checks` carry the state: `bibliographyFound` and `contribution` on a
+      paper, `item` (the evidence item id) on every relation, idea, use and resource connection row (`workItem` for a
+      resource's describing work), and `evidence` (owner -> items with path, label, text, status, locators and further passages `supporting`, each
+      passage with its stored status); a place equal to the store's fallback `page <page>` is sent empty; a derived
+      idea target's label is the word of the project language.
+    3. Matrix: the matrix keys are the matrix column keys; the empty cell keeps
+      `EMPTY_CELL` with a label of the project language; `ui.codeColours` maps each code that has a colour to its
+      `light` and `dark` value.
+    4. Derived values: `dateKey` from the publication date (YYYYMMDD, YYYYMM00, else year * 10000,
       else 0), `dateRank` from the projection's chronology (newest first), `methodPaths` from the hierarchy relations
       (question <- guiding group that is no child of another of its groups, then child groups down to the member
       blocks that hold an assignment of the question's task, sorted), the atlas entries of non-work nodes
       from the projection's placement; `basis`, guide `groups` and `methodBranches` are not written.
     5. Relation tables: per (work, target) pair the relation with the smallest id is the `edges` row, later ones are
-      `additionalPaperRoles` rows; role `adopts` is an `inheritance` row (without the legacy implementation endpoints
+      `additionalPaperRoles` rows; role `adopts` is an `inheritance` row (without implementation endpoints
       and component labels), role `uses_block` a `componentUses` row; rows, also a resource's connections, are in
       relation-id order and assignment rows of an implementation in (block, task) order; a relation the projection
       diagnoses as a self-reference has no row, so the page draws no edge for it.
     6. Resource sources: a row's `source` is the resource's `origin_url`, a connection's its link's origin.
-    7. PDF names are percent-encoded after `pdf_base`; without `pdf_base` no PDF link is written.
-    8. Fields the renderer does not read are not written (`physics`, `methodBranches`, `appendedApproaches`, idea
-      families, task, transfer and physics fields, `tableSlide`, code and weight states, further claims, slide fields,
-      method group guides, members and children, `publicationAccess`, `drumEvidence`).
-    9. The resource kind is the record's (`industrial`, not the bridge's `industry`); the renderer keys its shapes by it.
+    7. A PDF link is `pdf_base` plus the PDF's path below `pdfs/` (`pdf_paths`), percent-encoded with `/` kept; without
+      `pdf_base`, or for a PDF record without a file in `pdf_paths`, no PDF link is written.
+    8. Fields the renderer does not read are not written (`methodBranches`, task and transfer fields,
+      `tableSlide`, code and weight states, further claims, slide fields, method group guides, members and children,
+      `publicationAccess`).
+    9. The resource kind is the record's (`industrial`); the renderer keys its shapes by it.
   Atlas: `groups` holds one entry per region of the geometry (page key: the cluster key, the Unassigned region under
-  `outputs_graph_layout.unassigned_key`) with the ellipse, its caption (lines and box; the page paints it at a fixed
-  screen size) and the colour of its index in the taxonomy order; `of` maps every node to its page key, `also` every
-  work to its further clusters, `positions` every node to its centre, `labels` every labelled node to its label lines,
+  `outputs_graph_layout.unassigned_key`) with its centre (`x`, `y`, where the page moves its camera), its `outline`
+  (list of [x, y]), its caption (lines and box; the page paints it at a fixed screen size) and the colour of its index
+  in the taxonomy order; `subregions` holds one entry per sub-theme region of the geometry by sub-theme key (label, the
+  page key and colour of its cluster, the `outline`, the caption `anchor` [x, y] and its caption lines, which the page
+  paints only when zoomed in, the last line just above the anchor); `of` maps every node to its page key, `also` every
+  work to its further clusters, `sub` every node of a sub-theme to that sub-theme's label (`<label> · <second label>`
+  with a second sub-theme), `positions` every node to its centre, `labels` every labelled node to its label lines,
   their roles and its box (`labelMetrics`: the font size, line height and halo of every role); `paths` are the
   geometry's routes by `<source>|<target>`.
   Architecture: the document of `project_architecture` with its aliases, without unset (null) optional values, its figure
@@ -75,7 +80,7 @@ from . import outputs_checks as checks
 from . import outputs_graph_data as graph_data
 from . import outputs_graph_layout as graph_layout
 
-EMPTY_CELL = "keine Angabe"  # the renderer's key of a matrix cell without code (as in `outputs_legacy_dataset`)
+EMPTY_CELL = "keine Angabe"  # the renderer's key of a matrix cell without code
 CLUSTER_COLOURS = 8  # cluster palette of the CSS asset (`--graph-cluster-<i>`), repeated beyond
 TIER_COLOURS = 5  # tier palette of the CSS asset (`--graph-tier-<i>-*`), the last colour repeated beyond
 _IMPLEMENTATION = re.compile(r"implementations\[([^\]]+)\]")
@@ -89,7 +94,7 @@ _PAGE_WEIGHTS: Mapping[str, schema.WeightKey] = {  # renderer edge type -> weigh
     "resourceDoc": "describes",
     "resourceLink": "refers",
 }
-# Words of the project language: the status display (decision 3) and the item labels of the status panel.
+# Words of the project language: the status display and the item labels of the status panel.
 _WORDS: Mapping[str, Mapping[str, Any]] = {
     "de": {
         "check": {
@@ -98,15 +103,17 @@ _WORDS: Mapping[str, Mapping[str, Any]] = {
             **checks.STATUS_LABELS["de"],
             "status": dict(checks.STATUS_LABELS["de"]),
             "hint": {
-                "verified": "Jedes Zitat steht wörtlich im PDF-Text.",
-                "unverified": "Mindestens ein Zitat ist nicht wörtlich im PDF-Text bestätigt.",
+                "verified": "Jedes Hauptzitat steht wörtlich im PDF-Text.",
+                "unverified": "Mindestens ein Hauptzitat ist nicht wörtlich im PDF-Text bestätigt.",
                 "missing": "Mindestens einem Beleg fehlt das Zitat.",
             },
             "classification": "Einordnung",
             "bibliography": "Bibliografie",
             "notFound": checks.BIBLIOGRAPHY_LABELS["de"],
-            "page": "S.",
+            "page": "Seite",
             "noQuote": "Zitat fehlt",
+            "furtherOne": "+1 weitere Stelle",  # the summary of an item's further passages; `{n}` is their count
+            "furtherMany": "+{n} weitere Stellen",
             "area": "Bereich",
             "contribution": "Beitragsart",
             "method": "Methode",
@@ -142,15 +149,17 @@ _WORDS: Mapping[str, Mapping[str, Any]] = {
             **checks.STATUS_LABELS["en"],
             "status": dict(checks.STATUS_LABELS["en"]),
             "hint": {
-                "verified": "Every quote stands verbatim in the PDF text.",
-                "unverified": "At least one quote is not confirmed verbatim in the PDF text.",
+                "verified": "Every primary quote stands verbatim in the PDF text.",
+                "unverified": "At least one primary quote is not confirmed verbatim in the PDF text.",
                 "missing": "At least one item lacks its quote.",
             },
             "classification": "Classification",
             "bibliography": "Bibliography",
             "notFound": checks.BIBLIOGRAPHY_LABELS["en"],
-            "page": "p.",
+            "page": "page",
             "noQuote": "quote missing",
+            "furtherOne": "+1 further passage",
+            "furtherMany": "+{n} further passages",
             "area": "Area",
             "contribution": "Contribution",
             "method": "Method",
@@ -186,6 +195,11 @@ def _link(link: graph_data.LinkView) -> dict[str, Any]:
     return {"label": link.label, "url": link.url} | ({"kind": link.kind} if link.kind is not None else {})
 
 
+def _place(view: graph_data.LocatorView) -> str | None:
+    """Return the place of an evidence locator, empty when it is the store's fallback `page <page>`, so the page shows the page once."""
+    return "" if view.page is not None and view.place == f"page {view.page}" else view.place
+
+
 def _date_key(work: graph_data.WorkFacts) -> int:
     """Return the renderer's date key (module notes, difference 4)."""
     parts = (work.date or "").split("-")
@@ -198,8 +212,8 @@ def _date_key(work: graph_data.WorkFacts) -> int:
 class _Adapter:
     """State of one mapping: the projection by id, its evidence and relations by owner, and the words of its language."""
 
-    def __init__(self, graph: graph_data.GraphData, pdf_base: str | None) -> None:
-        self.graph, self.pdf_base, self.words = graph, pdf_base, _WORDS[graph.language]
+    def __init__(self, graph: graph_data.GraphData, pdf_base: str | None, pdf_paths: Mapping[str, str]) -> None:
+        self.graph, self.pdf_base, self.pdf_paths, self.words = graph, pdf_base, pdf_paths, _WORDS[graph.language]
         self.nodes = {node.id: node for node in graph.nodes}
         self.works = {node.id: node.work for node in graph.nodes if node.work is not None}
         self.evidence = {item.id: item for item in graph.evidence}
@@ -208,6 +222,13 @@ class _Adapter:
         vocabulary = graph.vocabulary
         self.columns = dict(vocabulary.matrix_columns)
         self.matrix_label = vocabulary.matrix_label or ""
+
+    def spot(self, view: graph_data.LocatorView | None) -> str:
+        """Return the place beside a page link that shows a fixed text for an empty place: the store's fallback in the page's language."""
+        if view is None:
+            return ""
+        fallback = view.page is not None and view.place == f"page {view.page}"
+        return f"{self.words['check']['page']} {view.page}" if fallback else view.place or ""
 
     def first(self, identifier: str) -> graph_data.LocatorView | None:
         item = self.evidence.get(identifier)
@@ -218,7 +239,8 @@ class _Adapter:
         return item.text if item is not None else None
 
     def pdf(self, work: graph_data.WorkFacts) -> str:
-        return self.pdf_base + quote(work.pdf) if work.pdf is not None and self.pdf_base is not None else ""
+        path = self.pdf_paths.get(work.pdf) if work.pdf is not None else None
+        return self.pdf_base + quote(path) if path is not None and self.pdf_base is not None else ""
 
     def label(self, item: graph_data.EvidenceItem) -> str:
         """Return the panel label of an evidence item: its record name, else the word of its path."""
@@ -254,7 +276,7 @@ class _Adapter:
             "web": work.url or "",
             "pdf": self.pdf(work),
             "core": work.core,
-            "conservation": cells,
+            "matrix": cells,
             "shortMethod": work.method_short or "",
             "tags": list(work.method_tags),
             "publicationDate": work.date or "",
@@ -281,7 +303,7 @@ class _Adapter:
             "question": item.question,
             "how": how.text,
             "paperPage": locator.page if locator else None,
-            "paperSpot": (locator.place if locator else None) or "",
+            "paperSpot": (_place(locator) or "") if locator else "",  # shown beside a PDF link to its page
             "target": target,
             "item": identifier,
         }
@@ -295,7 +317,7 @@ class _Adapter:
             if relation.id in self.loops:  # a diagnosed self-reference gets no row (module notes, difference 5)
                 continue
             citing = self.first(relation.id)
-            page, place = (citing.page, citing.place or "") if citing else (None, "")
+            page, place = (citing.page, self.spot(citing)) if citing else (None, "")
             target = self.nodes.get(relation.target)
             if relation.kind == "assignment":
                 found = _IMPLEMENTATION.match(relation.item)
@@ -307,18 +329,19 @@ class _Adapter:
                 evidence = [found.group(1) for name in relation.evidence if (found := _IMPLEMENTATION.search(name))]
                 tables["componentHierarchy"].append({"a": relation.target, "b": relation.source, "d": relation.text, "evidence": evidence})
             elif relation.kind == "relation" and relation.role == "uses_block" and target is not None:
-                row: dict[str, Any] = {"paper": relation.source, "group": target.label, "block": target.id, "pg": page, "label": place}
+                label = (_place(citing) or "") if citing else ""  # shown beside a PDF link to its page
+                row: dict[str, Any] = {"paper": relation.source, "group": target.label, "block": target.id, "pg": page, "label": label}
                 tables["componentUses"].append(row | {"how": relation.text, "item": relation.id})
             elif relation.kind == "relation" and relation.role == "adopts":
                 cited = relation.cited
                 row = {"citing": relation.source, "cited": relation.target, "page": page, "detail": relation.text, "citingLabel": place}
-                row |= {"sourcePage": cited.page if cited else None, "sourceLabel": (cited.place if cited else None) or ""}
+                row |= {"sourcePage": cited.page if cited else None, "sourceLabel": self.spot(cited)}
                 tables["inheritance"].append(row | {"item": relation.id})
             elif relation.kind == "relation":
                 row = {"f": relation.target, "to": relation.source, "t": relation.role, "pg": page, "d": relation.text}
                 row |= {"citingAnchor": {"pg": page, "label": place}}
                 if relation.cited is not None:
-                    row["sourceAnchor"] = {"pg": relation.cited.page, "label": relation.cited.place or ""}
+                    row["sourceAnchor"] = {"pg": relation.cited.page, "label": self.spot(relation.cited)}
                 pair = (relation.source, relation.target)
                 tables["edges" if pair not in seen else "additionalPaperRoles"].append(row | {"item": relation.id})
                 seen.add(pair)
@@ -385,9 +408,10 @@ class _Adapter:
             kinds[node.kind].append(node)
         evidence: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in graph.evidence:
-            locators = [{"page": view.page, "place": view.place, "quote": view.quote} for view in item.locators]
+            locators = [{"page": view.page, "place": _place(view), "quote": view.quote} for view in item.locators]
+            supporting = [{"page": view.page, "place": _place(view), "quote": view.quote, "status": view.status} for view in item.supporting]
             entry = {"path": item.path, "label": self.label(item), "text": item.text, "status": item.status, "locators": locators}
-            evidence[item.owner].append(entry)
+            evidence[item.owner].append(entry | {"supporting": supporting})
         labels: dict[str, Any] = {}
         for node, work in works:
             row = {"title": node.label, "keywords": list(work.keywords), "specificTerms": list(work.specific_terms)}
@@ -401,7 +425,7 @@ class _Adapter:
             "resources": [self.resource(node, node.resource) for node in kinds["resource"] if node.resource is not None],
             "paperLabels": labels,
             "guides": [{"id": node.id, "name": node.label, "task": node.task or ""} for node in kinds["question"]],
-            "conservationScope": {node.id: text for node, _ in works if (text := self.text(node.id, "matrix.scope")) is not None},
+            "matrixScope": {node.id: text for node, _ in works if (text := self.text(node.id, "matrix.scope")) is not None},
             "methodDescriptions": descriptions,
             "keywordGroups": {group: list(terms) for group, terms in vocabulary.keyword_groups},
             "methodGroups": [{"id": node.id, "name": node.label, "description": node.description} for node in kinds["group"]],
@@ -416,7 +440,7 @@ class _Adapter:
         }
 
     def legend(self) -> list[list[str]]:
-        """Return the matrix legend as `outputs_legacy_dataset.derive_legend` builds it, then the empty cell."""
+        """Return the matrix legend: the single codes with the first part of their meaning, the combined codes of the cells, then the empty cell."""
         single = {code: meaning.split(":", 1)[0].strip() for code, meaning in self.graph.vocabulary.matrix_codes}
         cells = {item.text for item in self.graph.evidence if item.path.startswith("matrix.cells.") and "+" in item.text}
         combined = {cell: " + ".join(single.get(part, part) for part in cell.split("+")) for cell in sorted(cells)}
@@ -433,11 +457,22 @@ class _Adapter:
             colour = "var(--graph-cluster-other)" if region.cluster is None else f"var(--graph-cluster-{index % CLUSTER_COLOURS})"
             caption = {"lines": list(region.lines), "box": list(region.box) if region.box is not None else None}
             groups[key] = {"key": key, "label": cluster.label, "short": cluster.short, "size": cluster.size, "color": colour}
-            groups[key] |= {"x": region.x, "y": region.y, "rx": region.rx, "ry": region.ry, "caption": caption}
+            groups[key] |= {"x": region.x, "y": region.y, "outline": [list(point) for point in region.outline], "caption": caption}
+        subregions = {
+            item.key: {"key": item.key, "label": item.label, "cluster": page_key[item.cluster], "color": groups[page_key[item.cluster]]["color"]}
+            | {"outline": [list(point) for point in item.outline], "anchor": list(item.anchor), "caption": list(item.lines)}
+            for item in geometry.subregions
+        }
         return {
             "groups": groups,
+            "subregions": subregions,
             "of": {node.id: page_key[node.cluster] for node in graph.nodes},
             "also": {node.id: list(node.work.also_clusters) for node in graph.nodes if node.work is not None},
+            "sub": {
+                node.id: node.subtheme if node.also_subtheme is None else f"{node.subtheme} · {node.also_subtheme}"
+                for node in graph.nodes
+                if node.subtheme is not None
+            },
             "positions": {key: [value.x, value.y] for key, value in sorted(geometry.nodes.items())},
             "labels": {
                 key: {"lines": list(value.lines), "roles": list(value.roles), "box": list(value.box)}
@@ -460,6 +495,7 @@ class _Adapter:
             "unassigned": graph.labels.unassigned,
             "unassignedKey": graph_layout.unassigned_key(graph),
             "legend": self.legend(),
+            "codeColours": {code: colour.model_dump() for code, colour in vocabulary.matrix_colours},
             "emptyCell": EMPTY_CELL,
             "emptyShort": words["empty"][1],
             "matrixLabel": self.matrix_label,
@@ -490,6 +526,7 @@ def page_payloads(
     geometry: graph_layout.OverviewGeometry,
     *,
     pdf_base: str | None,
+    pdf_paths: Mapping[str, str],
     architecture: architecture_module.Extension | None = None,
 ) -> dict[str, Any]:
     """Map a projection and its overview geometry onto the renderer's payloads.
@@ -501,7 +538,9 @@ def page_payloads(
     geometry : OverviewGeometry
         Its overview geometry (`outputs_graph_layout.compute_overview`), holding exactly the projection's nodes.
     pdf_base : str | None
-        Prefix of a filed PDF's percent-encoded name, relative to the page; None writes no PDF links.
+        Prefix of a filed PDF's percent-encoded path, relative to the page; None writes no PDF links.
+    pdf_paths : Mapping[str, str]
+        Each filed PDF's path below `pdfs/` by its name (`project_pdfs.pdf_files`); a PDF without one gets no link.
     architecture : project_architecture.Extension | None
         The project's architecture extension; None writes no `architecture` member.
 
@@ -512,7 +551,7 @@ def page_payloads(
         `architecture`, in the shapes of the module notes.
 
     """
-    adapter = _Adapter(graph, pdf_base)
+    adapter = _Adapter(graph, pdf_base, pdf_paths)
     bounds = geometry.bounds or (0.0, 0.0, 0.0, 0.0)
     web_access = {node.id: [_link(link) for link in node.work.access] for node in graph.nodes if node.work is not None and node.work.access}
     payloads = {

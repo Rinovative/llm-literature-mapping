@@ -11,7 +11,7 @@ Design principles:
     status 1 and the error on stderr
 
 This module does NOT:
-  - Choose which outputs to build (`outputs` of `project.yaml` does) or replace an earlier build
+  - Choose which outputs to build (`outputs` of `records/project.yaml` does) or replace an earlier build
 
 Notes:
   Usage (on ICE on the login node: the build holds the project lock):

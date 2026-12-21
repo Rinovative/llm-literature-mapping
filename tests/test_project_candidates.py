@@ -1,7 +1,7 @@
 """Tests of the candidate ledger: search settings, discovery routes, recording, loading and exclusions.
 
 Responsibilities:
-  - Check that settings without `search` load with its defaults, a bound refuses, and a folder without `candidates/` is
+  - Check that settings without `search` load with its defaults, a bound refuses, and a folder without `records/candidates/` is
     an empty ledger
   - Check one valid discovery per route and the refusal of a field another route uses
   - Check every outcome of `record`: new (also a candidate a work holds), seen with a new discovery (other fields as
@@ -11,13 +11,12 @@ Responsibilities:
   - Check that one load error names a stray file, a file name that is not the id, a DOI two files share (by both file
     names, also beside a wrong file name) and an exclusion of no candidate, checks the valid exclusion rows beside an
     invalid one, and refuses an exclusion file that is no list with one violation
-  - Check that `load_files` reads the named files alone (no ledger-wide rule, no other file) and lists the violations of
-    an invalid, a misnamed and a missing one, and refuses an id that is no OpenAlex id (`../W1` beside a valid `W1.yaml`
-    above the ledger) before a file is touched
-  - Check that the first write creates `candidates/` with an empty `exclusions.yaml` and leaves no staging folder or
+  - Check that `file` refuses an id that is no OpenAlex id (`../W1`, which would name a file above the ledger) before a
+    path is built
+  - Check that the first write creates `records/candidates/` with an empty `exclusions.yaml` and leaves no staging folder or
     slot, that a ledger whose exclusions file is missing, a symbolic link, a folder or malformed is refused (naming its
-    restoration), that a `candidates/` that is a symbolic link, dangling or to a whole ledger, is refused and never
-    read as an unused ledger, as is an unused ledger beside a `works/` that is one, and that a SIGKILL right before or
+    restoration), that a `records/candidates/` that is a symbolic link, dangling or to a whole ledger, is refused and never
+    read as an unused ledger, as is an unused ledger beside a `records/works/` that is one, and that a SIGKILL right before or
     after the rename of the first creation leaves no ledger or a whole empty one and no other entry in the project, on
     which the next write goes on
   - Check the exclusions, and that every writer returns the ledger `load` reads after it (the given one when it writes
@@ -49,10 +48,10 @@ SETTINGS: dict[str, Any] = {
     "title": "Demo project",
     "language": "en",
     "search_allowed": True,
-    "inclusion_criteria": ["Neural operators", "Conserved quantities"],
+    "inclusion_criteria": ["Diffusion models", "Open data"],
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
 }
-QUERY = {"run": "s1", "route": "query", "query": "neural operator mass", "rank": 3}
+QUERY = {"run": "s1", "route": "query", "query": "diffusion model mass", "rank": 3}
 REFERENCE = {"run": "s1", "route": "reference", "parent": "W9"}
 CITATION = {"run": "s2", "route": "citation", "parent": "W9"}
 SEED = {"run": "s1", "route": "seed"}  # the route of a work the fetch looked up
@@ -64,7 +63,7 @@ def candidate(candidate_id: str, doi: str | None, discovery: dict[str, Any] = QU
         {
             "id": candidate_id,
             "doi": doi,
-            "title": "A neural operator",
+            "title": "A diffusion model",
             "authors": ["Ada Lovelace"],
             "year": 2021,
             "type": "article",
@@ -95,10 +94,16 @@ def loaded(ledger: candidates.Ledger, project: Path) -> bool:
 WORKS = works("10.1000/alpha", "W100")
 
 
+@pytest.fixture(autouse=True)
+def _records(tmp_path: Path) -> None:
+    """Give the folder every test uses as its project the `records/` folder, where the ledger lies."""
+    (tmp_path / "records").mkdir()
+
+
 def test_settings_without_search_and_a_folder_without_candidates_load_unchanged(tmp_path: Path) -> None:
     settings = schema.ProjectSettings.model_validate(SETTINGS)
     assert settings.search == schema.SearchSettings()
-    assert (settings.search.depth, settings.search.pages_per_query, settings.search.parents_per_level) == (1, 2, 40)
+    assert (settings.search.pages_per_query, settings.search.parents_per_level) == (2, 40)
     assert candidates.load(tmp_path) == candidates.Ledger({}, ())
     with pytest.raises(ValidationError, match="pages_per_query"):
         schema.ProjectSettings.model_validate(SETTINGS | {"search": {"pages_per_query": 11}})
@@ -115,7 +120,7 @@ def test_a_discovery_refuses_a_field_of_another_route() -> None:
 
 
 def test_record_writes_new_appends_seen_and_skips_conflicts(tmp_path: Path) -> None:
-    path = tmp_path / "candidates" / "W1.yaml"
+    path = tmp_path / "records" / "candidates" / "W1.yaml"
     outcome, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", "10.1/a"))
     assert outcome == "new"
     assert loaded(ledger, tmp_path)
@@ -151,7 +156,7 @@ def test_record_writes_a_candidate_a_work_holds_and_holder_names_the_work(tmp_pa
 def test_record_fills_a_missing_doi_and_refuses_it_to_another_candidate(
     tmp_path: Path, discovery: dict[str, Any], discoveries: list[dict[str, Any]]
 ) -> None:
-    path = tmp_path / "candidates" / "W1.yaml"
+    path = tmp_path / "records" / "candidates" / "W1.yaml"
     _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
     found = candidate("W1", "10.1000/a", discovery, abstract="Another abstract.")
     outcome, ledger = candidates.record(tmp_path, ledger, found)
@@ -170,7 +175,7 @@ def test_record_fills_a_missing_doi_and_refuses_it_to_another_candidate(
 
 
 def test_load_names_every_violation_in_one_error(tmp_path: Path) -> None:
-    folder = tmp_path / "candidates"
+    folder = tmp_path / "records" / "candidates"
     folder.mkdir()
     store.write_record(folder / "W1.yaml", candidate("W1", "10.1/a"))
     store.write_record(folder / "W2.yaml", candidate("W2", "10.1/a"))
@@ -178,71 +183,46 @@ def test_load_names_every_violation_in_one_error(tmp_path: Path) -> None:
     (folder / "notes.txt").write_text("stray", encoding="utf-8")
     store.write_record(folder / "exclusions.yaml", [schema.CandidateExclusion(candidate="W7", reason="off topic")])
     assert sorted(violations(tmp_path)) == [
-        "- candidates/W2.yaml: doi '10.1/a' is also the doi of candidates/W1.yaml",
-        "- candidates/W3.yaml: id 'W4' differs from the file name",
-        "- candidates/exclusions.yaml: [0].candidate: 'W7' is no candidate",
-        "- candidates/notes.txt: not a ledger entry; only <id>.yaml and exclusions.yaml belong here",
+        "- records/candidates/W2.yaml: doi '10.1/a' is also the doi of records/candidates/W1.yaml",
+        "- records/candidates/W3.yaml: id 'W4' differs from the file name",
+        "- records/candidates/exclusions.yaml: [0].candidate: 'W7' is no candidate",
+        "- records/candidates/notes.txt: not a ledger entry; only <id>.yaml and exclusions.yaml belong here",
     ]
 
 
 def test_load_checks_each_exclusion_row_on_its_own_and_refuses_a_file_that_is_no_list_once(tmp_path: Path) -> None:
-    folder = tmp_path / "candidates"
+    folder = tmp_path / "records" / "candidates"
     folder.mkdir()
     store.write_record(folder / "W1.yaml", candidate("W1", None))
     rows = "- candidate: W1\n  reason: ' '\n- candidate: W9\n  reason: off topic\n- candidate: W9\n  reason: again\n"
     (folder / "exclusions.yaml").write_text(rows, encoding="utf-8")
     blank, *others = violations(tmp_path)
-    assert blank.startswith("- candidates/exclusions.yaml: [0].reason: ")
+    assert blank.startswith("- records/candidates/exclusions.yaml: [0].reason: ")
     assert others == [
-        "- candidates/exclusions.yaml: [1].candidate: 'W9' is no candidate",
-        "- candidates/exclusions.yaml: [2].candidate: 'W9' is no candidate",
-        "- candidates/exclusions.yaml: [2].candidate: 'W9' is excluded before",
+        "- records/candidates/exclusions.yaml: [1].candidate: 'W9' is no candidate",
+        "- records/candidates/exclusions.yaml: [2].candidate: 'W9' is no candidate",
+        "- records/candidates/exclusions.yaml: [2].candidate: 'W9' is excluded before",
     ]
     (folder / "exclusions.yaml").write_text("candidate: W1\nreason: off topic\n", encoding="utf-8")
-    assert [line.startswith("- candidates/exclusions.yaml: ") for line in violations(tmp_path)] == [True]
+    assert [line.startswith("- records/candidates/exclusions.yaml: ") for line in violations(tmp_path)] == [True]
 
 
 def test_load_names_a_doi_shared_by_two_files_beside_a_wrong_file_name(tmp_path: Path) -> None:
-    folder = tmp_path / "candidates"
+    folder = tmp_path / "records" / "candidates"
     folder.mkdir()
     (folder / "exclusions.yaml").write_text("[]\n", encoding="utf-8")
     for name in ("W1", "W2"):
         store.write_record(folder / f"{name}.yaml", candidate("W1", "10.1000/beta"))
     assert violations(tmp_path) == [
-        "- candidates/W2.yaml: id 'W1' differs from the file name",
-        "- candidates/W2.yaml: doi '10.1000/beta' is also the doi of candidates/W1.yaml",
+        "- records/candidates/W2.yaml: id 'W1' differs from the file name",
+        "- records/candidates/W2.yaml: doi '10.1000/beta' is also the doi of records/candidates/W1.yaml",
     ]
 
 
-def test_load_files_reads_the_named_files_alone_and_names_every_violation(tmp_path: Path) -> None:
-    folder = tmp_path / "candidates"
-    folder.mkdir()
-    for name in ("W1", "W2"):
-        store.write_record(folder / f"{name}.yaml", candidate(name, "10.1/a"))  # a DOI two files share is no concern of `load_files`
-    store.write_record(folder / "W3.yaml", candidate("W4", None))
-    (folder / "W5.yaml").write_text("id: [unclosed", encoding="utf-8")
-    (folder / "exclusions.yaml").write_text("not: a list", encoding="utf-8")
-    assert dict(candidates.load_files(tmp_path, ["W2", "W1", "W2"])) == {"W2": candidate("W2", "10.1/a"), "W1": candidate("W1", "10.1/a")}
-    with pytest.raises(ValueError, match="Invalid candidate files") as caught:
-        candidates.load_files(tmp_path, ["W1", "W3", "W5", "W6"])
-    lines = str(caught.value).splitlines()[1:]
-    assert [line.split(":")[0] for line in lines] == ["- candidates/W3.yaml", "- candidates/W5.yaml", "- candidates/W6.yaml"]
-    assert lines[0].endswith("id 'W4' differs from the file name")
-    assert lines[2].endswith("no candidate file")
-
-
-def test_load_files_refuses_an_id_that_is_no_openalex_id_before_a_file_is_touched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "candidates").mkdir()
-    store.write_record(tmp_path / "W1.yaml", candidate("W1", None))  # `candidates/../W1.yaml`: a valid candidate above the ledger
-
-    def refuse(*_: object) -> NoReturn:
-        pytest.fail("a file was touched for an id that is no OpenAlex id")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(candidates.store, "read_yaml", refuse)
-        patch.setattr(Path, "is_file", refuse)
-        with pytest.raises(ValueError, match=r"candidate ids \['\.\./W1', '\.\./W2'\] do not match"):  # every invalid id named
-            candidates.load_files(tmp_path, ["../W1", "W1", "../W2"])
+def test_file_names_the_candidate_file_of_an_openalex_id_and_refuses_any_other_id(tmp_path: Path) -> None:
+    assert candidates.file(tmp_path, "W1") == tmp_path / "records" / "candidates" / "W1.yaml"
+    with pytest.raises(ValueError, match=r"candidate id '\.\./W1' does not match"):  # no path above the ledger is built
+        candidates.file(tmp_path, "../W1")
 
 
 def test_exclude_is_written_loaded_and_refused_when_repeated(tmp_path: Path) -> None:
@@ -256,17 +236,18 @@ def test_exclude_is_written_loaded_and_refused_when_repeated(tmp_path: Path) -> 
 
 def test_the_first_write_creates_the_ledger_with_empty_exclusions_through_the_slot(tmp_path: Path) -> None:
     _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
-    assert ((tmp_path / "candidates" / "exclusions.yaml").read_text(encoding="utf-8"), ledger.exclusions) == ("[]\n", ())
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["candidates"]  # no staging folder and no slot left
+    assert ((tmp_path / "records" / "candidates" / "exclusions.yaml").read_text(encoding="utf-8"), ledger.exclusions) == ("[]\n", ())
+    assert sorted(path.name for path in (tmp_path / "records").iterdir()) == ["candidates"]  # no slot left
+    assert [path.name for path in tmp_path.iterdir()] == ["records"]  # no staging folder left
     candidates.create(tmp_path)  # an existing ledger stays as it is
-    assert sorted(path.name for path in (tmp_path / "candidates").iterdir()) == ["W1.yaml", "exclusions.yaml"]
+    assert sorted(path.name for path in (tmp_path / "records" / "candidates").iterdir()) == ["W1.yaml", "exclusions.yaml"]
 
 
 @pytest.mark.parametrize("damage", ["missing", "symbolic-link", "folder", "malformed"])
 def test_a_ledger_without_a_regular_valid_exclusions_file_is_refused(tmp_path: Path, damage: str) -> None:
     _, ledger = candidates.record(tmp_path, candidates.load(tmp_path), candidate("W1", None))
     candidates.exclude(tmp_path, ledger, "W1", "off topic")
-    owner = tmp_path / "candidates" / "exclusions.yaml"
+    owner = tmp_path / "records" / "candidates" / "exclusions.yaml"
     moved = owner.rename(tmp_path / "kept.yaml")
     {
         "missing": lambda: None,
@@ -276,7 +257,7 @@ def test_a_ledger_without_a_regular_valid_exclusions_file_is_refused(tmp_path: P
     }[damage]()
     lines = violations(tmp_path)
     assert len(lines) == 1
-    assert lines[0].startswith("- candidates/exclusions.yaml: ")
+    assert lines[0].startswith("- records/candidates/exclusions.yaml: ")
     if damage != "malformed":
         assert "restore it, or create it holding [] once the owner confirms" in lines[0]
 
@@ -287,18 +268,21 @@ def test_a_ledger_folder_that_is_a_symbolic_link_is_refused_and_never_read_as_an
     if not dangling:  # a whole ledger, but behind a link
         backing.mkdir()
         (backing / "exclusions.yaml").write_text("[]\n", encoding="utf-8")
-    (tmp_path / "candidates").symlink_to(backing, target_is_directory=True)
+    (tmp_path / "records" / "candidates").symlink_to(backing, target_is_directory=True)
     lines = violations(tmp_path)
     assert len(lines) == 1
-    assert lines[0].startswith("- candidates/: a symbolic link")
+    assert lines[0].startswith("- records/candidates/: a symbolic link")
 
 
-def test_an_unused_ledger_beside_a_write_folder_that_is_a_symbolic_link_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("link", ["records/works", "records"])
+def test_an_unused_ledger_beside_a_write_folder_or_records_that_is_a_symbolic_link_is_refused(tmp_path: Path, link: str) -> None:
     (tmp_path / "elsewhere").mkdir()
-    (tmp_path / "works").symlink_to(tmp_path / "elsewhere", target_is_directory=True)  # no `candidates` entry: an unused ledger
+    if link == "records":
+        (tmp_path / "records").rmdir()
+    (tmp_path / link).symlink_to(tmp_path / "elsewhere", target_is_directory=True)  # no `candidates` entry: an unused ledger
     lines = violations(tmp_path)
     assert len(lines) == 1
-    assert lines[0].startswith("- works/: a symbolic link")
+    assert lines[0].startswith(f"- {link}/: a symbolic link")
 
 
 _KILLED_CREATION = """
@@ -321,7 +305,7 @@ candidates.create(Path(sys.argv[1]))
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_a_kill_during_the_first_ledger_creation_leaves_no_ledger_or_a_whole_one_and_no_other_project_entry(tmp_path: Path, when: str) -> None:
     project = tmp_path / "project"
-    project.mkdir()
+    (project / "records").mkdir(parents=True)
     done = subprocess.run(  # noqa: S603 - the test's own interpreter and code
         [sys.executable, "-c", _KILLED_CREATION, str(project), when],
         cwd=Path(__file__).resolve().parents[1],
@@ -332,7 +316,8 @@ def test_a_kill_during_the_first_ledger_creation_leaves_no_ledger_or_a_whole_one
     )
     assert done.returncode == -signal.SIGKILL, done.stderr
     assert candidates.load(project) == candidates.Ledger({}, ())  # an unused ledger, or a whole one without candidates
-    assert sorted(path.name for path in project.iterdir()) == (["candidates"] if when == "after" else [])  # nothing staged inside
+    assert [path.name for path in project.iterdir()] == ["records"]  # nothing staged inside
+    assert sorted(path.name for path in (project / "records").iterdir()) == (["candidates"] if when == "after" else [])
     _, ledger = candidates.record(project, candidates.load(project), candidate("W1", None))
     assert loaded(ledger, project)
 
