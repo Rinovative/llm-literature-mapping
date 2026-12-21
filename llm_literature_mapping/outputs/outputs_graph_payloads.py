@@ -119,7 +119,7 @@ _WORDS: Mapping[str, Mapping[str, Any]] = {
             "method": "Methode",
         },
         "empty": ("Ohne Bewertung", "o. B."),
-        "target": {"pdf": "Original-PDF", "web": "Publikationsseite"},  # the label of a derived idea target
+        "target": {"pdf": "PDF", "web": "Publikationsseite"},  # the label of a derived idea target
         "paths": {"scope": "Geltung", "setup": "Aufbau"},
         "claims": {
             "result": "Ergebnis",
@@ -165,7 +165,7 @@ _WORDS: Mapping[str, Mapping[str, Any]] = {
             "method": "Method",
         },
         "empty": ("Not rated", "n. r."),
-        "target": {"pdf": "Original PDF", "web": "Publication page"},
+        "target": {"pdf": "PDF", "web": "Publication page"},
         "paths": {"scope": "Scope", "setup": "Setup"},
         "claims": {
             "result": "Result",

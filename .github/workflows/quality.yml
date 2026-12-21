@@ -18,8 +18,12 @@ jobs:
       - name: Refuse PDFs, workbooks, decks, env and secret files anywhere in the Git history (REFERENCE.md section 1)
         shell: bash
         run: |
-          paths="$(git log --all -m --name-only --format= -z | tr '\0' '\n' | sort -u)"
-          forbidden="$(grep -E -i '\.(pdf|xlsx|pptx|env)$|(^|/)\.env\.[^/]*$|(^|/)\.?secrets/' <<< "${paths}" || [ "$?" -eq 1 ])"
+          # The demo's deck and workbook (docs/development.md, «Demo») are the only exempt paths. Paths stay
+          # NUL-delimited through both checks, so a path with a newline cannot borrow an exempt name.
+          forbidden="$(git log --all -m --name-only --format= -z \
+            | { grep -z -v -x -E 'docs/demo/diffusion\.(xlsx|pptx)' || [ "$?" -eq 1 ]; } \
+            | { grep -z -E -i '\.(pdf|xlsx|pptx|env)$|(^|/)\.env\.[^/]*$|(^|/)\.?secrets/' || [ "$?" -eq 1 ]; } \
+            | sort -z -u | tr '\0' '\n')"
           if [ -n "${forbidden}" ]; then
             printf 'These paths must never be versioned (see plugins/literature-mapping/skills/literature-mapping/REFERENCE.md section 1):\n%s\n' "${forbidden}"
             exit 1

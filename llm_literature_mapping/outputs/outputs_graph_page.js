@@ -591,7 +591,7 @@ function componentParents(id){
   for(const key of e.evidence){
    const i=ideas[key],p=papers[i.paperId];
    const url=p.pdf?p.pdf+(i.paperPage?'#page='+i.paperPage:''):p.web;
-   if(url)unique.set(url,ref(url,p.cite+(p.pdf&&i.paperPage?' · PDF-S. '+i.paperPage:'')));
+   if(url)unique.set(url,ref(url,p.cite+(p.pdf&&i.paperPage?' · PDF · Seite '+i.paperPage:'')));
   }
   return '<p>'+esc(e.d)+' '+[...unique.values()].join(' · ')+'</p>';
  }).join('')+'</details>';
@@ -1228,7 +1228,7 @@ function nodeButton(id){if(resourceById[id])return btn(longName(id),'resource',i
 function paperLocation(p,anchor,role,way){
  const hasFile=Boolean(p.pdf),page=hasFile&&anchor&&Number.isInteger(anchor.pg)&&anchor.pg>0?anchor.pg:null;
  const url=hasFile?p.pdf+(page?'#page='+page:''):p.web;
- const where=page?'PDF-S. '+page:(hasFile?'Original-PDF':'Publikationsseite');
+ const where=page?'PDF · Seite '+page:(hasFile?'PDF':'Publikationsseite');
  const description=anchor&&anchor.label||(!hasFile?'Volltext über den Verlag':(way==='from'?'Keine gesicherte Textstelle im Haupttext':'Keine spezifische Originalstelle zugeordnet'));
  return '<div class="paperLocation" data-side="'+way+'"><span class="locRole">'+esc(role)+'</span>'+ref(url,p.cite+' · '+where)+'<span class="locLabel">'+esc(description)+'</span></div>';
 }
@@ -1237,9 +1237,9 @@ function dualSources(e){
 }
 function originalNote(i){
  const p=papers[i.paperId],m=/PDF-S\.\s*(\d+)/i.exec(i.paperSpot||''),pg=m?Number(m[1]):Number(i.paperPage)||null;
- if(i.target.kind==='pdf'&&pg)return ref(i.target.url.split('#')[0]+'#page='+pg,'PDF-S. '+pg);
+ if(i.target.kind==='pdf'&&pg)return ref(i.target.url.split('#')[0]+'#page='+pg,'PDF · Seite '+pg);
  const resource=ref(i.target.url,i.target.label||'Originalquelle');
- return pg&&p.pdf?resource+' '+ref(p.pdf+'#page='+pg,'Begleitpaper · PDF-S. '+pg):resource;
+ return pg&&p.pdf?resource+' '+ref(p.pdf+'#page='+pg,'Begleitpaper · PDF · Seite '+pg):resource;
 }
 function variantRow(i,active){
  const p=papers[i.paperId];
@@ -1264,7 +1264,7 @@ function resourceEvidence(e){
  const p=papers[e.workId],r=resourceById[e.resourceId];
  const rows=e.references.map(note=>{
   const pg=Number(note.pg),anchor=p.pdf&&Number.isInteger(pg)&&pg>0?p.pdf+'#page='+pg:p.pdf||p.web;
-  const caption=p.pdf?(pg>0?'Publikation · PDF-S. '+pg:'Publikation · PDF'):'Publikationsseite';
+  const caption=p.pdf?(pg>0?'Publikation · PDF · Seite '+pg:'Publikation · PDF'):'Publikationsseite';
   const url=/^https?:\/\//i.test(note.origin||'')&&note.origin!==p.web&&!r.links.some(l=>l.url===note.origin)?note.origin:'';
   return '<div class="resourceEvidenceText">'+(note.detail?'<p>'+esc(note.detail)+'</p>':'')+checkProof(note)+
    '<div class="paperAccess">'+ref(anchor,caption)+(url?' '+ref(url,'Quellenbeleg'):'')+'</div></div>';
@@ -1291,7 +1291,7 @@ function paperInfo(p){
    return '<a href="'+esc(safeUrl(link.url))+'" target="_blank" rel="noopener" title="'+esc(link.label||label)+'">'+esc(text)+' ↗</a>';
   });
  }).join('');
- const primary=ref(p.pdf,'Original-PDF')+ref(p.web,'Publikationsseite')+assets;
+ const primary=ref(p.pdf,'PDF')+ref(p.web,'Publikationsseite')+assets;
  const extra=publicationAccess(p.id);
  return '<section class="infobox"><h2>'+esc(info.title)+'</h2><p class="paperCitation">'+esc(p.cite)+' · '+esc(p.title)+dateLabel(p)+'</p>'+
   (primary?'<div class="links primaryAccess" aria-label="Zugänge zur Arbeit">'+primary+'</div>':'')+
@@ -1326,7 +1326,7 @@ function componentUseRow(edge,showAuthor=false){
  const p=papers[edge.a],who=showAuthor?btn(p.cite,'paper',p.id,'byAuthor'):'';
  return edge.sources.map(use=>{
   const url=p.pdf&&use.pg?p.pdf+'#page='+use.pg:p.pdf||p.web;
-  const caption=p.pdf?(use.pg?'PDF-S. '+use.pg:'Original-PDF'):'Publikationsseite';
+  const caption=p.pdf?(use.pg?'PDF · Seite '+use.pg:'PDF'):'Publikationsseite';
   return '<div class="useRow"><div>'+who+'<span class="useRole">Methodisch verwendet</span></div><div>'+esc(use.how)+'<div class="muted">'+esc(use.label)+'</div>'+checkProof(use)+'</div><div>'+ref(url,caption)+'</div></div>';
  }).join('');
 }
@@ -1370,8 +1370,8 @@ function workPassage(paper,entry){
  const locator=v&&v.target.kind==='pdf'?/^PDF-S\.\s*(\d+)([–-]\d+)?(?:\s*·\s*)?/.exec(citation):null;
  const note=locator?citation.slice(locator[0].length):citation;
  const url=u&&(paper.pdf&&u.pg?paper.pdf+'#page='+u.pg:paper.pdf||paper.web);
- const links=locator?ref(v.target.url.split('#')[0]+'#page='+locator[1],'PDF-S. '+locator[1]+(locator[2]||'')):
-  v?originalNote(v):ref(url,paper.pdf?(u.pg?'PDF-S. '+u.pg:'Original-PDF'):'Publikationsseite');
+ const links=locator?ref(v.target.url.split('#')[0]+'#page='+locator[1],'PDF · Seite '+locator[1]+(locator[2]||'')):
+  v?originalNote(v):ref(url,paper.pdf?(u.pg?'PDF · Seite '+u.pg:'PDF'):'Publikationsseite');
  return '<div class="workPassage"'+(v?' data-work-variant="'+esc(v.id)+'"':' data-work-usage')+'>'+
   (title?'<div class="workPassageName">'+esc(title)+'</div>':'')+'<div>'+esc(body)+'</div>'+
   '<div class="workCitation">'+(note?'<span>'+esc(note)+'</span>':'')+links+'</div>'+checkProof(v||u)+'</div>';

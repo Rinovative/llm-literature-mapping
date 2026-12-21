@@ -11,7 +11,10 @@
 # ================================
 # PDFs, built xlsx/pptx/html outputs and API keys live outside the checkout;
 # CI refuses PDF, xlsx, pptx, env, secrets/ and .secrets/ paths anywhere in the
-# Git history. All patterns are case-insensitive, like the CI check.
+# Git history. All patterns are case-insensitive, like the CI check. The one
+# exception is the demo's deck and workbook in docs/demo/ (docs/development.md):
+# added once with `git add -f`, so Git tracks them while these patterns ignore
+# every other such file, and CI exempts their exact paths.
 *.[pP][dD][fF]
 *.[xX][lL][sS][xX]
 *.[pP][pP][tT][xX]

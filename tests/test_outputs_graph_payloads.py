@@ -170,7 +170,7 @@ def test_matrix_keys_contribution_and_words_follow_the_project() -> None:
     payloads = _payloads(_work(project, shared.KEYS[0], classification=classification))
     paper = payloads["dataset"]["papers"][0]
     assert (paper["matrix"], paper["contribution"]) == ({"count": "B+V", "mass": graph_payloads.EMPTY_CELL}, "Procedure")
-    assert payloads["dataset"]["ideas"][0]["target"]["label"] == "Original PDF"
+    assert payloads["dataset"]["ideas"][0]["target"]["label"] == "PDF"
     ui = payloads["ui"]
     assert ui["legend"][-1] == [graph_payloads.EMPTY_CELL, "Not rated"]
     assert (ui["check"]["title"], ui["check"]["notFound"], ui["matrixColumns"]) == (

@@ -30,7 +30,25 @@ Projects can be in English or German. The tool was developed and tested on Germa
   </tr>
 </table>
 
-The pictures show a demo project with twelve open-access arXiv papers on diffusion models for image generation.
+The pictures show a demo project with twelve open-access arXiv papers on diffusion models for image generation. [Open the demo network](https://rinovative.github.io/llm-literature-mapping/demo/diffusion.html) in your browser, or download its [deck](docs/demo/diffusion.pptx) and [workbook](docs/demo/diffusion.xlsx). The demo leaves out the PDFs; a PDF link shows where the project files the PDF.
+
+<details>
+<summary><strong>Show the demo's PDF folders</strong></summary>
+
+```text
+pdfs/
+├── 01_Foundations/
+│   ├── 2020_Ho_Jain_etal_Denoising_Diffusion_Probabilistic_Models.pdf
+│   ├── 2020_Song_SohlDickstein_etal_Score_Based_Generative_Modeling.pdf
+│   └── G_Foundations/     # the works of a tier that is not core
+│       ├── 2015_SohlDickstein_Weiss_etal_Deep_Unsupervised_Learning_using.pdf
+│       └── 2019_Song_Ermon_Generative_Modeling_by_Estimating_Gradients_of_Data.pdf
+├── 02_Sampling/           # four works
+├── 03_Guidance/           # two works
+└── 04_Architectures/      # two works
+```
+
+</details>
 
 ## ⚙️ Setup
 
@@ -89,7 +107,10 @@ Cut the .bib to the citations of my paper <paper>.aux.
 ├── .github/workflows/
 │   └── quality.yml                   # CI: history guard, lint, format, types, tests
 ├── docs/
+│   ├── demo/                         # the demo's network page, deck and workbook (GitHub Pages)
 │   ├── images/                       # pictures of this README
+│   ├── .nojekyll                     # GitHub Pages: serve docs/ as it is
+│   ├── 404.html                      # GitHub Pages: answers the demo's PDF links
 │   ├── development.md                # checkout, releases, dependencies, map layout
 │   └── ice.md                        # the ICE cluster at OST (team-internal)
 ├── ice/
