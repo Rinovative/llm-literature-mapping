@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Normalize text for comparison (Unicode NFC, ligatures, typographic quotes, dashes, soft hyphens, whitespace)
-  - Decide the locator status of a quote in three stages: exact match, exact match with line-break hyphenation undone,
-    fuzzy match
+  - Decide the locator status of a quote in three stages: exact match, exact match with line-break hyphenation undone
+    (a line-break hyphen at the hyphen of a quoted compound the document writes whole read as that hyphen), fuzzy match
   - Undo the line-break hyphenation of a raw text with every other whitespace kept (`join_wraps`), the step stage 2
     normalizes after
   - Find the page where a quote starts and detect a quote that stands on another page than the stated one
@@ -32,6 +32,18 @@ Notes:
     line end), optional spaces or tabs around at most one line break and a lowercase letter. The page boundary counts
     as one line break. A suspended hyphen at a line end before a lowercase word (`Ein-` / `und`) cannot be told apart
     and is joined too, a known false join; a quote that keeps the hyphen still matches exactly.
+    Nor can the text alone tell a compound split at its own hyphen (`classifier-` / `free`; pdfium marks that hyphen
+    with U+FFFE as well) from a split word. So for each quote, a line-break hyphen between two letters reads as one
+    hyphen-minus when the raw word around it (letters and the hyphens between them, with no letter, digit or underscore
+    next to it), read with that hyphen, is a hyphenated word of the quote (letters joined by single hyphens) that the
+    document writes whole (a bounded occurrence in a stage 1 page text, on any page) and nowhere with a hyphen missing
+    (in its pages dehyphenated by this same rule, so a closed spelling split at another place counts too). A quote
+    `classifier-free` then matches the wrapped `classifier-` / `free`, while `experi-ment` never matches `experi-` /
+    `ment`, nor `classifier-free` the wrapped `classifierf-` / `ree`, nor `state-of-the-art` a document that also writes
+    `state-of-theart`. The join elsewhere in the same quote is unchanged, and boundaries are checked in the dehyphenated
+    text, so such a quote never starts or ends inside a split word. A closed spelling split exactly at the hyphen's place
+    reads as the hyphenated word, a known reading the evidence rule accepts: the document writes the word only whole.
+    The raw word ends at another line-break hyphen, so a compound split at two line ends is missed, never misread.
     U+FFFE between a letter and a letter that is not lowercase (uppercase, titlecase or without case) reads as a real
     compound hyphen: the whole match (the mark, spaces or tabs, the line break) becomes one hyphen-minus, so `Navier`
     U+FFFE `Stokes` matches the quote `Navier-Stokes`. A real hyphen before a line break keeps the rule above. A
@@ -76,6 +88,8 @@ _TRANSLATION = str.maketrans(
 _LINE_BREAK_HYPHEN = re.compile(
     r"(?<=\w)(?:[-\N{HYPHEN}\N{NON-BREAKING HYPHEN}][ \t]*(?:\r\n|\n|\r)|\U0000fffe[ \t]*(?:\r\n|\n|\r)?)[ \t]*(?=\w)",
 )
+_COMPOUND = re.compile(r"(?<!\w)[^\W\d_]+(?:-[^\W\d_]+)+(?!\w)")  # a hyphenated word of a normalized quote (module notes)
+_WORD_HYPHENS = "-\N{HYPHEN}\N{NON-BREAKING HYPHEN}"  # the hyphens of the line-break pattern, inside a raw word
 _NUMBER = re.compile(r"(?:(?<![^\W_])[+-])?\d+(?:[.,]\d+)*")  # a sign belongs to the number unless a letter or digit precedes it
 _WORD = re.compile(r"\w+(?:'\w+)*")  # quotes and apostrophes around a word delimit it, a contraction keeps its apostrophe
 _NEGATIONS = frozenset(
@@ -112,16 +126,40 @@ def normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).translate(_TRANSLATION).split())
 
 
-def join_wraps(text: str) -> str:
+def _in_word(text: str, index: int) -> bool:
+    """Whether text[index] belongs to a raw hyphenated word: a letter, or a hyphen between two letters."""
+    char = text[index]
+    return char.isalpha() or (char in _WORD_HYPHENS and 0 < index < len(text) - 1 and text[index - 1].isalpha() and text[index + 1].isalpha())
+
+
+def _compound_at(text: str, start: int, end: int, compounds: frozenset[str]) -> bool:
+    """Whether the line-break hyphen text[start:end] stands at a hyphen of one of the given compounds (module notes)."""
+    if not compounds:
+        return False
+    left, right = start, end
+    while left > 0 and _in_word(text, left - 1):
+        left -= 1
+    while right < len(text) and _in_word(text, right):
+        right += 1
+    outside = (text[left - 1] if left > 0 else " ", text[right] if right < len(text) else " ")
+    if any(char.isalnum() or char == "_" for char in outside):
+        return False
+    return normalize(f"{text[left:start]}-{text[end:right]}") in compounds
+
+
+def join_wraps(text: str, compounds: frozenset[str] = frozenset()) -> str:
     """Return raw text in NFC with its line-break hyphenation undone (module notes) and every other whitespace kept.
 
     A letter, a line-break hyphen and a lowercase letter become the two letters joined; pdfium's mark between two other
-    letters becomes `-`; any other match stays as it is, its line break included.
+    letters becomes `-`, and so does a line-break hyphen at a hyphen of one of the given compounds; any other match stays
+    as it is, its line break included.
     """
     composed = unicodedata.normalize("NFC", text)  # composed first, so that a decomposed accented letter counts as a letter
 
     def read(match: re.Match[str]) -> str:
         before, after = composed[match.start() - 1], composed[match.end()]
+        if before.isalpha() and after.isalpha() and _compound_at(composed, match.start(), match.end(), compounds):
+            return "-"
         if before.isalpha() and after.islower():
             return ""
         return "-" if match[0][0] == "\ufffe" and before.isalpha() and after.isalpha() else match[0]  # pdfium's mark between two letters
@@ -129,9 +167,9 @@ def join_wraps(text: str) -> str:
     return _LINE_BREAK_HYPHEN.sub(read, composed)
 
 
-def _dehyphenate(text: str) -> str:
+def _dehyphenate(text: str, compounds: frozenset[str] = frozenset()) -> str:
     """Normalize raw text with line-break hyphenation undone (`join_wraps`)."""
-    return normalize(join_wraps(text))
+    return normalize(join_wraps(text, compounds))
 
 
 def _negations(text: str) -> Counter[str]:
@@ -144,19 +182,19 @@ def _ranges(texts: Sequence[str]) -> list[tuple[str, int]]:
     return [(f"{text} {texts[index + 1]}" if index + 1 < len(texts) else text, len(text)) for index, text in enumerate(texts)]
 
 
-def _dehyphenated_ranges(pages: Sequence[str]) -> list[tuple[str, int]]:
+def _dehyphenated_ranges(pages: Sequence[str], compounds: frozenset[str] = frozenset()) -> list[tuple[str, int]]:
     """Search range of every page for stage 2 with the length of the page's own part.
 
     The range is the raw text of the page and of the next page, joined by one line break for the page boundary (the
-    whitespace at both page edges dropped) and normalized with line-break hyphenation undone, so a word hyphenated at the
-    end of a page joins its continuation. The next page's own dehyphenated text ends the range unchanged, also after
-    such a join; the rest is the page's own part.
+    whitespace at both page edges dropped) and normalized with line-break hyphenation undone (`join_wraps` with the
+    compounds), so a word hyphenated at the end of a page joins its continuation. The next page's own dehyphenated text
+    ends the range unchanged, also after such a join; the rest is the page's own part.
     """
-    texts = [_dehyphenate(text) for text in pages]
+    texts = [_dehyphenate(text, compounds) for text in pages]
     ranges: list[tuple[str, int]] = []
     for index, text in enumerate(pages):
         if index + 1 < len(pages):
-            joined = _dehyphenate(f"{text.rstrip()}\n{pages[index + 1].lstrip()}")
+            joined = _dehyphenate(f"{text.rstrip()}\n{pages[index + 1].lstrip()}", compounds)
             ranges.append((joined, len(joined) - len(texts[index + 1])))
         else:
             ranges.append((texts[index], len(texts[index])))
@@ -172,6 +210,42 @@ def _bounded(text: str, start: int, end: int, quote: str) -> bool:
     if quote[0].isdigit() and (before in "+-" or (before in ".," and start > 1 and text[start - 2].isdigit())):
         return False
     return not (quote[-1].isdigit() and after in ".," and end + 1 < len(text) and text[end + 1].isdigit())
+
+
+def _occurs(word: str, texts: Sequence[str]) -> bool:
+    """Whether a bounded occurrence of the word stands in one of the texts."""
+    for text in texts:
+        start = text.find(word)
+        while start >= 0:
+            if _bounded(text, start, start + len(word), word):
+                return True
+            start = text.find(word, start + 1)
+    return False
+
+
+def _closed(word: str, texts: Sequence[str]) -> bool:
+    """Whether one of the texts holds the hyphenated word with one of its hyphens missing (bounded)."""
+    variants = re.compile("-?".join(map(re.escape, word.split("-"))))
+    for text in texts:
+        match = variants.search(text)
+        while match:
+            if match[0] != word and _bounded(text, match.start(), match.end(), word):
+                return True
+            match = variants.search(text, match.start() + 1)
+    return False
+
+
+def _compounds(needle: str, pages: Sequence[str], texts: Sequence[str]) -> frozenset[str]:
+    """Return the hyphenated words of a dehyphenated quote whose hyphen a line-break hyphen may carry (module notes).
+
+    Each word must stand whole in the stage 1 texts of the pages, and nowhere with a hyphen missing in the pages
+    dehyphenated with the quote's hyphenated words read at their hyphens.
+    """
+    candidates = frozenset(_COMPOUND.findall(needle))
+    if not candidates:
+        return candidates
+    joined = [text for text, _ in _dehyphenated_ranges(pages, candidates)]
+    return frozenset(word for word in candidates if _occurs(word, texts) and not _closed(word, joined))
 
 
 def _hit_pages(quote: str, ranges: Sequence[tuple[str, int]]) -> list[int]:
@@ -213,13 +287,15 @@ def _fuzzy(quote: str, ranges: Sequence[tuple[str, int]], searched: Sequence[int
     return max(eligible or rejected, key=lambda check: check.score)
 
 
-def _mapped(text: str, *, dehyphenate: bool) -> tuple[str, list[int], list[int]]:
-    """Return the raw text normalized as `normalize` (after `join_wraps` with `dehyphenate`) and each character's raw cluster's start and end."""
+def _mapped(text: str, *, dehyphenate: bool, compounds: frozenset[str] = frozenset()) -> tuple[str, list[int], list[int]]:
+    """Return the raw text normalized as `normalize` (after `join_wraps(text, compounds)` with `dehyphenate`) and each character's raw span."""
     joins: dict[int, tuple[int, str]] = {}  # raw start of a line-break hyphen: its raw end and what it becomes
     if dehyphenate:
         for match in _LINE_BREAK_HYPHEN.finditer(text):
             before, after = text[match.start() - 1], text[match.end()]
-            if before.isalpha() and after.islower():
+            if before.isalpha() and after.isalpha() and _compound_at(text, match.start(), match.end(), compounds):
+                joins[match.start()] = (match.end(), "-")
+            elif before.isalpha() and after.islower():
                 joins[match.start()] = (match.end(), "")
             elif match[0][0] == "￾" and before.isalpha() and after.isalpha():
                 joins[match.start()] = (match.end(), "-")
@@ -251,7 +327,9 @@ def _mapped(text: str, *, dehyphenate: bool) -> tuple[str, list[int], list[int]]
     return "".join(chars), starts, ends
 
 
-def locate_quote(quote: str, text: str, *, minimum: int = MIN_QUOTE_CHARS) -> tuple[tuple[QuoteStatus, int, int], ...]:
+def locate_quote(
+    quote: str, text: str, *, minimum: int = MIN_QUOTE_CHARS, document: Sequence[str] | None = None
+) -> tuple[tuple[QuoteStatus, int, int], ...]:
     """Return every bounded exact occurrence of a quote inside one page text alone, with its raw offsets.
 
     Parameters
@@ -262,6 +340,9 @@ def locate_quote(quote: str, text: str, *, minimum: int = MIN_QUOTE_CHARS) -> tu
         One raw page text; no next page is joined, so an occurrence that runs over a page break is not found.
     minimum : int
         The letters and digits a quote needs at least, as for `verify_quote`.
+    document : Sequence[str] | None
+        The raw page texts of the whole document, which decide as in `verify_quote` whether a line-break hyphen may
+        carry the hyphen of a hyphenated word of the quote (module notes); None decides on `text` alone.
 
     Returns
     -------
@@ -275,13 +356,16 @@ def locate_quote(quote: str, text: str, *, minimum: int = MIN_QUOTE_CHARS) -> tu
     if sum(char.isalnum() for char in normalized) < max(minimum, 1):
         return ()
     found: dict[int, tuple[QuoteStatus, int, int]] = {}
-    stages: tuple[tuple[QuoteStatus, str, bool], ...] = (("verified", normalized, False), ("verified_normalized", _dehyphenate(quote), True))
+    pages = (text,) if document is None else document
+    dehyphenated = _dehyphenate(quote)
+    compounds = _compounds(dehyphenated, pages, [normalize(page) for page in pages])
+    stages: tuple[tuple[QuoteStatus, str, bool], ...] = (("verified", normalized, False), ("verified_normalized", dehyphenated, True))
     for status, needle, dehyphenate in stages:
-        mapped, starts, ends = _mapped(text, dehyphenate=dehyphenate)
+        mapped, starts, ends = _mapped(text, dehyphenate=dehyphenate, compounds=compounds)
         start = mapped.find(needle)
         while start >= 0:
             raw = (starts[start], ends[start + len(needle) - 1])
-            passage = (_dehyphenate if dehyphenate else normalize)(text[raw[0] : raw[1]])  # the raw passage must read as the quote
+            passage = _dehyphenate(text[raw[0] : raw[1]], compounds) if dehyphenate else normalize(text[raw[0] : raw[1]])  # it must read as the quote
             if _bounded(mapped, start, start + len(needle), needle) and passage == needle:
                 found.setdefault(raw[0], (status, *raw))
             start = mapped.find(needle, start + 1)
@@ -317,7 +401,8 @@ def verify_quote(quote: str, pages: Sequence[str], page: int | None, *, minimum:
     -----
     Stages on the stated page (or on every page): `verified` for an exact match of the normalized texts,
     `verified_normalized` for an exact match once line-break hyphenation (module notes) is undone in the raw quote and
-    pages, `needs_review` for the best fuzzy window with at least `FUZZY_MIN_SCORE` whose numbers and negations equal
+    pages (a line-break hyphen at a hyphen of a quoted compound read as that hyphen under the rule of the module
+    notes), `needs_review` for the best fuzzy window with at least `FUZZY_MIN_SCORE` whose numbers and negations equal
     those of the quote. A match or window counts for the page where it starts, an exact match only between word and
     number boundaries. With a stated page and no result there, `needs_review` names another page: one with an exact
     match ("found on page N"), else the next page when the fuzzy window above starts there ("similar passage on page
@@ -334,7 +419,8 @@ def verify_quote(quote: str, pages: Sequence[str], page: int | None, *, minimum:
     ranges = _ranges(texts)
     searched = range(len(texts)) if page is None else [page - 1]
     exact = _hit_pages(normalized, ranges)
-    dehyphenated = _hit_pages(_dehyphenate(quote), _dehyphenated_ranges(pages))
+    needle = _dehyphenate(quote)
+    dehyphenated = _hit_pages(needle, _dehyphenated_ranges(pages, _compounds(needle, pages, texts)))
     stages: tuple[tuple[QuoteStatus, list[int], str], ...] = (
         ("verified", exact, "exact match"),
         ("verified_normalized", dehyphenated, "match with line-break hyphenation undone"),

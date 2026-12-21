@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-literature-mapping"
-version = "0.1.1"
+version = "0.1.2"
 description = "Agent-operated literature mapping: one evidence-checked dataset per literature project, rendered as graph, inventory and slide overview."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

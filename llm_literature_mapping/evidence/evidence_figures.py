@@ -489,7 +489,8 @@ def _render(page_object: Any, cropbox: Box, box: Box) -> _Rendered:  # noqa: ANN
 def _spans_pages(quote: str, pages: Sequence[str], page: int) -> bool:
     """Whether the quote verifies only across the break after the stated page or the one before it."""
     return any(
-        not quotes.locate_quote(quote, pages[start - 1]) and quotes.verify_quote(quote, pages, start).status in {"verified", "verified_normalized"}
+        not quotes.locate_quote(quote, pages[start - 1], document=pages)
+        and quotes.verify_quote(quote, pages, start).status in {"verified", "verified_normalized"}
         for start in (page - 1, page)
         if 1 <= start <= len(pages)
     )
@@ -505,7 +506,7 @@ def _resolve(document: Any, texts: text.PageTexts, request: FigureRequest, displ
     if not 1 <= request.page <= len(texts.pages):
         return outcome("caption_not_on_page")
     page_text = texts.pages[request.page - 1]
-    found = quotes.locate_quote(request.caption, page_text)
+    found = quotes.locate_quote(request.caption, page_text, document=texts.pages)
     if not found:
         return outcome("caption_spans_pages" if _spans_pages(request.caption, texts.pages, request.page) else "caption_not_on_page")
     status, start, end = found[0]

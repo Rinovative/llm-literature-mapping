@@ -10,6 +10,9 @@ Responsibilities:
     collapsed by normalization, a quote on the next page, fuzzy scores of part of the quote or window, signed numbers
     and quoted negations, and a rejected fuzzy hit that hides an eligible one
   - Check pdfium's mark between a letter and a non-lowercase letter read as a hyphen, and a digit or a real hyphen not
+  - Check that a compound split at its hyphen at a line end (pdfium's mark or a hyphen, with several hyphens, beside a
+    split word, under each page rule, located on one page) verifies with its hyphen only when the document writes it
+    whole and never with a hyphen missing, not across a hyphen and a space, and never from inside a split word
   - Check that joining the line-break hyphenation of a raw text (`join_wraps`) keeps every other line break
   - Check that `locate_quote` finds every bounded occurrence on one page alone and maps it onto the raw text (ligature,
     line-break hyphen, soft hyphen, a final combining mark)
@@ -36,6 +39,11 @@ PROBE = "The sensor probe was held at 5 volts during every independent test."
 SHARED = "and the results are stable across all of them in every configuration."
 STUDY = "In this study the {} was repeated with several independent seeds."
 STUDY_QUOTE = "the experiment was repeated with several independent seeds"
+GUIDANCE_QUOTE = "We train with classifier-free guidance at every noise level"
+WRAPPED_GUIDANCE = "We train with classifier-\nfree guidance at every noise level of the sampler."
+COMPOUND_WRITTEN = "Without classifier-free guidance the samples lose fidelity."  # the compound written whole elsewhere
+STATE_WRITTEN = "A state-of-the-art baseline."  # a compound with several hyphens written whole elsewhere
+ON_PAGE_2 = ("verified_normalized", 2, "match with line-break hyphenation undone")
 
 
 def test_status_set_is_closed() -> None:
@@ -127,6 +135,81 @@ def test_pdfium_marker_before_a_non_lowercase_letter_reads_as_a_hyphen(raw: str,
     assert (check.status, check.page) == (status, 1)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["classifier\ufffe\nfree", "classifier\ufffe free", "classifier\ufffefree", "classifier-\r\nfree", "classifier\N{HYPHEN}\n\tfree"],
+    ids=["marker-and-line-break", "marker-and-space", "marker-alone", "hyphen-and-crlf", "unicode-hyphen-line-break-and-tab"],
+)
+def test_compound_split_at_its_hyphen_verifies_with_the_hyphen_the_document_writes(raw: str) -> None:
+    pages = (f"We train with {raw} guidance at every noise level of the sampler.", COMPOUND_WRITTEN)
+    check = quotes.verify_quote(GUIDANCE_QUOTE, pages, 1)
+    assert (check.status, check.page) == ("verified_normalized", 1)
+    assert quotes.verify_quote(GUIDANCE_QUOTE.replace("-", ""), pages, 1).status == "verified_normalized"  # the joined reading
+
+
+def test_a_compound_split_before_an_uppercase_letter_verifies_when_written_whole() -> None:
+    pages = ("The learned model uses Navier-\nStokes in every rollout of the benchmark.", "The Navier-Stokes equations hold.")
+    check = quotes.verify_quote("The learned model uses Navier-Stokes in every rollout of the benchmark.", pages, 1)
+    assert (check.status, check.page) == ("verified_normalized", 1)
+
+
+def test_a_compound_with_several_hyphens_split_at_one_verifies_when_written_whole() -> None:
+    pages = ("We compare against a state-of-the-\nart sampler at every noise level.", STATE_WRITTEN)
+    check = quotes.verify_quote("We compare against a state-of-the-art sampler at every noise level", pages, 1)
+    assert (check.status, check.page) == ("verified_normalized", 1)
+
+
+@pytest.mark.parametrize(
+    ("pages", "quote"),
+    [
+        ((STUDY.format("experi-\nment"),), STUDY_QUOTE.replace("experiment", "experi-ment")),
+        ((WRAPPED_GUIDANCE, COMPOUND_WRITTEN, "A classifierfree variant samples faster."), GUIDANCE_QUOTE),
+        (("We compare against a state-of-theart sampler at every noise level.", STATE_WRITTEN), "We compare against a state-of-the-art sampler"),
+        ((WRAPPED_GUIDANCE.replace("-\n", "- "), COMPOUND_WRITTEN), GUIDANCE_QUOTE),
+        ((WRAPPED_GUIDANCE.replace("classifier-\nfree", "classifierf-\nree"), COMPOUND_WRITTEN), GUIDANCE_QUOTE),
+        ((WRAPPED_GUIDANCE, COMPOUND_WRITTEN, "A classifierf-\nree variant samples faster."), GUIDANCE_QUOTE),
+    ],
+    ids=[
+        "written-nowhere-else",
+        "also-written-closed",
+        "also-written-partly-closed",
+        "hyphen-and-space-without-a-line-break",
+        "split-at-another-place",
+        "also-written-closed-across-a-line-break",
+    ],
+)
+def test_a_hyphen_stands_for_a_join_only_in_a_word_written_with_it_and_never_without(pages: tuple[str, ...], quote: str) -> None:
+    assert quotes.verify_quote(quote, pages, 1).status == "needs_review"
+
+
+def test_a_compound_quote_never_starts_or_ends_inside_a_split_word() -> None:
+    starts = ("The experi-\nment uses classifier-\nfree guidance during every rollout of the sampler.", COMPOUND_WRITTEN)
+    ends = ("We use classifier-\nfree guidance in every experi-\nment of the study.", COMPOUND_WRITTEN)
+    assert quotes.verify_quote("ment uses classifier-free guidance during every rollout", starts, 1).status == "needs_review"
+    assert quotes.verify_quote("We use classifier-free guidance in every experi", ends, 1).status == "needs_review"
+
+
+def test_a_quote_with_a_split_word_and_a_split_compound_verifies() -> None:
+    pages = ("The experi-\nment used classifier-\nfree guidance at every noise level of the sampler.", COMPOUND_WRITTEN)
+    check = quotes.verify_quote("The experiment used classifier-free guidance at every noise level", pages, 1)
+    assert (check.status, check.page) == ("verified_normalized", 1)
+
+
+@pytest.mark.parametrize(
+    ("pages", "page", "expected"),
+    [
+        ((COMPOUND_WRITTEN, WRAPPED_GUIDANCE), None, ON_PAGE_2),
+        ((COMPOUND_WRITTEN, WRAPPED_GUIDANCE), 2, ON_PAGE_2),
+        ((COMPOUND_WRITTEN, WRAPPED_GUIDANCE), 1, ("needs_review", 2, "found on page 2")),
+        (("A different page.", "We train with classifier\ufffe", "free guidance at every noise level.", COMPOUND_WRITTEN), None, ON_PAGE_2),
+    ],
+    ids=["no-page", "stated-page", "other-stated-page", "across-a-page-break"],
+)
+def test_a_split_compound_follows_the_page_rules(pages: tuple[str, ...], page: int | None, expected: tuple[str, int, str]) -> None:
+    check = quotes.verify_quote(GUIDANCE_QUOTE, pages, page)
+    assert (check.status, check.page, check.reason) == expected
+
+
 def test_join_wraps_joins_a_line_break_hyphen_and_keeps_every_other_line_break() -> None:
     assert quotes.join_wraps("An experi-\nment of\nNavier-\nStokes flow") == "An experiment of\nNavier-\nStokes flow"
 
@@ -140,6 +223,10 @@ def test_locate_quote_maps_every_occurrence_on_one_page_onto_the_raw_text() -> N
     ]
     ((status, start, end),) = quotes.locate_quote("Figure 2: The fine mesh of the experiment", page)
     assert (status, page[start:end]) == ("verified_normalized", "Figure 2: The ﬁne mesh of the experi-\r\nment")
+    caption = "Figure 3: Samples with classifier-\r\nfree guidance at scale 4."
+    assert quotes.locate_quote("Figure 3: Samples with classifier-free guidance", caption) == ()  # written whole nowhere
+    ((status, start, end),) = quotes.locate_quote("Figure 3: Samples with classifier-free guidance", caption, document=(caption, COMPOUND_WRITTEN))
+    assert (status, caption[start:end]) == ("verified_normalized", "Figure 3: Samples with classifier-\r\nfree guidance")
     ((_, start, end),) = quotes.locate_quote("with softhyphen", page, minimum=1)
     assert page[start:end] == "with soft­hyphen"
     assert quotes.locate_quote("igure 2: The fine mesh of the", page) == ()  # never from inside a word

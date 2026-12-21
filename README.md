@@ -1,8 +1,10 @@
+**[Open the demo network](https://rinovative.github.io/llm-literature-mapping/demo/diffusion.html)**: twelve open-access papers on diffusion models, live in your browser.
+
 # LLM Literature Mapping
 
 **From a research question to a literature map you can check, quote by quote.** You work with an AI agent in a chat. It searches OpenAlex, fetches open-access PDFs, reads and classifies the works with you and files every statement with a quote. The code checks each quote verbatim in the PDF and marks what it cannot confirm as unverified.
 
-![The whole literature network of a demo project: four guiding questions lead through method groups and building blocks to twelve papers, grouped into four topic clusters and linked by what builds on what](docs/images/network-overview.png)
+[![The whole literature network of a demo project: four guiding questions lead through method groups and building blocks to twelve papers, grouped into four topic clusters and linked by what builds on what](docs/images/network-overview.png)](https://rinovative.github.io/llm-literature-mapping/demo/diffusion.html)
 
 ## 📌 Overview
 
