@@ -34,16 +34,16 @@ The pictures show a demo project with twelve open-access arXiv papers on diffusi
 
 ## ⚙️ Setup
 
-You need Linux or WSL, Claude Code and, optionally, a free OpenAlex API key (without one, OpenAlex serves only the first page of each query). The workspace folder must lie on a local Linux file system; under WSL keep it inside the Linux file system (for example `~/literature`), not under `/mnt/c`. `init` and the commands that write into a project refuse network file systems such as NFS (`status` only reads). The agent reads every work it files, so a project uses noticeably more of your Claude plan or API credits than an ordinary chat; on a smaller plan a larger project may take several sessions. Everything filed is kept in `records/`, so a later session picks up from there.
+You need Linux or WSL, Claude Code and, optionally, a free [OpenAlex API key](https://openalex.org/settings/api). A project uses noticeably more of your Claude plan than an ordinary chat and can take several sessions.
 
-Once, in the folder where you start every literature session:
+Once, in a Linux or WSL terminal:
 
 ```bash
 mkdir ~/literature && cd ~/literature
 claude plugin marketplace add Rinovative/llm-literature-mapping --scope project && claude plugin install literature-mapping@llm-literature-mapping --scope project
 ```
 
-Then start `claude` in that folder. On first use the agent offers to install the command `llm-literature-mapping` and does so after your yes. `claude plugin update literature-mapping` brings a newer version later.
+Then start `claude` in that folder. The agent sets up the rest, and later updates or removes the tool when you ask.
 
 ## 💬 Usage
 
