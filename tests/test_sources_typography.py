@@ -29,7 +29,7 @@ This module does NOT:
 
 import pytest
 
-from llm_literature_mapping.sources import sources_typography as typography
+from literature_evidence_map.sources import sources_typography as typography
 
 EN_DASH = "\N{EN DASH}"
 CASES = [
@@ -99,6 +99,8 @@ APART = [  # printed, its words: a space that splits no word at an accent stays 
     ("Cafe\N{COMBINING ACUTE ACCENT} Noir", ["Cafe", "Noir"]),
     ("Van \N{GRAVE ACCENT}Dyke", ["Van", "Dyke"]),  # U+0060, also LaTeX's opening quote, starts the word after
     ("Van\N{GRAVE ACCENT} Dyke", ["Van", "Dyke"]),  # or ends the word before
+    ("Ann Song\N{RING ABOVE}\r\nExample University", ["Ann", "Song", "Example", "University"]),  # a footnote mark after a name
+    ("ANN SONG\N{RING ABOVE} Example", ["ANN", "SONG", "Example"]),
 ]
 
 
@@ -125,6 +127,8 @@ def test_fold_accents_keeps_a_superscript_apart_from_a_subscript() -> None:
         "mark-ends-a-word-before-a-capital",
         "grave-starts-a-word",
         "grave-ends-a-word",
+        "footnote-mark-ends-a-name",
+        "footnote-mark-ends-a-name-in-capitals",
     ],
 )
 def test_fold_accents_keeps_every_other_word_boundary(printed: str, words: list[str]) -> None:

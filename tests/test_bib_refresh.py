@@ -25,13 +25,13 @@ from typing import Any
 import pytest
 from test_sources_identify import CROSSREF, OPENALEX, SETTINGS, TAXONOMY, FakeApi, _work, oa_work
 
-from llm_literature_mapping import cli, common
-from llm_literature_mapping.project import project_bib_refresh as bib_refresh
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
-from llm_literature_mapping.sources import sources_http as http
-from llm_literature_mapping.sources import sources_openalex as openalex
-from llm_literature_mapping.sources import sources_publication as publication
+from literature_evidence_map import cli, common
+from literature_evidence_map.project import project_bib_refresh as bib_refresh
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
+from literature_evidence_map.sources import sources_http as http
+from literature_evidence_map.sources import sources_openalex as openalex
+from literature_evidence_map.sources import sources_publication as publication
 
 DOI = "10.1000/flow"
 MESSAGE = {"DOI": DOI, "type": "journal-article", "title": ["Latent Flow"], "container-title": ["Journal of Flow"], "volume": "5"}
@@ -122,8 +122,8 @@ def test_a_failed_request_leaves_a_new_work_without_publication_data_and_warns(t
         raise TimeoutError(url)
 
     found = openalex.SourceWork("openalex", "W2", DOI, "Latent Flow", (), 2020, None, None, (), type="article")
-    data, warning = publication.enrich(http.JsonClient(tmp_path, transport=failing), found)
-    assert data is None
+    data, warning = publication.enrich(http.JsonClient(tmp_path, transport=failing), found, {"title": "Latent Flow", "year": 2020})
+    assert data == {"title": "Latent Flow", "year": 2020, "publication": None}
     assert warning.startswith("no publication data, the lookup failed: ")
     assert "TimeoutError" in warning
 
@@ -136,6 +136,7 @@ def project(tmp_path: Path) -> Path:
         (folder / "records" / name).mkdir(parents=True)
     (tmp_path / "cache").mkdir()
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     stale = _work("2020_Alpha_Flow", "Latent Flow", doi=DOI)

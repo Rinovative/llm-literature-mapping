@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping import layout
+from literature_evidence_map import layout
 
 _EDGE_TYPES = ("cites", "compares", "extends")
 _CLUSTER_SIZES = {"alpha": 12, "beta": 9, "gamma": 8, "delta": 1}

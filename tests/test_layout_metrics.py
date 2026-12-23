@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
-from llm_literature_mapping import layout
+from literature_evidence_map import layout
 
 _Node = tuple[str, float, float]  # id, x, y
 

@@ -27,9 +27,9 @@ from pathlib import Path
 import pypdfium2 as pdfium  # type: ignore[import-untyped]  # pypdfium2 ships no py.typed marker
 import pytest
 
-from llm_literature_mapping.evidence import evidence_layout as layout
-from llm_literature_mapping.evidence import evidence_ocr as ocr
-from llm_literature_mapping.evidence import evidence_text as text
+from literature_evidence_map.evidence import evidence_layout as layout
+from literature_evidence_map.evidence import evidence_ocr as ocr
+from literature_evidence_map.evidence import evidence_text as text
 
 type _Run = tuple[str, float, float, float, str]  # font (F1 Helvetica, F2 Helvetica-Bold, F3 mapped), size, x, y, text
 _ONE_POINT = 1.0  # a run set at 1 pt and scaled by its text matrix to its printed size

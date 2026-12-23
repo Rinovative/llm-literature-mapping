@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check that `init` (through the command line) writes a project that loads with the given title and language, the
-    reference edge weights, empty taxonomy files, the working folders and an empty candidate ledger, and leaves no
+    reference edge weights, empty taxonomy files, the working folders, an empty candidate ledger and no exclusion, and leaves no
     staging folder
   - Check that `init` creates exactly the entries of the layout: `outputs/`, `pdfs/`, `inbox/` and `records/` at the
     root, and in `records/` the settings and the folders the commands write into
@@ -24,10 +24,10 @@ from pathlib import Path
 
 import pytest
 
-from llm_literature_mapping import cli, common
-from llm_literature_mapping.project import project_candidates as candidates
-from llm_literature_mapping.project import project_init as init
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map import cli, common
+from literature_evidence_map.project import project_candidates as candidates
+from literature_evidence_map.project import project_init as init
+from literature_evidence_map.project import project_store as store
 
 
 @pytest.fixture(autouse=True)
@@ -44,13 +44,13 @@ def test_init_writes_a_project_that_loads(tmp_path: Path, capsys: pytest.Capture
     assert cli.main(["init", "--project", str(folder), "--title", "Demo literature", "--language", "de"]) == 0
     project = store.load_project(folder)
     settings = project.settings
-    assert (settings.schema_version, settings.name, settings.title, settings.language) == (2, "demo", "Demo literature", "de")
-    assert (settings.outputs, settings.search_allowed, settings.tiers, settings.matrix) == (["html", "xlsx", "pptx"], True, [], None)
+    assert (settings.schema_version, settings.name, settings.title, settings.language) == (3, "demo", "Demo literature", "de")
+    assert (settings.outputs, settings.search_allowed, settings.tiers, settings.matrices) == (["html", "xlsx", "pptx"], True, [], [])
     assert settings.edge_type_weights.model_dump() == dict(init.EDGE_TYPE_WEIGHTS)
     assert all(getattr(project.taxonomy, field.name) == () for field in dataclasses.fields(project.taxonomy))
     taxonomy = ("aspects", "building_blocks", "guiding_questions", "keywords", "method_families", "method_groups", "topic_clusters")
     assert sorted(path.name for path in (folder / "records" / "taxonomy").iterdir()) == [f"{name}.yaml" for name in taxonomy]
-    assert candidates.load(folder) == candidates.Ledger({}, ())
+    assert (candidates.load(folder, project.exclusions), project.exclusions) == (candidates.Ledger({}), ())
     assert [path.name for path in tmp_path.iterdir()] == ["demo"]  # no staging folder left
     assert "next:" in capsys.readouterr().out
 
@@ -61,8 +61,10 @@ def test_init_creates_exactly_the_entries_of_the_layout(tmp_path: Path) -> None:
     assert sorted(path.name for path in folder.iterdir()) == ["inbox", "outputs", "pdfs", "records"]
     assert sorted(path.name for path in (folder / "records").iterdir()) == [
         "candidates",
+        "exclusions.yaml",
         "fetched",
         "project.yaml",
+        "reading",
         "reports",
         "resources",
         "taxonomy",

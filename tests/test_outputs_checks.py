@@ -18,8 +18,8 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping.outputs import outputs_checks as rule
-from llm_literature_mapping.project import project_schema as schema
+from literature_evidence_map.outputs import outputs_checks as rule
+from literature_evidence_map.project import project_schema as schema
 
 
 def _locator(status: str = "verified", quote: str | None = "q") -> dict[str, Any]:

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "literature-evidence-map",
+  "version": "0.2.0",
+  "description": "Looks for the PDFs of the entries in the group literature-evidence-map after every sync.",
+  "homepage_url": "https://github.com/Rinovative/literature-evidence-map",
+  "applications": {
+    "zotero": {
+      "id": "literature-evidence-map@rinovative.github.io",
+      "update_url": "https://rinovative.github.io/literature-evidence-map/zotero/updates.json",
+      "strict_min_version": "7.0",
+      "strict_max_version": "11.*"
+    }
+  }
+}

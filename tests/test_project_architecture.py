@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping.project import project_architecture as architecture
+from literature_evidence_map.project import project_architecture as architecture
 
 FIGURE = '<svg viewBox="0 0 120 30"><g class="node"><path d="M1 1H60V29H1Z"/><text x="8" y="19">Stufe</text></g></svg>'
 LANES = (

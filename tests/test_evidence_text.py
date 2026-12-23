@@ -3,9 +3,12 @@
 Responsibilities:
   - Check page order and text of a small PDF with a text layer, and a PDF without one
   - Check the cache round trip, the refusal of a cache file not bound to the PDF, the extractor and its own pages
-    (substituted pages, another extractor, an older OCR extractor, another PDF, the first cache format, another shape),
-    the missing cache folder and a cache folder inside a project folder (also through a symbolic link), refused by
-    load and recovery before any file is read or written
+    (substituted pages, another extractor or one without a version, another PDF, the first cache format, another shape),
+    an intact text layer of another version and a recovery of another format counted as none (extracted again and
+    replaced, refused by the read-only load, recovered again, also when written before the lock), a recovery by other
+    package versions served and kept, as one that finished during that extraction, the missing cache folder and a cache
+    folder inside a project folder (also through a symbolic link), refused by load and recovery before any file is read
+    or written
   - Check the usable-text rule at its boundaries: a text layer with just over `GARBLED_SHARE` long tokens is garbled,
     one at the share is not, a blank one is unusable and an OCR entry is never garbled
   - Check the separator-font repair: the exact repaired page of separators that each come right after a hidden NUL and
@@ -69,12 +72,15 @@ from typing import Any, NoReturn
 
 import pytest
 
-from llm_literature_mapping.common import common_locks as locks
-from llm_literature_mapping.common import common_paths as paths
-from llm_literature_mapping.evidence import evidence_ocr as ocr
-from llm_literature_mapping.evidence import evidence_text as text
+from literature_evidence_map.common import common_locks as locks
+from literature_evidence_map.common import common_paths as paths
+from literature_evidence_map.evidence import evidence_ocr as ocr
+from literature_evidence_map.evidence import evidence_text as text
 
 RECOGNISED = "Recovered text"
+OLDER_LAYER = "text-range/1 pypdfium2/4.0.1"
+OLDER_REPAIRED = "text-range/1 space-font/0 pypdfium2/4.0.1"
+OLDER_OCR = "ocr/0 rapidocr/3.0.0 onnxruntime/1.0.0 pypdfium2/4.0.1"
 _Recognise = Callable[[Any], list[tuple[tuple[float, float, float, float], str]]]
 _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
@@ -82,8 +88,8 @@ _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _BLOCKING_RECOVERY = """
 import sys, time
 from pathlib import Path
-from llm_literature_mapping.common import common_locks as locks
-from llm_literature_mapping.evidence import evidence_ocr, evidence_text
+from literature_evidence_map.common import common_locks as locks
+from literature_evidence_map.evidence import evidence_ocr, evidence_text
 pdf, cache, started, gate = map(Path, sys.argv[1:5])
 def build(threads):
     def recognise(image):
@@ -180,8 +186,10 @@ def test_cache_round_trip_serves_the_published_file(two_page_pdf: Path, tmp_path
     [
         lambda record: {**record, "pages": ["Text of another PDF", "on two pages"]},
         lambda record: {**record, "pages": []},
-        lambda record: {**record, "extractor": "an older extractor"},
-        lambda record: {**record, "extractor": "ocr/0 rapidocr/3.10.1 onnxruntime/1.32.0 pypdfium2/5.15.2"},
+        lambda record: {**record, "extractor": "text-range/1 otherpdf/5.15.2"},
+        lambda record: {**record, "extractor": "text-range/1 pypdfium2"},
+        lambda record: {**record, "extractor": OLDER_LAYER, "pages": ["Text of another PDF", "on two pages"]},
+        lambda record: {**record, "extractor": OLDER_LAYER, "sha256": "0" * 64},
         lambda record: {**record, "sha256": "0" * 64},
         lambda record: {"sha256": record["sha256"], "pages": record["pages"]},
         lambda record: {**record, "pages": "x"},
@@ -192,7 +200,9 @@ def test_cache_round_trip_serves_the_published_file(two_page_pdf: Path, tmp_path
         "other-pages",
         "no-pages",
         "other-extractor",
-        "older-ocr-extractor",
+        "no-version",
+        "older-with-other-pages",
+        "older-of-another-pdf",
         "other-pdf",
         "first-format",
         "pages-not-a-list",
@@ -205,6 +215,58 @@ def test_tampered_cache_file_is_refused(two_page_pdf: Path, tmp_path: Path, tamp
     cache_file.write_text(json.dumps(tamper(json.loads(cache_file.read_text(encoding="utf-8")))), encoding="utf-8")
     with pytest.raises(ValueError, match="cache file"):
         text.load_page_texts(two_page_pdf, tmp_path)
+
+
+def _older(entry: Path, extractor: str) -> bytes:
+    """Rewrite an entry as the extractor of another version published it, its own page texts included, and return its bytes."""
+    pages = ["Text an earlier version read", ""]
+    record = {**json.loads(entry.read_bytes()), "extractor": extractor, "pages": pages, "pages_sha256": text._pages_sha256(pages)}
+    entry.write_text(json.dumps(record), encoding="utf-8")
+    return entry.read_bytes()
+
+
+@pytest.mark.parametrize("extractor", [OLDER_LAYER, OLDER_REPAIRED, OLDER_OCR], ids=["text-layer", "repaired", "ocr"])
+def test_an_intact_entry_of_another_version_counts_as_no_entry(two_page_pdf: Path, tmp_path: Path, extractor: str) -> None:
+    entry, current = _entry(two_page_pdf, tmp_path)
+    older = _older(entry, extractor)
+    with pytest.raises(FileNotFoundError, match="no cached page texts"):
+        text.load_page_texts(two_page_pdf, tmp_path, extract=False)
+    assert entry.read_bytes() == older  # a read-only load writes nothing
+    assert text.load_page_texts(two_page_pdf, tmp_path) == text.read_page_texts(two_page_pdf)
+    assert entry.read_bytes() == current
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+@pytest.mark.parametrize(
+    "extractor",
+    ["text-range/1 space-font/1 pypdfium2/4.0.1", "ocr/1 rapidocr/3.0.0 onnxruntime/1.0.0 pypdfium2/4.0.1"],
+    ids=["repaired", "ocr"],
+)
+def test_a_recovery_by_other_package_versions_is_served_and_kept(two_page_pdf: Path, tmp_path: Path, extractor: str) -> None:
+    entry, _ = _entry(two_page_pdf, tmp_path)
+    older = _older(entry, extractor)
+    served = text.load_page_texts(two_page_pdf, tmp_path)
+    assert (served.extractor, served.pages[0]) == (extractor, "Text an earlier version read")
+    assert text.recover_page_texts(two_page_pdf, tmp_path, threads=1) == "has_text"
+    assert entry.read_bytes() == older
+
+
+def test_a_recovery_that_finished_during_the_extraction_of_an_older_entry_is_served(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(blank_pdf, tmp_path)
+    _older(entry, OLDER_LAYER)
+    extract = text._extract
+
+    def extract_beside_a_recovery(data: bytes, sha256: str) -> text.PageTexts:
+        monkeypatch.setattr(text, "_extract", extract)
+        assert text.recover_page_texts(blank_pdf, tmp_path, threads=1) == "recovered"
+        return extract(data, sha256)
+
+    monkeypatch.setattr(text, "_extract", extract_beside_a_recovery)
+    assert text.load_page_texts(blank_pdf, tmp_path).extractor == ocr.EXTRACTOR  # not the blank text layer this load extracted
+    assert json.loads(entry.read_bytes())["extractor"] == ocr.EXTRACTOR
 
 
 def test_missing_cache_folder_is_refused(two_page_pdf: Path, tmp_path: Path) -> None:
@@ -279,6 +341,25 @@ def test_a_blank_text_layer_is_recovered_atomically(blank_pdf: Path, tmp_path: P
     assert record["pages_sha256"] == text._pages_sha256(record["pages"])
     assert built == [3]
     assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_an_older_ocr_entry_is_recovered_again_without_a_manual_step(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _substitute(monkeypatch, _reads_recognised)
+    entry, _ = _entry(blank_pdf, tmp_path)
+    _older(entry, OLDER_OCR)
+    assert text.recover_page_texts(blank_pdf, tmp_path, threads=1) == "recovered"
+    assert (json.loads(entry.read_bytes())["pages"], built) == ([RECOGNISED, RECOGNISED], [1])
+    assert [path.name for path in tmp_path.iterdir()] == [entry.name]
+
+
+def test_an_entry_another_version_wrote_before_the_lock_is_recovered(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _substitute(monkeypatch, _reads_recognised)
+    blank = text.load_page_texts(blank_pdf, tmp_path)  # what the first load of this recovery saw
+    entry = tmp_path / f"{blank.sha256}.json"
+    _older(entry, OLDER_LAYER)
+    monkeypatch.setattr(text, "load_page_texts", lambda _pdf, _cache: blank)
+    assert text.recover_page_texts(blank_pdf, tmp_path, threads=1) == "recovered"
+    assert json.loads(entry.read_bytes())["extractor"] == ocr.EXTRACTOR
 
 
 def test_a_recovered_entry_is_served(blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

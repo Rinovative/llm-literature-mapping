@@ -14,9 +14,9 @@ This module does NOT:
   - Hold an assertion or a test, or read a file
 """
 
-from llm_literature_mapping.evidence import evidence_quotes as quotes
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.evidence import evidence_quotes as quotes
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 KEYS = ("2020_Alpha_First", "2021_Beta_Second")
 
@@ -44,7 +44,7 @@ def project(language: schema.Language = "de") -> store.Project:
     )
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=1, refers=1)
     settings = schema.ProjectSettings(
-        schema_version=2, name="t", title="T", language=language, search_allowed=False, edge_type_weights=weights, matrix=matrix
+        schema_version=3, name="t", title="T", language=language, search_allowed=False, edge_type_weights=weights, matrices=[matrix]
     )
     taxonomy = store.Taxonomy(
         guiding_questions=(schema.GuidingQuestion(id="T1", name="Guide", task="Task", description="Guide text"),),
@@ -62,7 +62,7 @@ def project(language: schema.Language = "de") -> store.Project:
         task="Task",
         how=schema.Statement(text="How text", locator=locator("verified_normalized")),
         transfer=schema.Statement(text="Transfer text", locator=locator("verified")),
-        assignments=[schema.Assignment(block="A001", task="Task")],
+        assignments=[schema.Assignment(block="A001", question="T1")],
     )
     relations = [  # one per shown relation text: unverified, verified, verified_normalized, unverified
         _relation("cites", KEYS[1], "unverified", 1),

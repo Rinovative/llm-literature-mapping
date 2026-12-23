@@ -33,9 +33,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from llm_literature_mapping import layout
-from llm_literature_mapping.outputs import outputs_graph_data as graph_data
-from llm_literature_mapping.outputs import outputs_graph_layout as graph_layout
+from literature_evidence_map import layout
+from literature_evidence_map.outputs import outputs_graph_data as graph_data
+from literature_evidence_map.outputs import outputs_graph_layout as graph_layout
 
 WEIGHTS = (("cites", 1.0), ("extends", 3.0))
 _KINDS: dict[str, graph_data.NodeKind] = {"w": "work", "b": "block", "g": "group", "q": "question", "r": "resource"}

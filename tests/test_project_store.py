@@ -7,8 +7,9 @@ Responsibilities:
     files, of a write folder that holds `records/project.yaml` (another project), repeated YAML keys (also
     beside a constructor error, and in a YAML text as in its file), constructor errors (a merge key included), a key that
     differs from its file name, two files with one key and a record that claims the key of a failed file, one violation
-    per reference kind (a cell locator's column included; a repeated guiding question task and a display keyword outside
-    the terms of `keywords.yaml` too; a sub-theme accepted with a work in it, a work left in a cluster with sub-themes
+    per reference kind (a cell locator's column and the codes of a cell's own matrix
+    included; a display keyword outside the terms of `keywords.yaml` too; a
+    sub-theme accepted with a work in it, a work left in a cluster with sub-themes
     named by the classification check, and a parent that is unknown or itself a sub-theme refused), reference checks
     that still run
     beside file errors, deep method-group cycles and the atomic replacement of a file
@@ -20,7 +21,9 @@ Responsibilities:
     the slot alone, the next holder of the lock removes the slot by name only and the project loads; and that a stray
     temporary file in `records/works/` still refuses the load after that holder
   - Check that `validate_records` passes the loaded records and refuses a broken reference without reading a file
-  - Check the path, header and line of the PDF source list and the refusal of a field with a tab or line break
+  - Check that a dump leaves out the fields at their default and no other, that a project of an older format is refused
+    with one message, that a reworded guiding question keeps its assignments, the exclusion list (works and resources,
+    each once, never missing) and the family of a method
 
 Design principles:
   - The folder is written by `write_record` from validated dictionaries, so the load of that folder is itself a round trip
@@ -44,10 +47,10 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
-from llm_literature_mapping.common import common_locks as locks
-from llm_literature_mapping.common import common_paths as paths
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.common import common_locks as locks
+from literature_evidence_map.common import common_paths as paths
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 ALPHA, BETA = "2020_Alpha_Network", "2021_Beta_Method"
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "ideas/B023"}}
@@ -82,25 +85,32 @@ TRICKY_TEXTS = [
 ]
 
 SETTINGS = {
-    "schema_version": 2,
+    "schema_version": 3,
     "name": "demo",
     "title": "Demo project",
     "language": "en",
     "outputs": ["html", "xlsx"],
     "search_allowed": False,
     "inclusion_criteria": ["Diffusion models"],
-    "exclusions": [],
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
     "tiers": [
         {"key": "core", "label": "Core", "description": "Core works", "core": True},
         {"key": "other", "label": "Other", "description": "Other works", "core": False},
     ],
-    "matrix": {
-        "key": "criteria",
-        "label": "Criteria",
-        "columns": [{"key": "mass", "label": "Mass"}, {"key": "energy", "label": "Energy"}],
-        "codes": [{"code": "R", "meaning": "fixed"}, {"code": "B", "meaning": "balance"}, {"code": "?", "meaning": "unknown"}],
-    },
+    "matrices": [
+        {
+            "key": "criteria",
+            "label": "Criteria",
+            "columns": [{"key": "mass", "label": "Mass"}, {"key": "energy", "label": "Energy"}],
+            "codes": [{"code": "R", "meaning": "fixed"}, {"code": "B", "meaning": "balance"}, {"code": "?", "meaning": "unknown"}],
+        }
+    ],
+}
+TASKS = {  # a second matrix that shares the code R
+    "key": "tasks",
+    "label": "Tasks",
+    "columns": [{"key": "track", "label": "Track"}],
+    "codes": [{"code": "R", "meaning": "refined"}, {"code": "T", "meaning": "trained"}],
 }
 TAXONOMY: dict[str, tuple[type[BaseModel], list[dict[str, Any]]]] = {
     "guiding_questions": (schema.GuidingQuestion, [{"id": "T1", "name": "Question", "task": "t", "description": "d"}]),
@@ -134,7 +144,7 @@ def _implementation(legacy_id: str, block: str) -> dict[str, Any]:
         "how": {"text": "Uses a grid.", "locator": VERIFIED},
         "aspects": ["P1"],
         "transfer_aspects": ["P1"],
-        "assignments": [{"block": block, "task": "t"}],
+        "assignments": [{"block": block, "question": "T1"}],
     }
 
 
@@ -194,6 +204,7 @@ def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     for name in ("taxonomy", "works", "resources"):
         (folder / "records" / name).mkdir(parents=True, exist_ok=True)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name, (model, entries) in TAXONOMY.items():
         store.write_record(folder / "records" / "taxonomy" / f"{name}.yaml", [model.model_validate(entry) for entry in entries])
     for key, data in WORKS.items():
@@ -320,18 +331,72 @@ def test_dump_and_load_keep_every_string_exactly(project_dir: Path) -> None:
     assert store.load_project(project_dir).works[ALPHA] == work
 
 
-def test_dump_is_deterministic_and_shows_every_field(template: Path) -> None:
+def test_dump_is_deterministic_and_leaves_out_only_the_fields_at_their_default(template: Path) -> None:
     work = store.load_project(template).works[ALPHA]
     text = store.dump_record(work)
     assert text == store.dump_record(work)
     assert text.startswith(f"key: {ALPHA}\nlegacy_id: W1\nmetadata:\n  title: Alpha network\n")
-    assert "  pdf: null\n" in text
-    assert "  hardware: null\n" in text
     assert "  keywords:\n    - grid\n" in text
     assert "implementations:\n  - legacy_id: I1\n" in text
-    assert "application_evidence: []\n" in text
+    assert "links:" not in text  # a section with nothing but defaults
+    assert "application_evidence" not in text
+    assert "  pdf:" not in text
     assert f"  description: {LONG_TEXT}\n" in text  # one line, not folded
     assert "&id" not in text
+
+
+def test_a_dump_writes_every_value_whose_absence_would_not_restore_it() -> None:
+    candidate = schema.SourceCandidate(source="openalex", doi_refused=None)  # a required null
+    assert yaml.safe_load(store.dump_record(candidate)) == {"source": "openalex", "doi_refused": None}
+    empty = schema.ProjectSettings.model_validate(SETTINGS | {"claims": [], "presentation": {"slide_columns": ["method"], "xlsx_columns": []}})
+    data = yaml.safe_load(store.dump_record(empty))
+    assert (data["claims"], data["presentation"]) == ([], {"slide_columns": ["method"], "xlsx_columns": []})  # empty is no default here
+    assert schema.ProjectSettings.model_validate(data) == empty
+    cells = schema.WorkMatrix(cells={"mass": None})  # a held cell without a code
+    assert yaml.safe_load(store.dump_record(cells)) == {"cells": {"mass": None}}
+    assert (store.dump_record([]), store.dump_record([schema.MethodGroup(id="M", name="G", description="")])) == (
+        "[]\n",
+        "- id: M\n  name: G\n  description: ''\n",
+    )
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_a_project_of_an_older_format_is_refused_with_one_message(project_dir: Path, version: int) -> None:
+    mutate(project_dir, "records/project.yaml", lambda data: data.update(schema_version=version, exclusions=[ALPHA]))
+    mutate(project_dir, f"records/works/{ALPHA}.yaml", lambda data: data["implementations"][0].update(assignments=[{"block": "A1", "task": "t"}]))
+    with pytest.raises(ValueError, match=f"schema_version {version} is an older project format, no longer read") as caught:
+        store.load_project(project_dir)
+    assert len(str(caught.value).splitlines()) == 1
+
+
+def test_a_reworded_guiding_question_keeps_its_assignments(project_dir: Path) -> None:
+    second = {"id": "T2", "name": "Another", "task": "reworded", "description": "d"}
+    mutate(project_dir, "records/taxonomy/guiding_questions.yaml", lambda data: data[0].update(task="reworded", name="New name"))
+    mutate(project_dir, "records/taxonomy/guiding_questions.yaml", lambda data: data.append(second))  # two questions may share a task
+    project = store.load_project(project_dir)
+    assert [step.question for work in project.works.values() for item in work.implementations for step in item.assignments] == ["T1", "T1"]
+
+
+def test_exclusions_name_works_and_resources_each_once_and_a_missing_list_refuses(project_dir: Path) -> None:
+    path = project_dir / "records" / "exclusions.yaml"
+    excluded = [schema.Exclusion(id=name, reason=f"why {name}") for name in (ALPHA, "demo-dataset", "W77")]
+    store.write_record(path, excluded)
+    assert store.load_project(project_dir).exclusions == tuple(excluded)  # W77 is the ledger's to check
+    store.write_record(path, [*excluded, excluded[0], schema.Exclusion(id="2099_Excluded_Missing", reason="r")])
+    assert violations(project_dir) == [
+        "records/exclusions.yaml: [3].id: duplicate excluded id '2020_Alpha_Network' (first at records/exclusions.yaml: [0].id)",
+        "records/exclusions.yaml: [4].id: '2099_Excluded_Missing' is not a work key, resource key or candidate id",
+    ]
+    path.write_text(f"- id: {ALPHA}\n", encoding="utf-8")
+    assert violations(project_dir) == ["records/exclusions.yaml: [0].reason: Field required"]
+    path.unlink()
+    assert violations(project_dir) == ["records/exclusions.yaml: file is missing"]  # never read as empty
+
+
+def test_the_family_of_a_method_is_a_code_of_the_method_families(project_dir: Path) -> None:
+    methods = [schema.MethodEntry(name=name, description="d", family=family) for name, family in (("A", "F1"), ("B", None), ("C", "F9"))]
+    store.write_record(project_dir / "records" / "taxonomy" / "methods.yaml", methods)
+    assert violations(project_dir) == ["records/taxonomy/methods.yaml: C.family: 'F9' is not a method family code"]
 
 
 def test_write_record_replaces_the_file_atomically(project_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -358,8 +423,8 @@ def test_write_record_replaces_the_file_atomically(project_dir: Path, monkeypatc
 _KILLED_WRITER = """
 import os, signal, sys
 from pathlib import Path
-from llm_literature_mapping import common
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map import common
+from literature_evidence_map.project import project_store as store
 
 project, step, when, key = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 publish = getattr(os, step)
@@ -424,16 +489,6 @@ def test_the_next_holder_clears_only_the_slot_and_a_stray_temporary_file_in_work
         pass
     assert not (project_dir / paths.SLOT).exists()
     assert violations(project_dir) == ["records/works/tmpab12cd.tmp: not a record file; only <key>.yaml files belong here"]
-
-
-def test_a_pdf_source_row_is_one_tab_separated_line_and_refuses_a_tab_or_line_break() -> None:
-    assert (store.PDF_SOURCES.as_posix(), store.pdf_sources_row(store.PDF_SOURCES_HEADER)) == (
-        "records/reports/pdf_sources.tsv",
-        "key\tpdf_name\tlegacy_path\tsha256\n",
-    )
-    for field in ("a\tb.pdf", "a\nb.pdf", "a\rb.pdf"):
-        with pytest.raises(ValueError, match="a PDF source field holds a tab or line break"):
-            store.pdf_sources_row((ALPHA, f"{ALPHA}.pdf", field, "0" * 64))
 
 
 def test_every_repeated_yaml_key_is_refused_with_its_line(project_dir: Path) -> None:
@@ -582,9 +637,9 @@ def test_every_reference_kind_is_checked(project_dir: Path) -> None:
     mutate(project_dir, "records/resources/second-dataset.yaml", lambda data: data.update(key="second-dataset"))
 
     def break_settings(data: dict[str, Any]) -> None:
-        data["exclusions"] = ["2099_Excluded_Missing"]
-        data["matrix"]["columns"].append({"key": "mass", "label": "Mass again"})
-        data["matrix"]["codes"].append({"code": "R", "meaning": "again"})
+        data["matrices"][0]["codes"].append({"code": "R", "meaning": "again"})
+        columns = [*TASKS["columns"], {"key": "mass", "label": "Mass again"}]
+        data["matrices"].append(TASKS | {"key": "criteria", "columns": columns, "codes": data["matrices"][0]["codes"][:3]})
 
     mutate(project_dir, "records/project.yaml", break_settings)
     mutate(project_dir, "records/taxonomy/guiding_questions.yaml", lambda data: data.append(dict(data[0])))
@@ -596,7 +651,7 @@ def test_every_reference_kind_is_checked(project_dir: Path) -> None:
         data["relations"][0]["target"] = "2099_Nobody_Known"
         data["relations"][1]["target"] = "A99"
         implementation = data["implementations"][0]
-        implementation["assignments"][0]["block"] = "A98"
+        implementation["assignments"][0].update(block="A98", question="T8")
         implementation.update(aspects=["P1", "P9"], transfer_aspects=["P8"])
         data["classification"].update(cluster="c9", also_clusters=["c8"], tier="t9")
         data["matrix"]["cells"].update(mass="R+Q", volume="R")
@@ -616,11 +671,11 @@ def test_every_reference_kind_is_checked(project_dir: Path) -> None:
     demo, second = "records/resources/demo-dataset.yaml", "records/resources/second-dataset.yaml"
     assert violations(project_dir) == sorted(
         [
-            "records/project.yaml: exclusions[0]: '2099_Excluded_Missing' is not a work key",
-            "records/project.yaml: duplicate matrix column key 'mass' (first at records/project.yaml)",
-            "records/project.yaml: duplicate matrix code 'R' (first at records/project.yaml)",
+            "records/project.yaml: matrices[1].key: duplicate matrix key 'criteria' (first at records/project.yaml: matrices[0].key)",
+            "records/project.yaml: matrices[1].columns[1].key: duplicate matrix column key 'mass'"
+            " (first at records/project.yaml: matrices[0].columns[0].key)",
+            "records/project.yaml: matrices[0].codes[3].code: duplicate matrix code 'R' (first at records/project.yaml: matrices[0].codes[0].code)",
             "records/taxonomy/guiding_questions.yaml: duplicate guiding question id 'T1' (first at records/taxonomy/guiding_questions.yaml)",
-            "records/taxonomy/guiding_questions.yaml: duplicate guiding question task 't' (first at records/taxonomy/guiding_questions.yaml)",
             f"{groups}: M1.guides[0]: 'T9' is not a guiding question id",
             f"{groups}: M1.members[0]: 'A97' is not a building block id",
             f"{groups}: M1.children[0]: 'M9' is not a method group id",
@@ -630,14 +685,15 @@ def test_every_reference_kind_is_checked(project_dir: Path) -> None:
             f"{alpha}: relations[0].target: '2099_Nobody_Known' is not a work key",
             f"{alpha}: relations[1].target: 'A99' is not a building block id",
             f"{alpha}: implementations[0].assignments[0].block: 'A98' is not a building block id",
+            f"{alpha}: implementations[0].assignments[0].question: 'T8' is not a guiding question id",
             f"{alpha}: implementations[0].aspects[1]: 'P9' is not an aspect code",
             f"{alpha}: implementations[0].transfer_aspects[0]: 'P8' is not an aspect code",
             f"{alpha}: classification.cluster: 'c9' is not a topic cluster key",
             f"{alpha}: classification.also_clusters[0]: 'c8' is not a topic cluster key",
             f"{alpha}: classification.tier: 't9' is not a tier key",
-            f"{alpha}: matrix.cells: 'volume' is not a column of the project matrix",
-            f"{alpha}: matrix.cells.mass: 'Q' is not a code of the project matrix",
-            f"{alpha}: matrix.labels: 'contrast' is not a column of the project matrix",
+            f"{alpha}: matrix.cells: 'volume' is not a column of a project matrix",
+            f"{alpha}: matrix.cells.mass: 'Q' is not a code of the column's matrix",
+            f"{alpha}: matrix.labels: 'contrast' is not a column of a project matrix",
             f"{beta}: legacy_id: duplicate work legacy id 'W1' (first at {alpha}: legacy_id)",
             f"{beta}: implementations[0].legacy_id: duplicate implementation legacy id 'I1' (first at {alpha}: implementations[0].legacy_id)",
             "records/resources/demo-dataset.yaml: work_links[0].work: '2099_Linked_Missing' is not a work key",
@@ -645,13 +701,6 @@ def test_every_reference_kind_is_checked(project_dir: Path) -> None:
             f"{second}: legacy_id: duplicate resource legacy id 'R1' (first at {demo}: legacy_id)",
         ],
     )
-
-
-def test_a_guiding_question_task_repeated_under_another_id_is_refused(project_dir: Path) -> None:
-    mutate(project_dir, "records/taxonomy/guiding_questions.yaml", lambda data: data.append({**data[0], "id": "T2"}))
-    assert violations(project_dir) == [
-        "records/taxonomy/guiding_questions.yaml: duplicate guiding question task 't' (first at records/taxonomy/guiding_questions.yaml)"
-    ]
 
 
 def test_a_sub_theme_names_a_cluster_without_parent_and_a_work_may_be_classified_in_it(project_dir: Path) -> None:
@@ -683,6 +732,12 @@ def test_a_display_keyword_outside_the_keyword_groups_is_refused(project_dir: Pa
     ]
 
 
+def test_a_term_of_two_groups_with_a_menu_of_their_own_is_refused(project_dir: Path) -> None:
+    groups = [{"group": name, "terms": ["grid", name.lower()], "menu": menu} for name, menu in (("Task", True), ("Model", True), ("Rest", False))]
+    mutate(project_dir, "records/taxonomy/keywords.yaml", lambda data: data.__setitem__(slice(None), groups))
+    assert violations(project_dir) == ["records/taxonomy/keywords.yaml: 'grid' stands in the menus [0] and [1]: give it one name per menu"]
+
+
 def test_a_deep_cycle_of_method_groups_is_reported(project_dir: Path) -> None:
     count = 1101  # deeper than the default recursion limit
     rows = (f"- {{id: M{index}, name: G, description: d, children: [M{(index + 1) % count}]}}\n" for index in range(count))
@@ -691,15 +746,27 @@ def test_a_deep_cycle_of_method_groups_is_reported(project_dir: Path) -> None:
     assert violations(project_dir) == [f"records/taxonomy/method_groups.yaml: children form a cycle: {cycle}"]
 
 
-def test_a_cell_locator_must_name_a_column_of_the_project_matrix(project_dir: Path) -> None:
+def test_a_cell_locator_must_name_a_column_of_a_project_matrix(project_dir: Path) -> None:
     located = {"mass": VERIFIED, "contrast": VERIFIED}
     mutate(project_dir, f"records/works/{ALPHA}.yaml", lambda data: data["matrix"].update(locators=located))
-    assert violations(project_dir) == [f"records/works/{ALPHA}.yaml: matrix.locators: 'contrast' is not a column of the project matrix"]
+    assert violations(project_dir) == [f"records/works/{ALPHA}.yaml: matrix.locators: 'contrast' is not a column of a project matrix"]
 
 
 def test_a_project_without_matrix_allows_no_cells_or_labels(project_dir: Path) -> None:
-    mutate(project_dir, "records/project.yaml", lambda data: data.update(matrix=None))
+    mutate(project_dir, "records/project.yaml", lambda data: data.pop("matrices"))
     found = violations(project_dir)
-    assert f"records/works/{ALPHA}.yaml: matrix.cells: 'mass' is not a column of the project matrix" in found
-    assert f"records/works/{ALPHA}.yaml: matrix.labels: 'energy' is not a column of the project matrix" in found
-    assert f"records/works/{BETA}.yaml: matrix.cells: 'mass' is not a column of the project matrix" in found
+    assert f"records/works/{ALPHA}.yaml: matrix.cells: 'mass' is not a column of a project matrix" in found
+    assert f"records/works/{ALPHA}.yaml: matrix.labels: 'energy' is not a column of a project matrix" in found
+    assert f"records/works/{BETA}.yaml: matrix.cells: 'mass' is not a column of a project matrix" in found
+
+
+def test_a_cell_takes_the_codes_of_its_columns_matrix_only(project_dir: Path) -> None:
+    mutate(project_dir, "records/project.yaml", lambda data: data["matrices"].append(TASKS))
+    mutate(project_dir, f"records/works/{ALPHA}.yaml", lambda data: data["matrix"]["cells"].update(track="R+T"))
+    assert store.load_project(project_dir).works[ALPHA].matrix.cells == {"mass": "R+B", "energy": "?", "track": "R+T"}
+    mutate(project_dir, f"records/works/{ALPHA}.yaml", lambda data: data["matrix"]["cells"].update(track="B", mass="T"))
+    alpha = f"records/works/{ALPHA}.yaml: matrix.cells"
+    assert violations(project_dir) == [
+        f"{alpha}.mass: 'T' is not a code of the column's matrix",
+        f"{alpha}.track: 'B' is not a code of the column's matrix",
+    ]

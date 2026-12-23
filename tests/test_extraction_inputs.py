@@ -21,9 +21,9 @@ import re
 import pytest
 import yaml
 
-from llm_literature_mapping import evidence
-from llm_literature_mapping.extraction import extraction_inputs as inputs
-from llm_literature_mapping.project import project_schema as schema
+from literature_evidence_map import evidence
+from literature_evidence_map.extraction import extraction_inputs as inputs
+from literature_evidence_map.project import project_schema as schema
 
 
 @pytest.mark.parametrize(

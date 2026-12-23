@@ -13,6 +13,9 @@ Responsibilities:
     that every padded box lies inside the outlines of its cluster and of the sub-themes its node names and stays
     SUB_MARGIN clear of every other sub-theme outline of its cluster, both unrounded and in the published (rounded)
     geometry, each shared node in both outlines, deterministically
+  - Check that a cluster whose clearing does not converge is reported and laid out by first sub-themes only, clear of
+    foreign outlines, without a region for a sub-theme named only second, deterministically and with the inner layout
+    of the other cluster unchanged
 
 Design principles:
   - One synthetic graph (conftest.py) with the structural special cases; the layout is computed once per
@@ -33,7 +36,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from llm_literature_mapping import layout
+from literature_evidence_map import layout
 
 _SCREEN_ASPECT = 2.6
 _ROUNDING_SLACK = 0.15  # path points and positions are rounded to 0.1 independently
@@ -233,7 +236,8 @@ def _pairs_document() -> dict[str, Any]:
 def test_shared_nodes_lie_where_their_two_sub_regions_overlap_and_in_no_other(build: Callable[[], dict[str, Any]]) -> None:
     """Every padded box lies in the outlines of its cluster and its node's sub-themes, SUB_MARGIN clear of the others, unrounded and as published."""
     graph = layout.graph.parse_graph(build())
-    positions, regions, subregions, _ = layout.twostage.compute_twostage_layout(graph)
+    positions, regions, subregions, _, unshared = layout.twostage.compute_twostage_layout(graph)
+    assert unshared == ()  # the clearing converges: no fallback
     again = layout.twostage.compute_twostage_layout(graph)
     assert np.array_equal(positions, again[0])  # deterministic
     assert all(np.array_equal(a, b) for a, b in zip(subregions, again[2], strict=True))
@@ -263,6 +267,38 @@ def test_shared_nodes_lie_where_their_two_sub_regions_overlap_and_in_no_other(bu
                     assert distance >= layout.twostage.SUB_MARGIN, (geometry, item.id, key, distance)
 
 
+def test_a_cluster_whose_clearing_does_not_converge_falls_back_to_first_sub_themes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared nodes lie in p, laid out before q; one more names a sub-theme no node has as its first."""
+    document = _shared_document()
+    document["subthemes"]["ps3"] = {"label": "Second only", "cluster": "p"}
+    document["nodes"].append(document["nodes"][-1] | {"id": "plast", "also_subtheme": "ps3"})
+    graph, shared = _compute(document)
+    assert (shared.unshared, "ps3" in shared.subregions) == ((), True)
+    monkeypatch.setattr(layout.twostage, "ITER_CLEAR", 0)
+    _, result = _compute(document)
+    _, again = _compute(document)
+    assert (again.to_document(), again.unshared) == (result.to_document(), result.unshared)
+    assert result.unshared == ("p",)
+    assert set(result.subregions) == set(graph.subthemes) - {"ps3"}
+    pad = layout.twostage.PAD
+    boxes = layout.graph.get_node_boxes(graph) + np.array([-pad, -pad, pad, pad])
+    rects = np.array([result.positions[node.id] for node in graph.nodes])[:, [0, 1, 0, 1]] + boxes
+    for key, region in result.subregions.items():
+        outline = np.array(region.outline)
+        assert _inside(outline, np.array(result.regions[region.cluster].outline)), key
+        for node, rect in zip(graph.nodes, rects, strict=True):
+            if node.subtheme == key:
+                assert _inside(rect[[[0, 1], [2, 1], [2, 3], [0, 3]]], outline), (node.id, key)
+            else:
+                assert layout.outline.get_distances(rect[None], outline)[0] >= layout.twostage.SUB_MARGIN, (node.id, key)
+
+    def inner(placed: layout.result.MapLayout) -> np.ndarray:
+        points = np.array([placed.positions[node.id] for node in graph.nodes if node.cluster == "q"])
+        return points - points[0]
+
+    assert inner(result) == pytest.approx(inner(shared), abs=2 * _ROUNDING_SLACK)  # differences of positions rounded to 0.1
+
+
 def test_non_finite_numerics_are_refused_before_rounding_and_hashing(
     monkeypatch: pytest.MonkeyPatch,
     synthetic_layout: tuple[layout.graph.LayoutGraph, layout.result.MapLayout],
@@ -271,7 +307,7 @@ def test_non_finite_numerics_are_refused_before_rounding_and_hashing(
     positions = np.arange(2.0 * len(graph.nodes)).reshape(-1, 2) * 100.0
     positions[0, 0] = np.nan
     regions = [np.array([[0.0, 0.0], [50.0, 0.0], [0.0, 50.0]])] * len(graph.clusters)
-    monkeypatch.setattr(layout.twostage, "compute_twostage_layout", lambda _graph: (positions, regions, [], np.zeros((0, 2))))
+    monkeypatch.setattr(layout.twostage, "compute_twostage_layout", lambda _graph: (positions, regions, [], np.zeros((0, 2)), ()))
 
     def _route(*_args: object) -> None:
         pytest.fail("the bundler must not see non-finite positions")

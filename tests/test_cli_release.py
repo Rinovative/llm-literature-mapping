@@ -26,14 +26,14 @@ import yaml
 from test_project_vocabulary import AREAS, EDITING, METHODS
 from test_sources_identify import SETTINGS, TAXONOMY
 
-from llm_literature_mapping import common
-from llm_literature_mapping.cli import cli_main
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map import common
+from literature_evidence_map.cli import cli_main
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-PLUGIN = CHECKOUT / "plugins" / "literature-mapping"
-SKILL = PLUGIN / "skills" / "literature-mapping"
+PLUGIN = CHECKOUT / "plugins" / "literature-evidence-map"
+SKILL = PLUGIN / "skills" / "literature-evidence-map"
 
 
 @pytest.fixture
@@ -46,6 +46,7 @@ def demo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in ("taxonomy", "works", "resources"):
         (folder / "records" / name).mkdir(parents=True)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     (folder / "records" / "taxonomy" / "areas.yaml").write_text(yaml.safe_dump(AREAS), encoding="utf-8")
@@ -57,7 +58,7 @@ def test_version_prints_the_installed_version(capsys: pytest.CaptureFixture[str]
     with pytest.raises(SystemExit) as exit_info:
         cli_main.main(["--version"])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out.strip() == f"llm-literature-mapping {metadata.version('llm-literature-mapping')}"
+    assert capsys.readouterr().out.strip() == f"literature-evidence-map {metadata.version('literature-evidence-map')}"
 
 
 def test_the_versions_of_the_project_the_plugin_and_the_skill_agree() -> None:
@@ -65,9 +66,9 @@ def test_the_versions_of_the_project_the_plugin_and_the_skill_agree() -> None:
     plugin_version = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
     stated = re.search(r"belongs to version (\d+\.\d+\.\d+) of the tool", (SKILL / "SKILL.md").read_text(encoding="utf-8"))
     assert stated is not None
-    assert project_version == plugin_version == stated.group(1) == metadata.version("llm-literature-mapping")
+    assert project_version == plugin_version == stated.group(1) == metadata.version("literature-evidence-map")
     for name in ("SKILL.md", "sites/ice.md"):
-        tags = re.findall(r"llm-literature-mapping@([^\s`'\")]+)", (SKILL / name).read_text(encoding="utf-8"))
+        tags = re.findall(r"github\.com/\S+/literature-evidence-map@([^\s`'\")]+)", (SKILL / name).read_text(encoding="utf-8"))
         assert tags
         assert set(tags) == {f"v{project_version}"}
 
@@ -77,8 +78,8 @@ def test_the_marketplace_source_holds_the_plugin_manifest_and_the_skill_files() 
     (entry,) = marketplace["plugins"]
     source = CHECKOUT / entry["source"]
     assert (source / ".claude-plugin" / "plugin.json").is_file()
-    for name in ("SKILL.md", "REFERENCE.md", "sites/ice.md"):
-        assert (source / "skills" / "literature-mapping" / name).is_file()
+    for name in ("SKILL.md", "REFERENCE.md", "SETUP.md", "START.md", "sites/ice.md"):
+        assert (source / "skills" / "literature-evidence-map" / name).is_file()
 
 
 def test_install_vocabulary_installs_an_approved_list_and_refuses_a_repeated_name(

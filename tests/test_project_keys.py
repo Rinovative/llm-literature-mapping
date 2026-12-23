@@ -19,7 +19,7 @@ from collections.abc import Mapping
 
 import pytest
 
-from llm_literature_mapping.project import project_keys as keys
+from literature_evidence_map.project import project_keys as keys
 
 _LONG = "Alpha" * 8  # 40 characters, a significant word
 _DOTLESS_I = "\N{LATIN SMALL LETTER DOTLESS I}"
@@ -240,12 +240,12 @@ def test_assign_names_shortens_a_suffixed_key_again() -> None:
 
 def test_pdf_name_appends_further_title_words_up_to_the_limit() -> None:
     authors = _authors("Ab")
-    fits = "Learning to Simulate Complex Physics with " + "G" * 26  # the PDF name has exactly 80 characters
+    fits = "Learning to Simulate Complex Physics with " + "G" * 66  # the PDF name has exactly 120 characters
     [(key, name)] = _names([(2020, authors, fits)])
     assert key == "2020_Ab_Learning_to_Simulate"
-    assert name == f"{key}_Complex_Physics_with_{'G' * 26}.pdf"
-    assert len(name) == keys.MAX_PDF_NAME
-    too_long = "Learning to Simulate Complex Physics with " + "G" * 28
+    assert name == f"{key}_Complex_Physics_with_{'G' * 66}.pdf"
+    assert len(name) == keys.MAX_PDF_NAME == 120  # a documented limit: the longest path Windows takes
+    too_long = "Learning to Simulate Complex Physics with " + "G" * 68
     assert _names([(2020, authors, too_long)]) == [(key, f"{key}_Complex_Physics.pdf")]  # "with" would end the name
 
 
@@ -253,7 +253,7 @@ def test_pdf_name_is_the_bare_key_when_nothing_more_fits() -> None:
     authors = _authors("Ab")
     assert _names([(2020, authors, "Graphs")]) == [("2020_Ab_Graphs", "2020_Ab_Graphs.pdf")]
     assert _names([(2020, authors, "Graphs of")]) == [("2020_Ab_Graphs", "2020_Ab_Graphs.pdf")]  # never ends on a small word
-    [(cut, name)] = _names([(2020, _authors(_LONG), f"{_LONG} Beta Gamma")])
+    [(cut, name)] = _names([(2020, _authors(_LONG), f"{_LONG} {'Beta' * 11} Gamma")])
     assert len(cut) == keys.MAX_KEY  # last-resort cut
     assert name == f"{cut}.pdf"
 

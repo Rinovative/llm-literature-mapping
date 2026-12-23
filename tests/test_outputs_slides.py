@@ -16,7 +16,7 @@ Responsibilities:
     counts its core work among those without slide texts
   - Check a detail slide with all four fields: a verified one plain, an unverified one italic grey with its status
     word, a missing one as `missing`
-  - Check the strip of the project's matrix: a cell with a code by its status as a field (a code without a locator
+  - Check the strip of the project's first matrix with columns: a cell with a code by its status as a field (a code without a locator
     marked `missing`), a cell without a code as the marked `missing` word
   - Check the figure slides: a pair of wide figures stacked, a pair of tall figures side by side, and a refused figure
     left out and named with its reason; a work whose PDF record has no filed file keeps its detail slide and has each
@@ -63,13 +63,13 @@ from pptx.opc.package import Part
 from pptx.opc.packuri import PackURI
 from pptx.util import Emu
 
-from llm_literature_mapping import evidence
-from llm_literature_mapping.outputs import outputs_checks as checks
-from llm_literature_mapping.outputs import outputs_slides as slides
-from llm_literature_mapping.outputs import outputs_xlsx as xlsx
-from llm_literature_mapping.project import project_pdfs as pdfs
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map import evidence
+from literature_evidence_map.outputs import outputs_checks as checks
+from literature_evidence_map.outputs import outputs_slides as slides
+from literature_evidence_map.outputs import outputs_xlsx as xlsx
+from literature_evidence_map.project import project_pdfs as pdfs
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 FIRST, SECOND, OTHER = "2020_Smith_Diffusion_flow", "2021_Lee_Graph_networks", "2019_Kim_Image_editing"
 QUOTE = "The coupled networks predict the pixel noise field accurately."
@@ -81,19 +81,23 @@ CAPTIONS = tuple(
     for number, kind in enumerate(("first wide", "second wide", "first tall", "second tall", "small"), 1)
 )
 SETTINGS = {
-    "schema_version": 2,
+    "schema_version": 3,
     "name": "demo",
     "title": "Demo Literature",
     "language": "de",
     "search_allowed": False,
     "edge_type_weights": {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1},
     "tiers": [{"key": key, "label": key, "description": key, "core": key != "V"} for key in ("K1", "K2", "V")],
-    "matrix": {
-        "key": "criteria",
-        "label": "Kriterien",
-        "columns": [{"key": "mass", "label": "Masse"}, {"key": "energy", "label": "Energie"}],
-        "codes": [{"code": "R", "meaning": "representation"}, {"code": "T", "meaning": "training"}],
-    },
+    "matrices": [
+        {"key": "open", "label": "Offen"},  # no columns yet
+        {
+            "key": "criteria",
+            "label": "Kriterien",
+            "columns": [{"key": "mass", "label": "Masse"}, {"key": "energy", "label": "Energie"}],
+            "codes": [{"code": "R", "meaning": "representation"}, {"code": "T", "meaning": "training"}],
+        },
+        {"key": "later", "label": "Weitere", "columns": [{"key": "volume", "label": "Volumen"}]},
+    ],
 }
 TAXONOMY = ("guiding_questions", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "agent", "ref": "a"}}
@@ -159,6 +163,7 @@ def project(tmp_path: Path) -> Path:
         (folder / name).mkdir(parents=True)
     (tmp_path / "cache" / "pages").mkdir(parents=True)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     clusters = [schema.TopicCluster(key=key, label=label, short=label) for key, label in (("c1", "Rauschen"), ("c2", "Transport"))]
@@ -232,8 +237,7 @@ def test_a_slide_record_without_statement_text_gives_no_detail_slide(project: Pa
 
 
 def test_an_excluded_work_leaves_the_deck(project: Path) -> None:
-    settings = store.load_project(project).settings
-    store.write_record(project / "records" / "project.yaml", settings.model_copy(update={"exclusions": [SECOND]}))
+    store.write_record(project / "records" / "exclusions.yaml", [schema.Exclusion(id=SECOND, reason="off topic")])
     summary, out = _build(project)
     assert (SECOND in summary.works, summary.without_texts, summary.slides) == (False, (), 9)
     contents = [[cell.text for cell in row.cells] for row in Presentation(str(out)).slides[1].shapes[-1].table.rows]
@@ -257,6 +261,7 @@ def test_the_strip_shows_a_cell_with_a_code_by_its_status_and_one_without_as_mis
     marked, plain, empty = first["Masse R"], first["Energie T"], other["Masse fehlt"]  # a code keeps its cell: no status word
     assert (marked.font.italic, plain.font.italic, empty.font.italic) == (True, False, True)
     assert str(marked.font.color.rgb) == str(empty.font.color.rgb) == "808080"
+    assert not [text for text in first if "Volumen" in text]  # only the first matrix with columns has its strip
 
 
 def test_a_work_whose_bibliography_was_not_found_has_its_citation_and_detail_title_marked(project: Path) -> None:

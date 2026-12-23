@@ -4,22 +4,26 @@ Responsibilities:
   - Check a query run on a fixture API: query paging by cursor with ranks across pages, the candidate fields (the rebuilt
     abstract, None for a gap or for no position), a hit without title counted unusable, a work found by two queries
     reported once with both ways, a query stripped, and the cut at `pages_per_query` noted; a rerun on the cache and a
-    second run id of the same queries (new, then seen) and that no run record or plan file is written
+    second run id of the same queries (new, then seen), that no run record or plan file is written, and that the run's
+    report holds the counts without the candidates, which the ranked report lists
   - Check that a hit a work holds (by OpenAlex id, by DOI), an excluded one and one whose DOI another candidate holds are
     reported as held, excluded and conflict, the first two recorded once in the ledger (the fetch reads a work's
     locations from its candidate), the conflicting one not; a hit without the DOI its recorded candidate keeps is
     held by that DOI's work
   - Check a snowball of named works (a work key and an OpenAlex id): the parents' references in batches and their
     citations by cursor, every hit recorded with route and parent, a citation row whose `referenced_works` is no list
-    holding the parent counted, not recorded; and without names the parents are every work with an OpenAlex id, a parent
-    OpenAlex does not return is noted and a work it answers unasked is counted
+    holding the parent counted, not recorded; and without names the parents are every work with an OpenAlex id, in tier
+    order (core works first without tiers) with the ones left out noted per tier, a parent OpenAlex does not return is
+    noted and a work it answers unasked is counted
   - Check the bounds: `parents_per_level`, `references_per_parent` (read in batches of 50) and `citation_pages_per_parent`,
     each cut noted
   - Check the refusals before any request (a name that names no parent, a query with URL syntax, a second line or more
     than 200 characters, search not allowed, a bad run id, a held project lock), that a failed page keeps the hits of the
     pages before it and a rerun goes on from the cache, that a list answer without a results list is no answer and not
     cached, and that a cache folder inside another project refuses the run client
-  - Check the command: the arguments, the printed counts and report path, and the exit code 1 on a refusal
+  - Check the command: the arguments, the printed counts and report path, and the exit code 1 on a refusal; that it
+    deletes the cache folder of a run that ended, so its id asks afresh, keeps that of a failed one for the rerun and
+    never deletes a folder that holds anything but cached answers or is reached through a link
 
 Design principles:
   - The API is a dictionary of answers keyed by `sources_http.request_url`; any other request fails the test, so the
@@ -27,7 +31,7 @@ Design principles:
 
 This module does NOT:
   - Test the HTTP client's cache, pacing or key handling (test_sources_openalex and test_sources_identify use it) or the
-    candidate ledger's record rules (test_project_candidates owns them)
+    candidate ledger's record rules (test_project_candidates owns them) or the ranking (test_sources_rank)
 """
 
 import json
@@ -37,17 +41,17 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping import cli, common
-from llm_literature_mapping.project import project_candidates as candidates
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
-from llm_literature_mapping.sources import sources_http as http
-from llm_literature_mapping.sources import sources_search as search
+from literature_evidence_map import cli, common
+from literature_evidence_map.project import project_candidates as candidates
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
+from literature_evidence_map.sources import sources_http as http
+from literature_evidence_map.sources import sources_search as search
 
 HOST = "api.openalex.org"
 TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 SETTINGS: dict[str, Any] = {
-    "schema_version": 2,
+    "schema_version": 3,
     "name": "demo",
     "title": "Demo",
     "language": "en",
@@ -127,6 +131,7 @@ def make_project(folder: Path, bounds: dict[str, Any], *, allowed: bool = True) 
     store.write_record(
         folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS | {"search_allowed": allowed, "search": bounds})
     )
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for key, openalex_id, doi in ((KNOWN, "W11", "10.1000/known"), (OTHER, "W12", "10.1000/other"), ("2019_No_Id", None, None)):
@@ -187,7 +192,7 @@ def test_a_query_run_pages_queries_and_records_hits_with_route_query_and_rank(tm
     assert [hit.candidate.id for hit in result.hits] == ["W2", "W3", "W4", "W6"]
     assert len(result.notes) == 1
     assert "alpha" in result.notes[0]
-    ledger = candidates.load(project)
+    ledger = candidates.load(project, ())
     assert sorted(ledger.candidates) == ["W2", "W3", "W4", "W6"]
     ways = {key: [(d.route, d.query, d.rank, d.parent) for d in candidate.discoveries] for key, candidate in ledger.candidates.items()}
     assert ways["W4"] == [("query", "alpha", 3, None)]
@@ -200,9 +205,10 @@ def test_a_query_run_pages_queries_and_records_hits_with_route_query_and_rank(tm
     text = report(project, "s1")
     assert result.path == project / "records" / "reports" / "search-s1.md"
     assert "| new candidates | 4 |" in text
-    assert "- W2 «A diffusion model» (2020): query «alpha», rank 1" in text
-    assert "- W3 «Work 3» (2020): query «alpha», rank 2; query «beta», rank 2" in text
     assert "further pages" in text
+    assert "W2" not in text  # the counts only: the candidates stand in the ranked report the run leaves too
+    ranked = (project / "records" / "reports" / "candidates.md").read_text(encoding="utf-8")
+    assert [line.split()[1] for line in ranked.splitlines() if line[:1].isdigit()] == ["W3", "W2", "W4", "W6"]  # both queries found W3
     assert not (project / "records" / "candidates" / "runs").exists()
 
 
@@ -215,15 +221,18 @@ def test_a_rerun_replays_the_cache_and_another_run_id_finds_the_same_candidates_
     assert (offline.calls, ledger_files(project), again.counts()) == ([], files, first.counts())  # still new: its first discovery is this run's
     second = search.run_queries(project, "s2", ["alpha", "beta"], client(tmp_path / "cache" / "s2", Api(query_answers())))
     assert second.counts() == {"seen": 4, "unusable": 1}
-    assert "None." in report(project, "s2").split("## New candidates")[1].split("## Already known")[0]
-    assert [d.run for d in candidates.load(project).candidates["W6"].discoveries] == ["s1", "s2"]
+    assert [d.run for d in candidates.load(project, ()).candidates["W6"].discoveries] == ["s1", "s2"]
+    earlier_name = search.run_queries(project, "r9", ["alpha", "beta"], client(tmp_path / "cache" / "r9", Api(query_answers())))
+    assert earlier_name.counts() == {"seen": 4, "unusable": 1}
+    again = search.run_queries(project, "s1", ["alpha", "beta"], client(tmp_path / "cache" / "s1", offline))
+    assert again.counts() == first.counts()  # still the run that found them, although the file of r9 sorts before it
 
 
 def test_a_held_an_excluded_and_a_conflicting_hit_are_reported_and_the_first_two_recorded_once(tmp_path: Path) -> None:
     project = make_project(tmp_path / "project", BOUNDS)
     earlier = schema.Candidate(id="W20", title="Work 20", year=2020, discoveries=[schema.Discovery(run="s0", route="query", query="old")])
-    _, ledger = candidates.record(project, candidates.load(project), earlier)
-    candidates.exclude(project, ledger, "W20", "Out of scope.")
+    candidates.record(project, candidates.load(project, ()), earlier)
+    store.write_record(project / "records" / "exclusions.yaml", [schema.Exclusion(id="W20", reason="Out of scope.")])
     answers = {
         query_url("alpha", "*"): page([work(11), work(22, doi="https://doi.org/10.1000/OTHER"), work(20), work(21, doi="10.1/new")]),
         query_url("beta", "*"): page([work(23, doi="10.1/new"), work(21, doi="10.1/new")]),
@@ -231,21 +240,18 @@ def test_a_held_an_excluded_and_a_conflicting_hit_are_reported_and_the_first_two
     result = search.run_queries(project, "s1", ["alpha", "beta"], client(tmp_path / "cache" / "s1", Api(answers)))
     assert result.counts() == {"conflict": 1, "excluded": 1, "held": 2, "new": 1}
     assert {hit.candidate.id: hit.holder for hit in result.hits if hit.status == "held"} == {"W11": KNOWN, "W22": OTHER}
-    ledger = candidates.load(project)
+    ledger = candidates.load(project, ())
     assert sorted(ledger.candidates) == ["W11", "W20", "W21", "W22"]  # W23 holds W21's DOI and stays out
     assert [d.run for d in ledger.candidates["W20"].discoveries] == ["s0", "s1"]
     assert [hit.how for hit in result.hits if hit.candidate.id == "W21"] == [("query «alpha», rank 4", "query «beta», rank 2")]
     text = report(project, "s1")
-    assert f"- W11 «Work 11» (2020): held by work {KNOWN}; query «alpha», rank 1" in text
-    assert "- W20 «Work 20» (2020): excluded; query «alpha», rank 3" in text
-    assert "- W23 «Work 23» (2020): DOI conflict with another candidate, not recorded" in text
-    assert text.split("## Already known")[0].count("- W") == 1  # only W21 is listed as new
+    assert [line for line in text.splitlines() if line.startswith("- W")] == ["- W23 «Work 23» (2020): query «beta», rank 1"]  # in no ledger
 
 
 def test_a_hit_without_the_doi_its_recorded_candidate_keeps_is_held_by_the_work_of_that_doi(tmp_path: Path) -> None:
     project = make_project(tmp_path / "project", BOUNDS)
     earlier = schema.Candidate(id="W20", doi="10.1000/other", title="Work 20", discoveries=[schema.Discovery(run="s0", route="query", query="old")])
-    candidates.record(project, candidates.load(project), earlier)
+    candidates.record(project, candidates.load(project, ()), earlier)
     answers = {query_url("alpha", "*"): page([work(20)])}  # this answer omits the DOI
     result = search.run_queries(project, "s1", ["alpha"], client(tmp_path / "cache" / "s1", Api(answers)))
     assert [(hit.status, hit.holder) for hit in result.hits] == [("held", OTHER)]
@@ -265,14 +271,11 @@ def test_a_snowball_of_named_works_records_references_and_confirmed_citations_wi
     result = search.run_snowball(project, "s1", [KNOWN, "W30"], client(tmp_path / "cache" / "s1", api))
     assert api.calls == [parents_url([11, 30]), references_url([40, 12]), citations_url("W11"), citations_url("W30")]  # W30 has no reference
     assert result.counts() == {"citation_unconfirmed": 2, "held": 1, "new": 2}
-    ledger = candidates.load(project)
+    ledger = candidates.load(project, ())
     assert sorted(ledger.candidates) == ["W12", "W40", "W50"]  # a reference a work holds is recorded and reported held
     found = {key: [(d.route, d.parent, d.query) for d in candidate.discoveries] for key, candidate in ledger.candidates.items()}
     assert found == {"W12": [("reference", "W11", None)], "W40": [("reference", "W11", None)], "W50": [("citation", "W11", None)]}
-    text = report(project, "s1")
-    assert "- W40 «Work 40» (2020): reference of W11" in text
-    assert "- W50 «Work 50» (2020): cites W11" in text
-    assert f"held by work {OTHER}" in text
+    assert {hit.candidate.id: hit.how for hit in result.hits} == {"W40": ("reference of W11",), "W12": ("reference of W11",), "W50": ("cites W11",)}
 
 
 def test_a_snowball_without_names_takes_every_work_with_an_openalex_id_and_notes_what_openalex_leaves_out(tmp_path: Path) -> None:
@@ -288,6 +291,34 @@ def test_a_snowball_without_names_takes_every_work_with_an_openalex_id_and_notes
     assert (result.counts(), result.hits) == ({"unrequested": 1}, ())
     assert result.notes == ("W12: not delivered by OpenAlex, no references read",)
     assert not (project / "records" / "candidates").exists()
+
+
+@pytest.mark.parametrize(
+    ("tiers", "works", "read", "note"),
+    [
+        (["B", "A"], {"a": ("A", True), "b": (None, False), "c": ("B", True), "d": ("A", True)}, [3, 1], "2 (tier A: 1, not core: 1)"),
+        ([], {"a": (None, False), "b": (None, True), "c": (None, False), "d": (None, True)}, [2, 4], "2 (not core: 2)"),
+    ],
+)
+def test_a_snowball_without_names_reads_the_first_tiers_first_and_notes_what_it_left_out_per_tier(
+    tmp_path: Path, tiers: list[str], works: dict[str, tuple[str | None, bool]], read: list[int], note: str
+) -> None:
+    project = make_project(tmp_path / "project", {})
+    for path in (project / "records" / "works").iterdir():
+        path.unlink()
+    listed = [{"key": tier, "label": tier, "description": tier, "core": True} for tier in tiers]
+    settings = SETTINGS | {"tiers": listed, "search": BOUNDS | {"parents_per_level": 2}}
+    store.write_record(project / "records" / "project.yaml", schema.ProjectSettings.model_validate(settings))
+    for number, (name, (tier, core)) in enumerate(works.items(), start=1):
+        key = f"2020_{name}"
+        metadata = {"title": key, "citation_label": key, "openalex_id": f"W{number}"}
+        record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": core, "tier": tier}, "display": {"title": key}}
+        store.write_record(project / "records" / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+    answers = {parents_url(read): page([work(number) for number in read]), **{citations_url(f"W{number}"): page([]) for number in read}}
+    api = Api(answers)
+    result = search.run_snowball(project, "s1", [], client(tmp_path / "cache" / "s1", api))
+    assert api.calls == list(answers)
+    assert result.notes == (f"parent works not read (beyond parents_per_level 2): {note}",)
 
 
 def test_the_search_bounds_cut_parents_references_and_citation_pages_and_each_cut_is_noted(tmp_path: Path) -> None:
@@ -321,12 +352,12 @@ def test_a_failed_page_keeps_the_hits_before_it_and_a_rerun_goes_on_from_the_cac
     cache = tmp_path / "cache" / "s1"
     with pytest.raises(http.SourceError, match="connection reset"):
         search.run_queries(project, "s1", ["alpha"], client(cache, Api(query_answers(), fail=query_url("alpha", "c2"))))
-    assert sorted(candidates.load(project).candidates) == ["W2", "W3"]  # the first page's hits, and no report
+    assert sorted(candidates.load(project, ()).candidates) == ["W2", "W3"]  # the first page's hits, and no report
     assert not (project / "records" / "reports").exists()
     result = search.run_queries(project, "s1", ["alpha"], client(cache, Api({query_url("alpha", "c2"): query_answers()[query_url("alpha", "c2")]})))
     assert result.counts() == {"new": 3, "unusable": 1}  # the first page again from the cache
-    assert sorted(candidates.load(project).candidates) == ["W2", "W3", "W4"]
-    assert [d.rank for d in candidates.load(project).candidates["W3"].discoveries] == [2]  # an equal discovery is not recorded twice
+    assert sorted(candidates.load(project, ()).candidates) == ["W2", "W3", "W4"]
+    assert [d.rank for d in candidates.load(project, ()).candidates["W3"].discoveries] == [2]  # an equal discovery is not recorded twice
 
 
 # ---------------------------------------------------------------- refusals
@@ -389,3 +420,45 @@ def test_the_command_runs_queries_and_a_snowball_and_exits_1_on_a_refusal(
         cli.main([*base, "--run", "s3", "--snowball", "nope"])
     assert refused.value.code == 1
     assert "search failed" in capsys.readouterr().err
+
+
+def test_the_command_deletes_the_run_cache_of_an_ended_run_and_keeps_that_of_a_failed_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project, cache = make_project(tmp_path / "project", BOUNDS), tmp_path / "cache"
+    (cache / "s0").mkdir(parents=True)  # another run's folder
+    api = Api(query_answers(), fail=query_url("alpha", "c2"))
+    monkeypatch.setattr(search, "run_client", lambda cache, run, env: client(cache / run, api))  # noqa: ARG005 - the real client reaches the network
+    command = ["search", "--project", str(project), "--cache", str(cache), "--run", "s1", "--query", "alpha"]
+    with pytest.raises(SystemExit):
+        cli.main(command)
+    assert len(list((cache / "s1" / HOST).iterdir())) == 1  # the first page, for the rerun
+    api.fail = None
+    api.calls.clear()
+    assert cli.main(command) == 0
+    assert api.calls == [query_url("alpha", "c2")]
+    assert [path.name for path in cache.iterdir()] == ["s0"]
+    assert cli.main(command) == 0  # the same run id asks afresh
+    assert api.calls[1:] == [query_url("alpha", "*"), query_url("alpha", "c2")]
+
+
+@pytest.mark.parametrize("other", ["file", "folder", "host-file", "linked-host", "linked-run"])
+def test_a_run_cache_that_holds_anything_but_cached_answers_stays_whole(tmp_path: Path, other: str) -> None:
+    cache, elsewhere = tmp_path / "cache", tmp_path / "elsewhere"
+    folder = elsewhere if other == "linked-run" else cache / "pages"
+    host = elsewhere if other == "linked-host" else folder / HOST
+    host.mkdir(parents=True)
+    (host / f"{'a' * 64}.json").write_text("{}", encoding="utf-8")
+    cache.mkdir(exist_ok=True)
+    if other == "linked-run":
+        (cache / "pages").symlink_to(folder, target_is_directory=True)
+    elif other == "linked-host":
+        folder.mkdir(parents=True)
+        (folder / HOST).symlink_to(host, target_is_directory=True)
+    elif other == "folder":
+        (folder / "texts").mkdir()
+    else:
+        (folder / "notes.txt" if other == "file" else host / "notes.txt").write_text("mine", encoding="utf-8")
+    before = sorted(tmp_path.rglob("*"))
+    assert search.remove_run_cache(cache, "pages") is False
+    assert sorted(tmp_path.rglob("*")) == before
+    with pytest.raises(ValueError, match="does not match"):
+        search.remove_run_cache(cache, ".")  # never the cache folder itself

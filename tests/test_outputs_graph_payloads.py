@@ -3,11 +3,12 @@
 Responsibilities:
   - One test per rule of the adapter's module notes: node ids, bare texts and the evidence item of every row (with its
     text), the relation tables by role and id without diagnosed self-references, blocks joined by id, the derived date
-    keys and method paths, PDF links through their folder below `pdfs/` (none for a record without its file), matrix keys
-    with the words of the language, the geometry atlas with the sub-theme of a node and its region (both sub-themes of
+    keys, author keys and method paths, PDF links through their folder below `pdfs/` (none for a record without its file), matrix keys
+    with the words of the language, the codes, legends and labels of each of two matrices,
+    the geometry atlas with the sub-theme of a node and its region (both sub-themes of
     a shared node); an item's further
     passages (`supporting`) and a place that is only the page sent empty; words copied per build; the start colouring
-    the project chose (`ui.paperColors`)
+    the project chose (`ui.paperColors`); the keyword groups with a menu of their own as an ordered list
 
 Design principles:
   - The fixture is the shared synthetic project (`graph_project`)
@@ -24,12 +25,12 @@ from typing import Any
 
 import graph_project as shared
 
-from llm_literature_mapping.evidence import evidence_quotes as quotes
-from llm_literature_mapping.outputs import outputs_graph_data as graph_data
-from llm_literature_mapping.outputs import outputs_graph_layout as graph_layout
-from llm_literature_mapping.outputs import outputs_graph_payloads as graph_payloads
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.evidence import evidence_quotes as quotes
+from literature_evidence_map.outputs import outputs_graph_data as graph_data
+from literature_evidence_map.outputs import outputs_graph_layout as graph_layout
+from literature_evidence_map.outputs import outputs_graph_payloads as graph_payloads
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 
 def _payloads(project: store.Project, pdf_base: str | None = "../pdfs/", pdf_paths: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -137,6 +138,7 @@ def test_blocks_of_the_same_name_keep_their_ids() -> None:
     data = _payloads(store.Project(project.settings, taxonomy, project.works, project.resources))["dataset"]
     assert [(row["block"], row["approach"]) for row in data["comparisons"]["B1"]] == [("block:A001", "Block")]
     assert [(row["block"], row["group"]) for row in data["componentUses"]] == [("block:A001", "Block")]
+    assert data["blocks"] == [{"id": "block:A001", "name": "Block"}, {"id": "block:A999", "name": "Block"}]  # also the one no work uses
 
 
 def test_date_keys_ranks_and_method_paths_are_derived_from_the_projection() -> None:
@@ -172,12 +174,32 @@ def test_matrix_keys_contribution_and_words_follow_the_project() -> None:
     assert (paper["matrix"], paper["contribution"]) == ({"count": "B+V", "mass": graph_payloads.EMPTY_CELL}, "Procedure")
     assert payloads["dataset"]["ideas"][0]["target"]["label"] == "PDF"
     ui = payloads["ui"]
-    assert ui["legend"][-1] == [graph_payloads.EMPTY_CELL, "Not rated"]
-    assert (ui["check"]["title"], ui["check"]["notFound"], ui["matrixColumns"]) == (
-        "Check status",
-        "not found in OpenAlex or Crossref",
-        [["count", "Count"], ["mass", "Mass"]],
-    )
+    assert (ui["check"]["title"], ui["check"]["notFound"]) == ("Check status", "not found in OpenAlex or Crossref")
+    legend = [["B", "Balance"], ["V", "Checked"], ["B+V", "Balance + Checked"], [graph_payloads.EMPTY_CELL, "Not rated"]]
+    assert ui["matrices"] == [{"label": "Matrix", "columns": [["count", "Count"], ["mass", "Mass"]], "legend": legend, "codeColours": {}}]
+
+
+def test_every_matrix_keeps_its_own_codes_and_the_evidence_labels_name_the_matrix_of_the_column() -> None:
+    first, project = shared.KEYS[0], shared.project("en")
+    tint = schema.Colour(light="#0b5d8c", dark="#8fd3ff")
+    codes = [schema.MatrixCode(code="B", meaning="Built", colour=tint), schema.MatrixCode(code="T", meaning="Trained")]
+    tasks = schema.MatrixSpec(key="t", label="Tasks", columns=[schema.MatrixColumn(key="track", label="Track")], codes=codes)
+    scope = schema.Statement(text="At night", locator=shared.locator())
+    project = _work(project, first, matrix=schema.WorkMatrix(scope=scope, cells={"count": "B+V", "track": "B"}))
+
+    def shown(value: store.Project) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        payloads = _payloads(value)
+        items = payloads["dataset"]["evidence"][first]
+        return payloads["ui"]["matrices"], {item["path"]: item["label"] for item in items if item["path"].startswith("matrix.")}
+
+    both = project.settings.model_copy(update={"matrices": [*project.settings.matrices, tasks]})
+    (one, other), labels = shown(dataclasses.replace(project, settings=both))
+    assert ([code for code, _ in one["legend"]], one["codeColours"]) == (["B", "V", "B+V", graph_payloads.EMPTY_CELL], {})
+    assert (other["legend"][0], [code for code, _ in other["legend"]]) == (["B", "Built"], ["B", "T", graph_payloads.EMPTY_CELL])
+    assert other["codeColours"] == {"B": tint.model_dump()}
+    assert labels == {"matrix.scope": "Scope", "matrix.cells.count": "Matrix · Count", "matrix.cells.track": "Tasks · Track"}
+    alone = _work(project, first, matrix=schema.WorkMatrix(scope=scope))
+    assert shown(alone)[1] == {"matrix.scope": "Matrix · Scope"}  # the only matrix is named
 
 
 def test_the_page_starts_in_the_colouring_the_project_chose() -> None:
@@ -187,6 +209,15 @@ def test_the_page_starts_in_the_colouring_the_project_chose() -> None:
     settings = project.settings.model_copy(update={"tiers": tiers, "presentation": schema.Presentation(graph_colours="tier")})
     tiered = store.Project(settings, project.taxonomy, project.works, project.resources)
     assert _payloads(tiered)["ui"]["paperColors"] == "tier"
+
+
+def test_the_menus_of_keyword_groups_are_listed_in_authored_order_beside_the_other_groups() -> None:
+    project = shared.project()
+    menus = [schema.KeywordGroup(group=name, terms=[term], menu=True) for name, term in (("Region", "north"), ("2020", "radar"))]
+    keywords = (menus[0], schema.KeywordGroup(group="Topics", terms=["cloud"]), menus[1])
+    taxonomy = dataclasses.replace(project.taxonomy, keywords=keywords)
+    data = _payloads(store.Project(project.settings, taxonomy, project.works, project.resources))["dataset"]
+    assert (data["keywordGroups"], data["keywordMenus"]) == ({"Topics": ["cloud"]}, [["Region", ["north"]], ["2020", ["radar"]]])
 
 
 def test_the_atlas_and_paths_are_the_geometry() -> None:

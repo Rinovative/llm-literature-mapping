@@ -3,9 +3,9 @@ requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "llm-literature-mapping"
-version = "0.1.2"
-description = "Agent-operated literature mapping: one evidence-checked dataset per literature project, rendered as graph, inventory and slide overview."
+name = "literature-evidence-map"
+version = "0.2.0"
+description = "Build literature maps you can check quote by quote: an AI agent reads the papers, the code verifies every quote in the PDF."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -19,7 +19,7 @@ dependencies = [
   "openpyxl>=3.1.5,<4",
   "pillow>=13.0.0,<14",  # page images of the agent route (pypdfium2 renders to PIL)
   "pydantic>=2.14.4,<3",
-  "pypdfium2>=5.15.2,<6",
+  "pypdfium2>=5.16.0,<6",
   "python-pptx>=1.0.2,<2",
   "pyyaml>=6.0.5,<7",
   "rapidfuzz>=4.0.1,<5",
@@ -27,7 +27,7 @@ dependencies = [
 ]
 
 [project.scripts]
-llm-literature-mapping = "llm_literature_mapping.cli:main"
+literature-evidence-map = "literature_evidence_map.cli:main"
 
 [dependency-groups]
 dev = [
@@ -43,12 +43,12 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["llm_literature_mapping", "llm_literature_mapping.*"]
+include = ["literature_evidence_map", "literature_evidence_map.*"]
 namespaces = false
 
 # The page assets (template, styles, scripts) that the page renderers insert are read next to their modules.
 [tool.setuptools.package-data]
-"llm_literature_mapping.outputs" = ["*.js", "*.css", "*.html"]
+"literature_evidence_map.outputs" = ["*.js", "*.css", "*.html"]
 
 # One project-wide lint policy; the formatter owns whitespace and trailing commas.
 [tool.ruff]
@@ -88,7 +88,7 @@ max-statements = 100
 max-returns = 10
 
 [tool.basedpyright]
-include = ["llm_literature_mapping"]
+include = ["literature_evidence_map"]
 extraPaths = ["."]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"

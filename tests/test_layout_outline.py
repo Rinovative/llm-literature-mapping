@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from llm_literature_mapping import layout
+from literature_evidence_map import layout
 
 _RECTS = np.array([[0.0, 0.0, 120.0, 40.0], [150.0, 80.0, 190.0, 95.0], [-30.0, 60.0, 10.0, 160.0]])
 _MARGIN = 12.0

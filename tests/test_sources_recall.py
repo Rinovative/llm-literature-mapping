@@ -30,17 +30,17 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping import common
-from llm_literature_mapping.project import project_candidates as candidates
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
-from llm_literature_mapping.sources import sources_recall as recall
+from literature_evidence_map import common
+from literature_evidence_map.project import project_candidates as candidates
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
+from literature_evidence_map.sources import sources_recall as recall
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "recall_test.py"
 TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
 TIERS = [("V", False), ("K1", True), ("K2", True)]  # V first, so the core tiers keep their own order
-SEARCH_SETTINGS: dict[str, Any] = {"schema_version": 2, "name": "search", "title": "S", "language": "de", "search_allowed": True}
+SEARCH_SETTINGS: dict[str, Any] = {"schema_version": 3, "name": "search", "title": "S", "language": "de", "search_allowed": True}
 SEARCH_SETTINGS["edge_type_weights"] = WEIGHTS
 
 
@@ -57,6 +57,7 @@ def write_project(folder: Path, settings: dict[str, Any], works: Sequence[tuple[
     for name in ("taxonomy", "works", "resources"):
         (folder / "records" / name).mkdir(parents=True)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(settings))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for key, tier, openalex_id, doi, title in works:
@@ -75,7 +76,7 @@ def make_reference(folder: Path, works: Sequence[tuple[str, str | None, str | No
 def make_search(folder: Path, hits: Sequence[tuple[str, str | None, str]], works: Sequence[tuple[str, str | None, str | None]] = ()) -> Path:
     """Write a search project holding the candidates (id, normalised DOI, title) and the works (key, OpenAlex id, DOI)."""
     write_project(folder, SEARCH_SETTINGS, [(key, None, openalex_id, doi, key) for key, openalex_id, doi in works])
-    ledger = candidates.load(folder)
+    ledger = candidates.load(folder, ())
     for candidate_id, doi, title in hits:
         found = schema.Candidate(id=candidate_id, doi=doi, title=title, discoveries=[schema.Discovery(run="s1", route="query", query="q", rank=1)])
         _, ledger = candidates.record(folder, ledger, found)

@@ -40,8 +40,8 @@ from pathlib import Path
 
 import pytest
 
-from llm_literature_mapping.common import common_locks as locks
-from llm_literature_mapping.common import common_paths as paths
+from literature_evidence_map.common import common_locks as locks
+from literature_evidence_map.common import common_paths as paths
 
 _LOCK = "run.lock"  # the name of a lock file of the `hold` tests
 _HOLD = (

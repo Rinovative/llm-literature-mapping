@@ -7,14 +7,14 @@ Responsibilities:
     and `recall.md` as new files into the output folder (created when missing) and print the verdict line
 
 Design principles:
-  - Thin orchestration: the reference, the matching, the counts and the report text live in `llm_literature_mapping.sources.recall`
+  - Thin orchestration: the reference, the matching, the counts and the report text live in `literature_evidence_map.sources.recall`
   - A refused input, an output inside any project folder (resolved, `common.locks.require_outside`) or an existing output entry, a dangling
     link included, and a held project lock exit with status 1 and the error on stderr before
     anything is written; a failed recall is a result (status 0, the verdict printed)
   - Every output file is written into its folder's real path (`common.locks.resolve_new`), the folder checked before the
     file, so a link at the file never routes the check out of the project its staging would lie in; the `score` folder
     is created where missing and synced up to its mount (`common.files.ensure_folders`)
-  - `score` reads the search project under its lock (`llm_literature_mapping.sources.recall`, on a local file system), so it runs on the
+  - `score` reads the search project under its lock (`literature_evidence_map.sources.recall`, on a local file system), so it runs on the
     login node; it writes nothing into the project it reads but the project's permanent lock file, which the search
     created already
 
@@ -25,7 +25,7 @@ Notes:
   The recall test is an internal tool of the author, not needed to use the tool (`docs/development.md`). It measures how
   much of a known reference set a search finds. Procedure: the search runs in an isolated search project, a copy of the
   reference project's `records/project.yaml` and `records/taxonomy/` with empty `records/works/`, `records/resources/` and
-  candidate list, so no reference work enters the search; the copy drops the `evidence` lists of
+  `records/candidates/` and `records/exclusions.yaml` holding `[]`, so no reference work enters the search; the copy drops the `evidence` lists of
   `records/taxonomy/building_blocks.yaml`, which name implementations of the reference works. `export` writes the
   reference. The query and snowball runs then run on the login node in the search project; `score` reads it under its
   lock and writes `recall.yaml` and `recall.md` into the output folder, nothing into either project. A reference work
@@ -47,7 +47,7 @@ from pathlib import Path
 
 import yaml
 
-from llm_literature_mapping import common, project, sources
+from literature_evidence_map import common, project, sources
 
 
 def _arguments() -> argparse.Namespace:

@@ -9,8 +9,8 @@ Responsibilities:
     included, a verified one not), a sub-theme's cell after its cluster's label and a PDF link through its folder below
     `pdfs/` (percent-encoded; the name alone for a record without its file), its area and contribution columns by
     default and the chosen `xlsx_columns` in their order, implementations with the labels of all assignments, method
-    tree in block order, approach comparison, research questions with one group per guiding-question name and the group
-    of the other questions, and the aspects
+    tree in block order, approach comparison, research questions with one group per guiding-question name (by the
+    question's name, else by the first assignment) and the group of the others, and the aspects
   - Check the aspects' name: the default word of the project language, the project's `aspects_label` as sheet and column
     titles (also « in transfer», a name starting with "=" a string header and no formula), a project without aspect
     codes (no aspects sheet, no aspect columns, the other cells in place) and that a sheet without rows is left out,
@@ -50,12 +50,12 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pydantic import BaseModel
 
-from llm_literature_mapping.common import common_locks as locks
-from llm_literature_mapping.common import common_paths as paths
-from llm_literature_mapping.outputs import outputs_xlsx as xlsx
-from llm_literature_mapping.project import project_pdfs as pdfs
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.common import common_locks as locks
+from literature_evidence_map.common import common_paths as paths
+from literature_evidence_map.outputs import outputs_xlsx as xlsx
+from literature_evidence_map.project import project_pdfs as pdfs
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 ALPHA, BETA = "2020_Alpha_Network", "2021_Beta_Method"
 SOURCE = {"artifact": "pdf", "ref": "p4"}
@@ -63,7 +63,7 @@ VERIFIED = {"page": 4, "place": "Section 3", "quote": "The model conserves mass.
 NEEDS_REVIEW = {"quote": "A quote that is similar.", "status": "needs_review", "source": SOURCE}
 UNVERIFIED = {"status": "unverified", "source": {"artifact": "graph", "ref": "ideas/I2"}}
 SETTINGS: dict[str, Any] = {
-    "schema_version": 2,
+    "schema_version": 3,
     "name": "demo",
     "title": "Demo project",
     "language": "en",
@@ -143,7 +143,7 @@ def _implementation(legacy_id: str, name: str, question: str, how: dict[str, Any
         "question": question,
         "task": "Discretise",
         "how": {"text": f"How {legacy_id}.", "locator": how},
-        "assignments": [{"block": block, "task": f"t-{legacy_id}-{block}"} for block in blocks],
+        "assignments": [{"block": block, "question": {"A1": "T1", "A2": "T2"}[block]} for block in blocks],
         **fields,
     }
 
@@ -171,6 +171,7 @@ def _write_project(folder: Path, language: str = "en", second_name: str = "Impl 
         (folder / name).mkdir(parents=True)
     (folder / "pdfs" / f"{ALPHA}.pdf").write_bytes(_PDF)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate({**SETTINGS, "language": language}))
+    _exclude(folder)
     for name, (_, entries) in TAXONOMY.items():
         _write_taxonomy(folder, name, entries)
     alpha = _work(
@@ -197,8 +198,7 @@ def _write_project(folder: Path, language: str = "en", second_name: str = "Impl 
 def _edit_work(folder: Path, key: str, edit: Callable[[dict[str, Any]], object]) -> None:
     """Apply an edit to the stored data of a work and write the work back through validation."""
     path = folder / "records" / "works" / f"{key}.yaml"
-    data = store.read_yaml(path)
-    assert isinstance(data, dict)
+    data = schema.Work.model_validate(store.read_yaml(path)).model_dump(mode="json")  # with the sections the file leaves out
     edit(data)
     store.write_record(path, schema.Work.model_validate(data))
 
@@ -312,10 +312,9 @@ def test_implementations_have_a_row_each(built: tuple[xlsx.XlsxSummary, Workbook
     ]
 
 
-def _exclude(folder: Path, key: str) -> None:
-    """Record the exclusion of a work in the project settings, as `store` does."""
-    settings = store.load_project(folder).settings
-    store.write_record(folder / "records" / "project.yaml", settings.model_copy(update={"exclusions": [key]}))
+def _exclude(folder: Path, *keys: str) -> None:
+    """Record the exclusions of a project as `store` does, none without a key."""
+    store.write_record(folder / "records" / "exclusions.yaml", [schema.Exclusion(id=key, reason="off topic") for key in keys])
 
 
 def test_an_excluded_work_leaves_every_sheet(tmp_path: Path) -> None:
@@ -335,9 +334,9 @@ def test_implementations_join_the_labels_of_all_assignments(tmp_path: Path) -> N
     assert _rows(_build(folder)["Implementations"], 3, 5)[0] == ("I1", "Block; Block")
 
 
-def test_implementations_name_a_block_assigned_for_two_tasks_once(tmp_path: Path) -> None:
+def test_implementations_name_a_block_assigned_for_two_questions_once(tmp_path: Path) -> None:
     folder = _write_project(tmp_path / "project")
-    _edit_work(folder, ALPHA, lambda data: data["implementations"][0]["assignments"].append({"block": "A1", "task": "another task"}))
+    _edit_work(folder, ALPHA, lambda data: data["implementations"][0]["assignments"].append({"block": "A1", "question": "T2"}))
     assert _rows(_build(folder)["Implementations"], 3, 5)[0] == ("I1", "Block one; Block two")
 
 
@@ -383,24 +382,35 @@ def test_method_tree_follows_the_block_order_and_lists_a_repeated_member_once(tm
     ]
 
 
-def test_comparison_has_a_row_per_assignment_grouped_by_block(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+def test_comparison_has_a_row_per_assignment_grouped_by_block_with_the_name_of_its_question(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
     summary, workbook = built
     assert summary.rows["Approach comparison"] == 4
     assert _rows(workbook["Approach comparison"], 1, 3, 4) == [
-        ("Block one", "Impl one", "t-I1-A1"),
-        ("Block one", "Impl two", "t-I2-A1"),
-        ("Block two", "Impl one", "t-I1-A2"),
-        ("Block two", "Impl three", "t-I3-A2"),
+        ("Block one", "Impl one", "Question one"),
+        ("Block one", "Impl two", "Question one"),
+        ("Block two", "Impl one", "Question two"),
+        ("Block two", "Impl three", "Question two"),
     ]
 
 
-def test_questions_group_exact_matches_and_keep_other_texts(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
+def test_questions_group_by_the_name_else_by_the_first_assignment(built: tuple[xlsx.XlsxSummary, Workbook]) -> None:
     summary, workbook = built
     assert summary.rows["Research questions"] == 3
     assert _rows(workbook["Research questions"], 1, 2, 4, 5) == [
         ("Question one", None, "Impl one", "Block one; Block two"),
+        ("Question one", "Free text", "Impl two", "Block one"),  # assigned to T1, its text names no question (any more)
         ("Question two", None, "Impl three", "Block two"),
-        ("(other)", "Free text", "Impl two", "Block one"),
+    ]
+
+
+def test_the_question_name_wins_over_the_assignment_and_a_text_without_either_is_other(tmp_path: Path) -> None:
+    folder = _write_project(tmp_path / "project")
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][0].update(question="Question two"))  # I1, first assigned to T1
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][1].update(assignments=[]))
+    assert _rows(_build(folder)["Research questions"], 1, 2, 4) == [
+        ("Question two", None, "Impl one"),
+        ("Question two", None, "Impl three"),
+        ("(other)", "Free text", "Impl two"),
     ]
 
 
@@ -410,8 +420,8 @@ def test_questions_give_a_name_shared_by_two_guides_one_group(tmp_path: Path) ->
     _write_taxonomy(folder, "guiding_questions", guides)
     assert _rows(_build(folder)["Research questions"], 1, 4) == [
         ("Question one", "Impl one"),
+        ("Question one", "Impl two"),
         ("Question two", "Impl three"),
-        ("(other)", "Impl two"),
     ]
 
 
@@ -462,7 +472,16 @@ def test_a_project_without_aspect_codes_has_no_aspects_sheet_and_no_aspect_colum
     assert list(summary.rows) == workbook.sheetnames
     implementations, comparison = workbook["Implementations"], workbook["Approach comparison"]
     assert [cell.value for cell in implementations[2]][5:] == ["How", "How status", "Transfer", "Transfer status", "Place", "Page"]
-    assert [cell.value for cell in comparison[2]] == ["Block", "Work", "Implementation", "Task", "How", "How status", "Transfer", "Transfer status"]
+    assert [cell.value for cell in comparison[2]] == [
+        "Block",
+        "Work",
+        "Implementation",
+        "Question",
+        "How",
+        "How status",
+        "Transfer",
+        "Transfer status",
+    ]
     assert _rows(implementations, 1, 10, 11)[0] == (ALPHA, "Section 3", 4)  # place and page followed the removed column
     assert _rows(comparison, 3, 8)[1] == ("Impl two", "missing")  # the cells of the sheet kept their alignment
 
@@ -546,7 +565,9 @@ def test_a_text_beyond_the_cell_limit_refuses_the_build(tmp_path: Path, text: st
 
 
 def test_headers_and_status_words_follow_the_project_language(tmp_path: Path) -> None:
-    workbook = _build(_write_project(tmp_path / "project", language="de"))
+    folder = _write_project(tmp_path / "project", language="de")
+    _edit_work(folder, ALPHA, lambda work: work["implementations"][1].update(assignments=[]))  # I2, whose text names no question
+    workbook = _build(folder)
     assert workbook.sheetnames == ["Übersicht", "Umsetzungen", "Methodenbaum", "Ansatzvergleich", "Forschungsfragen", "Aspekte"]
     assert workbook["Ansatzvergleich"]["J2"].value == "Aspekte im Transfer"
     sheet = workbook["Umsetzungen"]

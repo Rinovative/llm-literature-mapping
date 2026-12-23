@@ -1,8 +1,8 @@
 """Tests of the vocabulary installer on a tiny synthetic project.
 
 Responsibilities:
-  - Check that an approved vocabulary makes its entries current and retires the dropped ones, and that a repeated name
-    is refused without a write
+  - Check that an approved vocabulary makes its entries current, a method with its family, and retires the dropped ones,
+    and that a repeated name, an unknown family and a family of an area are refused without a write
   - Check that a taxonomy folder that is a symbolic link is refused and nothing behind it changes
 
 Design principles:
@@ -20,10 +20,10 @@ import pytest
 import yaml
 from test_sources_identify import SETTINGS, TAXONOMY
 
-from llm_literature_mapping import common
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
-from llm_literature_mapping.project import project_vocabulary as vocabulary
+from literature_evidence_map import common
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
+from literature_evidence_map.project import project_vocabulary as vocabulary
 
 AREAS = [{"name": "Image synthesis", "description": "images"}, {"name": "Old area", "description": "d", "retired": True}]
 METHODS = [{"name": "Learned samplers", "description": "d"}, {"name": "Old method", "description": "d", "retired": True}]
@@ -45,8 +45,10 @@ def project(tmp_path: Path) -> Path:
     for name in ("taxonomy", "works", "resources"):
         (folder / "records" / name).mkdir(parents=True)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
+    store.write_record(folder / "records" / "taxonomy" / "method_families.yaml", [schema.CodeLabel(code="GEN", label="Generative")])
     (folder / "records" / "taxonomy" / "areas.yaml").write_text(yaml.safe_dump(AREAS), encoding="utf-8")
     (folder / "records" / "taxonomy" / "methods.yaml").write_text(yaml.safe_dump(METHODS), encoding="utf-8")
     return folder
@@ -59,16 +61,22 @@ def _approved(tmp_path: Path, entries: dict[str, object]) -> Path:
 
 
 def test_the_installer_makes_the_approved_entries_current_and_retires_the_dropped_ones(project: Path, tmp_path: Path) -> None:
-    entries: dict[str, object] = {"areas": [EDITING], "methods": [{"name": "Old method", "description": "back"}]}
+    method = {"name": "Old method", "description": "back", "family": "GEN"}
+    entries: dict[str, object] = {"areas": [EDITING], "methods": [method]}
     installed = vocabulary.install(project, _approved(tmp_path, entries))
     assert (installed.current, installed.retired) == (
         {"areas": ["Image editing"], "methods": ["Old method"]},
         {"areas": ["Image synthesis", "Old area"], "methods": ["Learned samplers"]},
     )
+    assert [entry.family for entry in store.load_project(project).taxonomy.methods] == ["GEN", None]
     methods = (project / "records" / "taxonomy" / "methods.yaml").read_bytes()
-    repeated = _approved(tmp_path, entries | {"methods": [{"name": "Old method", "description": "back"}] * 2})
-    with pytest.raises(ValueError, match="duplicate method 'Old method'"):
-        vocabulary.install(project, repeated)
+    for refused, reason in (
+        ({"methods": [method] * 2}, "duplicate method 'Old method'"),
+        ({"methods": [method | {"family": "NONE"}]}, r"Old method\.family: 'NONE' is not a method family code"),
+        ({"areas": [EDITING | {"family": "GEN"}]}, r"areas\.0\.family"),  # only a method has one
+    ):
+        with pytest.raises(ValueError, match=reason):
+            vocabulary.install(project, _approved(tmp_path, entries | refused))
     assert (project / "records" / "taxonomy" / "methods.yaml").read_bytes() == methods
 
 

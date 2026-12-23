@@ -1,7 +1,7 @@
 """Tests of the atomic text publication: creation, replacement and the deferred SIGTERM and SIGINT.
 
 Responsibilities:
-  - Check that `replace_text` creates and replaces a file and `write_new_text` and `write_new_bytes` refuse an existing
+  - Check that `replace_text` and `replace_bytes` replace a file and `write_new_text` and `write_new_bytes` refuse an existing
     path, all without a temporary file left behind, and that `replace_text` publishes through a named temporary file
     created exclusively, so an existing file or symbolic link of that name refuses and stays untouched
   - Check that a publication fsyncs the temporary file and the folder, and that a failed rename keeps the old content
@@ -36,7 +36,7 @@ from typing import NoReturn
 
 import pytest
 
-from llm_literature_mapping import common
+from literature_evidence_map import common
 
 _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
@@ -75,13 +75,15 @@ def test_replace_text_through_a_named_temporary_file_refuses_an_existing_one(tmp
     assert (path.read_text(encoding="utf-8"), temporary.is_symlink(), elsewhere.exists()) == ("first", True, False)
 
 
-def test_write_new_bytes_publishes_the_bytes_and_refuses_an_existing_path(tmp_path: Path) -> None:
+def test_write_new_bytes_refuses_an_existing_path_and_replace_bytes_replaces_it(tmp_path: Path) -> None:
     path = tmp_path / "file.bin"
     common.files.write_new_bytes(path, b"\x00\xff data")
     assert path.read_bytes() == b"\x00\xff data"
     with pytest.raises(FileExistsError):
         common.files.write_new_bytes(path, b"other")
     assert path.read_bytes() == b"\x00\xff data"
+    common.files.replace_bytes(path, b"\xfe other", temporary=tmp_path / ".file.tmp")
+    assert path.read_bytes() == b"\xfe other"
     assert [entry.name for entry in tmp_path.iterdir()] == ["file.bin"]
 
 

@@ -1,7 +1,8 @@
-"""Tests of the `recover-texts` command: its force flag and the lock's removal when Slurm stops the job.
+"""Tests of the `recover-texts` command: its force flag, its thread bound and the lock's removal when Slurm stops the job.
 
 Responsibilities:
   - Check that the recovery is forced only under `--force`
+  - Check that it runs with the cores the process may use, but with at most `MAX_THREADS` threads
   - Check that SIGTERM while the engine runs ends the command with status 143, removes the per-PDF lock and leaves the
     cache entry unchanged
 
@@ -23,8 +24,8 @@ from pathlib import Path
 import pypdfium2 as pdfium
 import pytest
 
-from llm_literature_mapping import cli
-from llm_literature_mapping.evidence import evidence_text as text
+from literature_evidence_map import cli
+from literature_evidence_map.evidence import evidence_text as text
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 
@@ -32,8 +33,8 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 _COMMAND_UNDER_BLOCKING_ENGINE = """
 import sys, time
 from pathlib import Path
-from llm_literature_mapping import cli
-from llm_literature_mapping.evidence import evidence_ocr
+from literature_evidence_map import cli
+from literature_evidence_map.evidence import evidence_ocr
 started = Path(sys.argv[1])
 def build(threads):
     def recognise(image):
@@ -68,6 +69,22 @@ def test_the_command_passes_force_only_for_its_flag(
     monkeypatch.setattr(signal, "signal", lambda *_arguments: None)  # the runner keeps its own handlers
     code = cli.main(["recover-texts", "--cache", str(tmp_path), *(["--force"] if force else []), str(blank_pdf)])
     assert (code, seen, capsys.readouterr().out) == (0, [force], f"{blank_pdf}: done True\n")
+
+
+@pytest.mark.parametrize(
+    ("cores", "expected"),
+    [(2, 2), (4, 4), (64, 4)],
+    ids=["fewer-cores", "the-bound", "more-cores"],
+)
+def test_the_recovery_uses_the_cores_the_process_may_use_but_at_most_the_bound(
+    blank_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cores: int, expected: int
+) -> None:
+    seen: list[int] = []
+    monkeypatch.setattr(text, "recover_page_texts", lambda _pdf, _cache, *, threads, force: seen.append(threads) or str(force))
+    monkeypatch.setattr(signal, "signal", lambda *_arguments: None)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(cores)))
+    assert cli.main(["recover-texts", "--cache", str(tmp_path), str(blank_pdf)]) == 0
+    assert seen == [expected]
 
 
 def test_sigterm_removes_the_lock_and_leaves_the_entry(blank_pdf: Path, tmp_path: Path) -> None:

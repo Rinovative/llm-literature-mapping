@@ -5,6 +5,13 @@ Responsibilities:
     references (not one in the running text above them, not two different ones), whole at a line's end; of one ambiguous
     at a line end only the reading OpenAlex or Crossref resolves alone with its title, none where no reading or both
     resolve
+  - Check the further DOIs of `identify_by_pdf_doi`, where the stamp gives no work: one without label in the middle of a
+    page, in the document information or an XMP packet of the PDF (`pdf_metadata`: an element or an attribute, also beside
+    an undecodable value), or beside a cited one whose title is not on the page count; two works raise, and more than five
+    DOIs (named also after a rejected stamp), one after the reference heading, one of a work without title or authors and
+    one holding an e-mail address in the metadata give none; none of the many nor the address is requested
+  - Check the title rule through such a DOI: its work's first author must follow the title as a whole word of the text
+    within 40 letters; and that the title text ends before the abstract or with the word of the 1200th letter
   - Check the outcomes of `identify_by_pdf_doi`: a DOI whose work's title is not in the title block of the first page
     with text is rejected, one unknown to OpenAlex and Crossref is unknown, an answer whose own DOI OpenAlex resolves to
     no work and a Crossref answer for another DOI are refused, and a DOI holding an e-mail address is never requested;
@@ -33,16 +40,16 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping import common
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.sources import sources_http as http
-from llm_literature_mapping.sources import sources_identify as identify
-from llm_literature_mapping.sources import sources_openalex as openalex
+from literature_evidence_map import common
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.sources import sources_http as http
+from literature_evidence_map.sources import sources_identify as identify
+from literature_evidence_map.sources import sources_openalex as openalex
 
 OPENALEX = "https://api.openalex.org/works"
 CROSSREF = "https://api.crossref.org/works"
 SETTINGS = {
-    "schema_version": 2,
+    "schema_version": 3,
     "name": "demo",
     "title": "Demo",
     "language": "en",
@@ -53,8 +60,8 @@ TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_bl
 BETA_PAGE = "Beta Method by C. Brown.\nAbstract\nhttps://doi.org/10.1000/BETA."  # its title block, then its stamped DOI
 
 
-def _pdf(page_texts: list[str]) -> bytes:
-    """Build a PDF with one Helvetica line per page (the builder of test_evidence_text)."""
+def _pdf(page_texts: list[str], *, subject: str = "", xmp: str = "") -> bytes:
+    """Build a PDF with one Helvetica line per page (the builder of test_evidence_text), optionally with a subject and an XMP packet."""
     count = len(page_texts)
     kids = " ".join(f"{3 + i} 0 R" for i in range(count))
     font = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
@@ -65,6 +72,13 @@ def _pdf(page_texts: list[str]) -> bytes:
     for content in page_texts:
         stream = f"BT /F1 10 Tf 20 150 Td ({content}) Tj ET".encode()
         objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    if xmp:
+        packet = f"<x:xmpmeta>{xmp}</x:xmpmeta>".encode()
+        objects.append(b"<< /Type /Metadata /Subtype /XML /Length %d >>\nstream\n" % len(packet) + packet + b"\nendstream")
+    info = ""
+    if subject:
+        objects.append(f"<< /Subject ({subject}) >>".encode())
+        info = f" /Info {len(objects)} 0 R"
     body = b"%PDF-1.4\n"
     offsets = []
     for number, obj in enumerate(objects, start=1):
@@ -73,7 +87,7 @@ def _pdf(page_texts: list[str]) -> bytes:
     xref = len(body)
     body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
     body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
-    return body + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return body + b"trailer\n<< /Size %d /Root 1 0 R%s >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, info.encode(), xref)
 
 
 class FakeApi:
@@ -131,6 +145,18 @@ def cache(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize(
+    "line", ["7. References and notes", "[References]", "List of references", "Literatur", "Literaturverzeichnis", "Literature cited"]
+)
+def test_the_references_start_at_a_line_that_is_their_heading(line: str) -> None:
+    assert identify.before_references([f"Text.\r\n{line}\r\nMore.", "Next page."]) == ["Text.\r\n", ""]
+
+
+def test_a_sentence_that_opens_with_a_word_of_a_reference_heading_is_none() -> None:
+    pages = ["Text.\nLiterature on this question is scarce.\n", "Reference values are listed below.\n"]
+    assert identify.before_references(pages) == pages
+
+
+@pytest.mark.parametrize(
     ("pages", "readings"),
     [
         (["Beta Method by C. Brown.", "doi: 10.1000/beta"], ("10.1000/beta",)),  # stamped in a footer line of page 2
@@ -157,7 +183,7 @@ def test_the_pdf_doi_is_the_one_doi_stamped_with_its_label_in_a_header_or_footer
     assert identify._pdf_doi(pages) == readings
 
 
-def test_a_labelled_doi_in_the_middle_of_a_page_above_its_references_is_no_pdf_doi() -> None:
+def test_a_labelled_doi_in_the_middle_of_a_page_above_its_references_is_no_stamp() -> None:
     body = "\n".join(f"Line {number} of the running text." for number in range(1, 7))
     references = "\n".join(f"[{number}] A cited paper." for number in range(1, 7))
     page = f"Beta Method by C. Brown\n{body}\ndoi: 10.1000/cited\nMore running text.\nAnd more.\nReferences\n{references}"
@@ -209,6 +235,153 @@ def test_a_pdf_doi_holding_an_e_mail_address_is_never_requested(cache: Path) -> 
     client = identify.cache_client(cache, {}, api)
     assert identify.identify_by_pdf_doi(client, ["Beta Method by C. Brown, doi: 10.1000/eve@example.org"]) == (None, None, "no DOI in the PDF text")
     assert api.calls == []
+
+
+TITLES: dict[str, tuple[str | None, int, tuple[str, ...]]] = {  # the works OpenAlex knows by DOI in the tests of the further DOIs
+    "10.1000/beta": ("Beta Method", 2, ("Cy Brown",)),
+    "10.1000/beta.v2": ("Beta Method", 2, ("Cy Brown",)),
+    "10.1000/gamma": ("Gamma Field", 3, ("Gina Gray",)),
+    "10.1000/gamma.v2": ("Gamma Field", 3, ("Gina Gray",)),
+    "10.1000/cited": ("An Entirely Different Earlier Paper", 7, ("Eve Epsilon",)),
+    "10.1000/untitled": (None, 8, ("Cy Brown",)),
+    "10.1000/anonymous": ("Beta Method", 9, ()),
+}
+TOP = "Beta Method by C. Brown\nAbstract\nWe study."  # its title block is the first line
+MANY = " ".join(f"10.1000/n{number}" for number in range(6))  # one DOI more than are looked up
+UNDECODABLE = r"\376\377\330\000"  # a PDF string in octal escapes: UTF-16 holding half a surrogate pair
+
+
+def _known() -> dict[str, tuple[int, Any]]:
+    return {
+        f"{OPENALEX}/doi:{doi}": (200, oa_work(number, title, 2021, authors) | {"doi": f"https://doi.org/{doi}"})
+        for doi, (title, number, authors) in TITLES.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("pages", "metadata", "doi"),
+    [
+        ([f"{TOP}\nIt is registered as 10.1000/beta in the register.\nMore text."], (), "10.1000/beta"),  # no label, in the middle
+        ([TOP], ("doi:10.1000/beta",), "10.1000/beta"),
+        ([f"{TOP} It cites 10.1000/cited and is 10.1000/beta."], (), "10.1000/beta"),  # the cited work's title is not on the page
+        ([f"{TOP} 10.1000/beta and 10.1000/beta.v2."], (), "10.1000/beta"),  # two DOIs of one work are one
+        ([f"{TOP}\nReferences\n[1] A work, 10.1000/beta."], (), None),  # only after the reference heading
+        ([f"{TOP} 10.1000/untitled."], (), None),
+        ([f"{TOP} 10.1000/anonymous."], (), None),  # no author can confirm the title
+    ],
+    ids=[
+        "unlabelled-in-the-middle",
+        "metadata",
+        "own-beside-a-cited-one",
+        "two-dois-of-one-work",
+        "after-the-reference-heading",
+        "work-without-title",
+        "work-without-authors",
+    ],
+)
+def test_a_further_doi_counts_when_exactly_one_works_title_stands_in_the_title_text(
+    cache: Path, pages: list[str], metadata: tuple[str, ...], doi: str | None
+) -> None:
+    client = identify.cache_client(cache, {}, FakeApi(_known()))
+    assert identify.identify_by_pdf_doi(client, pages, metadata)[0] == doi
+
+
+@pytest.mark.parametrize(
+    ("author", "after", "counts"),
+    [
+        ("Conan O'Brien", "\nC. O\N{RIGHT SINGLE QUOTATION MARK}Brien and D. Green", True),
+        ("Annabelle Lin", "\nA. Lin1 and D. Green2", True),
+        ("Annabelle Lin", "\nA. LIN, D. GREEN", True),
+        ("Annabelle Lin", ": A Short Note\nD. Green", False),  # a cited work whose title opens the PDF's longer one
+        ("Annabelle Lin", ": A Linear Response\nD. Green", False),
+        ("Annabelle Lin", ": A Lin-\n2 ear Response\n3 D. Green", False),  # wrapped at a numbered line
+        ("Wei Li", ": A Reliability Study\nD. Green", False),
+        ("Wei Li", " for Li-Ion Cells\nD. Green", False),  # a hyphen inside a word ends none
+        ("Lan Mu", ": A Short Note\nD. Mu\N{SMALL TILDE}noz", False),  # nor does an accent printed apart
+        ("Annabelle Lin", ", Part II\nA. Lin and D. Green", False),  # another part of the same author's series
+        ("Annabelle Lin", f" {'x' * 40}\nLin", True),
+        ("Annabelle Lin", f" {'x' * 41}\nLin", False),  # more than 40 letters after the title
+    ],
+    ids=[
+        "apostrophe",
+        "digit",
+        "capitals",
+        "another-author",
+        "Linear",
+        "Linear-wrapped",
+        "Reliability",
+        "Li-Ion",
+        "accent-apart",
+        "part-two",
+        "40-letters",
+        "41-letters",
+    ],
+)
+def test_a_further_doi_counts_only_with_its_first_authors_surname_as_a_whole_word_after_the_title(
+    cache: Path, author: str, after: str, *, counts: bool
+) -> None:
+    work = oa_work(2, "Beta Method", 2021, (author,)) | {"doi": "https://doi.org/10.1000/beta"}
+    client = identify.cache_client(cache, {}, FakeApi({f"{OPENALEX}/doi:10.1000/beta": (200, work)}))
+    _, found, _ = identify.identify_by_pdf_doi(client, [f"Beta Method{after}\nAbstract\nIt names 10.1000/beta."])
+    assert (found is not None) == counts
+
+
+@pytest.mark.parametrize("second", ["10.1000/gamma", "10.1000/gamma.\nv2"], ids=["two-dois", "a-wrapped-doi-of-two-resolving-readings"])
+def test_dois_of_two_works_with_their_titles_in_the_title_text_conflict(cache: Path, second: str) -> None:
+    client = identify.cache_client(cache, {}, FakeApi(_known()))
+    page = f"Beta Method and Gamma Field\nC. Brown and G. Gray\nAbstract\nIt names 10.1000/cited and 10.1000/beta and {second}"
+    with pytest.raises(ValueError, match=r"several DOIs.*: 10\.1000/beta, 10\.1000/gamma"):  # the cited one is no part of the conflict
+        identify.identify_by_pdf_doi(client, [page])
+
+
+@pytest.mark.parametrize(
+    ("page", "metadata", "reason", "requested"),
+    [
+        (f"{TOP} {MANY}", (), "6 DOIs", []),
+        (f"{TOP} {MANY}\ndoi: 10.1000/cited", (), "7 DOIs", ["10.1000/cited"]),  # the stamp is looked up and rejected first
+        (TOP, ("contact eve@example.org 10.1000/x@example.org",), "no DOI in the PDF text", []),  # contact information
+    ],
+    ids=["more-than-five", "more-than-five-after-a-rejected-stamp", "e-mail-address-in-the-metadata"],
+)
+def test_a_pdf_with_too_many_dois_or_an_address_in_one_has_none_and_requests_none_of_them(
+    cache: Path, page: str, metadata: tuple[str, ...], reason: str, requested: list[str]
+) -> None:
+    api = FakeApi(_known())
+    doi, found, why = identify.identify_by_pdf_doi(identify.cache_client(cache, {}, api), [page], metadata)
+    assert (doi, found) == (None, None)
+    assert reason in why
+    assert [call.partition("/doi:")[2] for call in api.calls] == requested
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"subject": "doi:10.1000/beta"},
+        {"xmp": "<prism:doi>10.1000/beta</prism:doi>"},
+        {"xmp": '<rdf:Description prism:doi="10.1000/beta"/>'},
+        {"subject": UNDECODABLE, "xmp": "<prism:doi>10.1000/beta</prism:doi>"},
+    ],
+    ids=["document-information", "xmp-element", "xmp-attribute", "xmp-beside-an-undecodable-value"],
+)
+def test_the_metadata_of_a_pdf_names_its_own_doi(cache: Path, metadata: dict[str, str]) -> None:
+    client = identify.cache_client(cache, {}, FakeApi(_known()))
+    page = "Beta Method by C. Brown"
+    assert identify.identify_by_pdf_doi(client, [page], identify.pdf_metadata(_pdf([page], **metadata)))[0] == "10.1000/beta"
+
+
+@pytest.mark.parametrize(
+    ("page", "text"),
+    [
+        ("Beta Method by C. Brown\nA B S T R A C T\nWe study.", "Beta Method by C. Brown\n"),
+        ("A B S T R A C T\nWe study the Beta Method by C. Brown.", ""),
+        ("Gamma\nA B S T R A C T: We study the Beta Method by C. Brown.", "Gamma\n"),  # text on the heading's own line
+        ("Abstract\nWe study the Beta Method by C. Brown.", ""),
+        (f"{'x' * 1198}\nLinear Response", f"{'x' * 1198}\nLinear"),  # 1200 letters end inside a word, which stays whole
+    ],
+    ids=["before-a-heading-like-line", "page-opening-with-one", "text-on-the-heading-line", "page-opening-with-the-abstract", "1200-letters"],
+)
+def test_the_title_text_ends_before_the_abstract_or_with_the_word_of_the_1200th_letter(page: str, text: str) -> None:
+    assert identify.title_text([page]) == text
 
 
 def test_the_pdf_doi_identifies_the_work_as_the_provider_gives_it(cache: Path) -> None:

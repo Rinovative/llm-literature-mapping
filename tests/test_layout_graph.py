@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from llm_literature_mapping import layout
+from literature_evidence_map import layout
 
 _DELETE = object()
 

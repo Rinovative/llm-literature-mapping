@@ -4,19 +4,20 @@ Responsibilities:
   - Check locator completeness (blank place and quote included), closed vocabularies, required fields, key,
     implementation-id and OpenAlex-id patterns, field paths and their resolution on the owning record (`resolve_field`
     included, a malformed path refused before resolving), PDF names, matrix code lists, the column labels, cell locators
-    and supporting quotes of a work, edge-type weights, the schema version (version 1 refused with its message) and the
+    and supporting quotes of a work, edge-type weights, the schema version, the source of a PDF (never a path) and the
     claim slots of the settings (Claims field names, the default, repetitions refused), and the theme settings (no
     light output and no slide template by default, a repeated light output, an unknown theme and a template path
     outside the project refused), and the presentation choices (the defaults, a repeated column, empty slide columns
     a tier colouring without tiers and a `group_by` key refused, naming the field), and the name of the aspect list
     (`aspects_label`: unset, a valid sheet title, the rest refused naming the field; an implementation that still holds
-    a `physics` field refused as unknown)
+    a `physics` field refused as unknown), and the existing literature (`literature`: none by default, a blank path refused),
+    and the menu choice of a keyword group (off by default, only a boolean)
   - Check the list-item ids (pattern with at most nine digits, uniqueness, selection by id), the checks (resolution, one
     per path, outcome vocabulary, digest and binding patterns, a binding to page images of one or two ascending pages,
     only for a bibliographic field of a work with a bibliography, a binding of both kinds' fields refused, and a work
-    checked on page texts, as the store wrote it before page images were evidence, written back through the store
-    byte for byte) and that audit entries need not resolve
-  - Check the optional publication data: absent in a record written back byte for byte, a work with it round trips,
+    checked on page texts, without the fields at their default, written back through the store byte for byte) and that
+    audit entries need not resolve
+  - Check the optional publication data: a work with it round trips,
     providers other than Crossref first refused and numbering only as a string
   - Check a classification's `method_short` locator: refused without its name, required beside a checked name, not
     beside a legacy unchecked one
@@ -41,8 +42,8 @@ from typing import Any, get_args
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 WEIGHTS = {"cites": 1, "compares": 2, "uses": 2, "extends": 3, "hierarchy": 3, "block": 2, "describes": 2, "refers": 1}
 KEY = "2020_Alpha_Network"
@@ -54,7 +55,7 @@ def locator_data(status: str = "unverified", **fields: object) -> dict[str, Any]
 
 
 def settings_data() -> dict[str, Any]:
-    return {"schema_version": 2, "name": "demo", "title": "Demo", "language": "en", "search_allowed": False, "edge_type_weights": dict(WEIGHTS)}
+    return {"schema_version": 3, "name": "demo", "title": "Demo", "language": "en", "search_allowed": False, "edge_type_weights": dict(WEIGHTS)}
 
 
 def work_data() -> dict[str, Any]:
@@ -103,7 +104,7 @@ def without(make: Callable[[], dict[str, Any]], path: tuple[str | int, ...]) -> 
 
 
 def test_minimal_records_are_valid() -> None:
-    assert schema.ProjectSettings.model_validate(settings_data()).matrix is None
+    assert schema.ProjectSettings.model_validate(settings_data()).matrices == []
     assert schema.Work.model_validate(work_data()).claims.result is None
     assert schema.Resource.model_validate(resource_data()).work_links == []
 
@@ -189,8 +190,9 @@ def test_required_fields_must_be_present(model: type[BaseModel], make: Callable[
         (schema.ProjectSettings, settings_data, ("search_allowed",), "no"),
         (schema.ProjectSettings, settings_data, ("edge_type_weights", "cites"), "1"),
         (schema.ProjectSettings, settings_data, ("schema_version",), True),
-        (schema.ProjectSettings, settings_data, ("schema_version",), 2.0),
-        (schema.ProjectSettings, settings_data, ("schema_version",), 3),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 3.0),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 2),
+        (schema.ProjectSettings, settings_data, ("schema_version",), 4),
         (schema.Resource, resource_data, ("year",), True),
         (schema.Work, work_data, ("surprise",), 1),
         (schema.Locator, locator_data, ("source", "surprise"), 1),
@@ -255,7 +257,7 @@ def test_resource_key_refuses_other_slugs(key: str) -> None:
         TypeAdapter(schema.ResourceKey).validate_python(key)
 
 
-@pytest.mark.parametrize("name", [f"{KEY}.pdf", f"{KEY}_Deep_Operator_2.pdf", f"{KEY}_{'x' * 57}.pdf"])
+@pytest.mark.parametrize("name", [f"{KEY}.pdf", f"{KEY}_Deep_Operator_2.pdf", f"{KEY}_{'x' * 97}.pdf"])
 def test_pdf_name_accepts_the_work_key_with_further_words(name: str) -> None:
     pdf = schema.Work.model_validate(with_value(work_data, ("metadata", "pdf"), {"name": name})).metadata.pdf
     assert pdf is not None
@@ -264,7 +266,7 @@ def test_pdf_name_accepts_the_work_key_with_further_words(name: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["../other.pdf", "2021_Beta_Method.pdf", f"{KEY}X.pdf", f"{KEY}.PDF", f"{KEY}__x.pdf", f"{KEY}_ä.pdf", f"sub/{KEY}.pdf", f"{KEY}_{'x' * 58}.pdf"],
+    ["../other.pdf", "2021_Beta_Method.pdf", f"{KEY}X.pdf", f"{KEY}.PDF", f"{KEY}__x.pdf", f"{KEY}_ä.pdf", f"sub/{KEY}.pdf", f"{KEY}_{'x' * 98}.pdf"],
 )
 def test_pdf_name_refuses_other_names(name: str) -> None:
     with pytest.raises(ValidationError, match=r"metadata\.pdf\.name"):
@@ -384,9 +386,12 @@ def test_resolve_field_refuses_a_malformed_path_before_resolving(path: str) -> N
         schema.resolve_field(schema.Work.model_validate(work_data()), path)
 
 
-def test_schema_version_1_is_refused_with_a_message_that_names_it() -> None:
-    with pytest.raises(ValidationError, match="schema_version 1 is the format before checks and audit and is no longer read"):
-        schema.ProjectSettings.model_validate(with_value(settings_data, ("schema_version",), 1))
+def test_a_pdf_source_is_a_download_address_or_a_bare_file_name_never_a_path() -> None:
+    for source in ("https://example.org/a/b.pdf", "Smith 2020 (final).pdf"):
+        assert schema.PdfFile(name="x.pdf", source=source).source == source
+    for source in ("/home/someone/a.pdf", "inbox/a.pdf", "C:\\Users\\someone\\a.pdf", "http://example.org/a.pdf", ""):
+        with pytest.raises(ValidationError, match="source"):
+            schema.PdfFile(name="x.pdf", source=source)
 
 
 def test_claim_slots_are_distinct_claims_field_names() -> None:
@@ -434,6 +439,14 @@ def test_presentation_defaults_keep_the_earlier_look_and_refuse_repeats_empty_sl
             schema.ProjectSettings.model_validate(settings_data() | changes)
 
 
+def test_the_existing_literature_is_an_optional_list_of_paths() -> None:
+    assert schema.ProjectSettings.model_validate(settings_data()).literature == []
+    paths = ["../lists/refs.bib", "/data/papers"]
+    assert schema.ProjectSettings.model_validate(settings_data() | {"literature": paths}).literature == paths
+    with pytest.raises(ValidationError, match=r"literature\.0"):
+        schema.ProjectSettings.model_validate(settings_data() | {"literature": [" "]})
+
+
 def test_the_name_of_the_aspect_list_is_unset_or_a_valid_sheet_title_and_anything_else_is_refused_naming_the_field() -> None:
     assert schema.ProjectSettings.model_validate(settings_data()).aspects_label is None
     for label in ("Kriterien", "Aspekte im Bild", "x" * 31):  # an interior space and the longest title are valid
@@ -451,6 +464,13 @@ def test_a_cluster_short_or_a_tier_key_or_label_without_a_folder_name_is_refused
         tier = {"key": "K1", "label": "Core", "description": "d", "core": True} | {field: "数据"}
         with pytest.raises(ValidationError, match=rf"tiers\.0\.{field}\n  Value error, '数据' has no ASCII letter or digit"):
             schema.ProjectSettings.model_validate(settings_data() | {"tiers": [tier]})
+
+
+def test_a_keyword_group_stands_among_the_keywords_unless_it_asks_for_a_menu() -> None:
+    assert not schema.KeywordGroup.model_validate({"group": "Region", "terms": ["north"]}).menu
+    assert schema.KeywordGroup.model_validate({"group": "Region", "terms": ["north"], "menu": True}).menu
+    with pytest.raises(ValidationError, match="menu"):
+        schema.KeywordGroup.model_validate({"group": "Region", "menu": "yes"})
 
 
 def test_an_implementation_that_still_holds_a_physics_field_is_refused_as_an_unknown_field() -> None:
@@ -587,15 +607,8 @@ metadata:
   authors:
     - Ada Alpha
   year: 2020
-  publication_date: null
-  doi: null
-  openalex_id: null
-  url: null
-  open_access: null
   pdf:
     name: 2020_Alpha_Network.pdf
-    sha256: null
-  identified_from: null
   bibliography:
     version: published
     names:
@@ -626,53 +639,12 @@ metadata:
         artifact: pdf
         ref: 2020_Alpha_Network.pdf
 classification:
-  tier: null
   core: true
-  area: null
-  contribution: null
-  method: null
-  method_short: null
-  method_short_locator: null
-  method_tags: []
-  cluster: null
-  also_clusters: []
 display:
   title: T
-  description: null
-  keywords: []
-  specific_terms: []
-  display_keywords: []
-  deck_slide: null
-  detail_slide: null
-claims:
-  result: null
-  limit: null
-  use: null
-  setup: null
-  hardware: null
-  release: null
-  role: null
-  takeaway: null
-  deck_use: null
-links:
-  code: []
-  weights: []
-  access: []
-  code_status: null
-  weights_status: null
-  note: null
 matrix:
-  scope: null
   cells:
     mass: null
-  labels: {}
-  locators: {}
-  supporting: {}
-implementations: []
-relations: []
-application_evidence: []
-slide: null
-alternatives: []
 checks:
   - field: metadata.title
     outcome: confirmed
@@ -685,8 +657,7 @@ checks:
     checker: c
     arbiter: a
     run: run1
-audit: []
-"""  # a work whose bibliography a check on page texts binds, as the store wrote it before a check could bind page images
+"""  # a work whose bibliography a check on page texts binds, as the store writes it: without the fields at their default
 
 
 def test_a_work_checked_on_page_texts_is_written_back_byte_for_byte(tmp_path: Path) -> None:
@@ -699,7 +670,6 @@ def test_a_work_checked_on_page_texts_is_written_back_byte_for_byte(tmp_path: Pa
 
 
 def test_publication_data_is_optional_and_names_its_providers_crossref_first(tmp_path: Path) -> None:
-    assert "publication:" not in CHECKED_BY_CODE  # the record above holds none and is written back byte for byte
     publication = {"providers": ["crossref", "openalex"], "type": "journal-article", "container": "J. Flow", "pages": "7"}
     work = schema.Work.model_validate(with_value(work_data, ("metadata", "publication"), publication))
     store.write_record(tmp_path / "work.yaml", work)

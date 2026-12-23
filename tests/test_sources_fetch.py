@@ -11,7 +11,8 @@ Responsibilities:
     a work key refuses the run, with every such name listed, before any request
   - Check the locations: recorded order, a non-OA, non-https or landing-only location skipped, the next one tried after a
     rejection (a malformed URL included); a rerun skips a verified receipt (not one whose recorded size differs), never
-    retries a rejected location, also one a run recorded before it was interrupted, and retries a failed one
+    retries a rejected location, also one a run recorded before it was interrupted, and retries a failed one; a
+    candidate whose PDF the import filed and removed is done, named with its work and without an import command
   - Check the downloader on a fake transport and clock: a redirect to http and a sixth redirect refused, a body over the
     cap refused while streaming, 429 then 200 with `Retry-After` (seconds or an HTTP-date, a malformed one ignored) and
     the per-host pace honoured, three 503, timeouts or resets `failed` after the backoff, a body that ends early after a
@@ -26,8 +27,10 @@ Responsibilities:
     folder that is a symbolic link or a file and a process temporary folder (TMPDIR) inside another project refused
     before any request)
   - Check the report (manual line with the doi.org link and the inbox, retryable mark with a `fetch` command for the
-    candidate that parses, also for a project path that needs quoting, import command with the fetched paths) and the
-    script's exit codes (refusal 1, three 503 answers 0 with the retryable mark)
+    candidate that parses, also for a project path that needs quoting, import command with the fetched paths), the
+    grouping of the manual lines by publisher (the work's stored publisher, else the host of a landing page that is no
+    resolver, else the DOI prefix; the largest group first, then by name) and the script's exit codes (refusal 1, three
+    503 answers 0 with the retryable mark)
   - Check the script's `--env-file`: its OpenAlex key goes with each lookup and the report's import command names the
     file; without one no key is sent, the command names none and the script warns in one line
 
@@ -57,18 +60,19 @@ from typing import Any, NoReturn
 import pytest
 import yaml
 
-from llm_literature_mapping import cli, common
-from llm_literature_mapping.cli import cli_main
-from llm_literature_mapping.project import project_candidates as candidates
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
-from llm_literature_mapping.sources import sources_fetch as fetch
-from llm_literature_mapping.sources import sources_http as http_source
-from llm_literature_mapping.sources import sources_search as search
+from literature_evidence_map import cli, common
+from literature_evidence_map.cli import cli_main
+from literature_evidence_map.project import project_candidates as candidates
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
+from literature_evidence_map.sources import sources_fetch as fetch
+from literature_evidence_map.sources import sources_http as http_source
+from literature_evidence_map.sources import sources_import as importer
+from literature_evidence_map.sources import sources_search as search
 
 TAXONOMY = ("guiding_questions", "topic_clusters", "method_groups", "building_blocks", "method_families", "aspects", "keywords")
 SETTINGS: dict[str, Any] = {
-    "schema_version": 2,
+    "schema_version": 3,
     "name": "demo",
     "title": "Demo",
     "language": "de",
@@ -216,8 +220,7 @@ def add_candidate(project: Path, candidate_id: str, locations: list[dict[str, An
         "discoveries": [{"run": "s1", "route": "query", "query": "diffusion model", "rank": 1}],
         **fields,
     }
-    candidates.create(project)
-    store.write_record(project / "records" / "candidates" / f"{candidate_id}.yaml", schema.Candidate.model_validate(data))
+    candidates.record(project, candidates.load(project, ()), schema.Candidate.model_validate(data))
 
 
 def add_work(folder: Path, key: str, openalex_id: str | None = None, doi: str | None = None, *, pdf: bool = False) -> None:
@@ -227,11 +230,20 @@ def add_work(folder: Path, key: str, openalex_id: str | None = None, doi: str | 
     store.write_record(folder / "records" / "works" / f"{key}.yaml", schema.Work.model_validate(record))
 
 
+def add_published_work(folder: Path, key: str, openalex_id: str, publisher: str) -> None:
+    """Write a work with the OpenAlex id and stored publication data that name the publisher."""
+    publication = {"providers": ["crossref"], "publisher": publisher}
+    metadata = {"title": key, "citation_label": key, "openalex_id": openalex_id, "publication": publication}
+    record = {"key": key, "legacy_id": key, "metadata": metadata, "classification": {"core": True}, "display": {"title": key}}
+    store.write_record(folder / "records" / "works" / f"{key}.yaml", schema.Work.model_validate(record))
+
+
 def make_project(folder: Path) -> Path:
     """Write a project with four works: W11 and W13 without PDF, W12 with one, and one without OpenAlex id or DOI; no candidates."""
     for name in ("taxonomy", "works", "resources"):
         (folder / "records" / name).mkdir(parents=True)
     store.write_record(folder / "records" / "project.yaml", schema.ProjectSettings.model_validate(SETTINGS))
+    store.write_record(folder / "records" / "exclusions.yaml", [])
     for name in TAXONOMY:
         (folder / "records" / "taxonomy" / f"{name}.yaml").write_text("[]\n", encoding="utf-8")
     for key, openalex_id in ((KNOWN, "W11"), (NO_CANDIDATE, "W13"), ("2019_No_Id", None)):
@@ -291,6 +303,7 @@ def test_named_candidates_and_work_keys_are_fetched_and_a_work_without_candidate
     text = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
     assert [f"- {key}: no candidate (" in text for key in report.without] == [True, True, True]
     assert "W2" not in text
+    assert "## To obtain by hand\n\nNone.\n" in text
 
 
 def test_without_a_name_every_work_without_pdf_that_has_an_openalex_id_or_a_doi_is_fetched_a_missing_candidate_looked_up(project: Path) -> None:
@@ -307,7 +320,7 @@ def test_without_a_name_every_work_without_pdf_that_has_an_openalex_id_or_a_doi_
     assert net.urls() == ["https://a.org/11.pdf", "https://a.org/1.pdf", "https://a.org/30.pdf"]
     assert ([entry.candidate.id for entry in report.entries], dict(report.without)) == (["W11", "W13", "W1", "W30"], {})
     assert report.counts()["manual"] == 1  # OpenAlex knows no open-access location of W13
-    recorded = candidates.load(project).candidates
+    recorded = candidates.load(project, ()).candidates
     assert [recorded[key].discoveries for key in ("W11", "W13", "W30")] == [[schema.Discovery(run="fetch", route="seed")]] * 3
 
 
@@ -318,7 +331,7 @@ def test_a_looked_up_work_keeps_every_open_access_location_so_a_pdf_beside_a_lan
     report = fetch.run_fetch(project, loader, [NO_CANDIDATE], lookup=lookups)
     assert net.urls() == ["https://b.org/13.pdf"]
     assert report.counts()["fetched"] == 1
-    recorded = candidates.load(project).candidates["W13"].locations
+    recorded = candidates.load(project, ()).candidates["W13"].locations
     assert [(item.pdf_url, item.landing_url) for item in recorded] == [(None, "https://a.org/13"), ("https://b.org/13.pdf", None)]
 
 
@@ -360,6 +373,22 @@ def test_locations_are_tried_in_order_skipping_unusable_ones_and_a_rerun_skips_d
     fetch.run_fetch(project, loader, ["W1"])  # the rejected location is not tried again, the fetched one is
     assert net.urls() == ["https://b.org/good.pdf"]
     assert [attempt.outcome for attempt in receipt(project, "W1").attempts] == ["rejected", "fetched", "fetched"]
+
+
+def test_a_fetched_and_imported_candidate_is_done_although_the_import_removed_its_file(project: Path, tmp_path: Path) -> None:
+    add_candidate(project, "W11", [location("https://a.org/11.pdf")], title=KNOWN)  # the title of the work that holds it
+    loader, _ = downloader(Clock(), {"https://a.org/11.pdf": [ok(pdf(KNOWN, "Ada Lovelace"))]})
+    fetch.run_fetch(project, loader, ["W11"])
+    (tmp_path / "cache").mkdir()
+    importer.import_pdfs(project, [], tmp_path / "cache", env={}, transport=Lookups({f"{API}W11": answer("W11")}))
+    assert sorted(path.name for path in (project / "records" / "fetched").iterdir()) == ["W11.yaml"]
+    loader, net = downloader(Clock(), {})
+    report = fetch.run_fetch(project, loader, ["W11"])
+    assert net.urls() == []
+    assert (report.counts()["fetched"], report.entries[0].holder) == (1, KNOWN)
+    text = report.path.read_text(encoding="utf-8")
+    assert f"- W11: fetched earlier, filed with {KNOWN}\n" in text
+    assert "literature-evidence-map import" not in text  # no command for a file that is gone
 
 
 def test_a_failed_location_is_retried_by_a_rerun_and_a_rejected_one_is_not(project: Path) -> None:
@@ -716,7 +745,7 @@ def test_the_report_lists_the_import_command_and_the_manual_lines(project: Path)
     text = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
     assert report.path == project / "records" / "reports" / "fetch.md"
     assert f"records/fetched/{name_of('W1')}" in text
-    assert f"llm-literature-mapping import --project {project} --cache <cache> {project / 'records' / 'fetched' / name_of('W1')}" in text
+    assert f"literature-evidence-map import --project {project} --cache <cache> {project / 'records' / 'fetched' / name_of('W1')}" in text
     (manual_doi,) = [line for line in text.splitlines() if "W2" in line]
     assert "https://doi.org/10.1000/manual" in manual_doi
     assert "no open-access PDF address" in manual_doi
@@ -725,6 +754,30 @@ def test_the_report_lists_the_import_command_and_the_manual_lines(project: Path)
     assert "HTTP 500" in manual_landing
     assert "retryable" in manual_landing
     assert f"{project / 'inbox'}" in text
+
+
+def test_the_pdfs_to_obtain_by_hand_are_grouped_by_publisher_the_largest_group_first(project: Path) -> None:
+    add_published_work(project, "2021_Held_One", "W1", "Springer")  # the work that holds a candidate names its publisher
+    add_published_work(project, "2021_Held_Two", "W2", "Springer")
+    add_work(project, "2021_Held_Three", "W3")  # publication data absent: the landing page decides
+    add_candidate(project, "W1", [])
+    add_candidate(project, "W2", [])
+    add_candidate(project, "W3", [location(None, landing="https://journals.example.org/article/3")])
+    add_candidate(project, "W4", [location(None, landing="https://doi.org/10.1016/j.x.1")], doi="10.1016/j.x.1")  # a resolver names no publisher
+    add_candidate(project, "W5", [location(None, landing="https://[bad.example/5")], doi="10.1016/j.x.2")  # a malformed address counts as none
+    add_candidate(project, "W6", [])  # neither a DOI nor a landing page
+    loader, net = downloader(Clock(), {})
+    fetch.run_fetch(project, loader, ["W1", "W2", "W3", "W4", "W5", "W6"])
+    lines = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8").splitlines()
+    assert net.urls() == []
+    assert [line for line in lines if line.startswith("### ")] == [
+        "### DOI prefix 10.1016 (2)",  # equal sizes by name
+        "### Springer (2)",
+        "### journals.example.org (1)",
+        "### no publisher known (1)",
+    ]
+    assert [line.split()[1] for line in lines if line.startswith("- W")] == ["W4", "W5", "W1", "W2", "W3", "W6"]
+    assert "put the PDF in" in next(line for line in lines if line.startswith("- W3 "))  # a line keeps its content
 
 
 @pytest.mark.parametrize("given", [True, False], ids=["env-file", "none"])
@@ -738,13 +791,13 @@ def test_the_report_commands_name_the_runs_env_file_as_an_absolute_path(tmp_path
     fetch.run_fetch(project, loader, ["W1", "W2"], env_file=Path("my keys.env") if given else None)  # relative to the working directory
     lines = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8").splitlines()
     (retry,) = [line for line in lines if line.startswith("- W1 ")]
-    (rerun,) = [line for line in lines if line.startswith("llm-literature-mapping import ")]
+    (rerun,) = [line for line in lines if line.startswith("literature-evidence-map import ")]
     program, *argv = shlex.split(retry.split("retryable: repeat `")[1].split("`")[0])
     args = cli_main.build_parser().parse_args(argv)
-    assert (program, args.command, args.project, args.env_file, args.names) == ("llm-literature-mapping", "fetch", project, expected, ["W1"])
+    assert (program, args.command, args.project, args.env_file, args.names) == ("literature-evidence-map", "fetch", project, expected, ["W1"])
     program, *argv = shlex.split(rerun)
     args = cli_main.build_parser().parse_args(argv)
-    assert (program, args.command, args.project, args.env_file) == ("llm-literature-mapping", "import", project, expected)
+    assert (program, args.command, args.project, args.env_file) == ("literature-evidence-map", "import", project, expected)
 
 
 def test_the_script_exits_1_on_a_refusal_and_0_on_a_failed_download(
@@ -796,7 +849,7 @@ def test_the_script_sends_the_file_overlaid_key_with_each_lookup_and_discloses_n
     assert lookups.calls == [lookup_url("W13") + (f"&api_key={sent}" if sent else "")]
     text = (project / "records" / "reports" / "fetch.md").read_text(encoding="utf-8")
     option = f" --env-file {Path.cwd() / 'keys.env'} " if file_key else " "
-    assert f"llm-literature-mapping import --project {project}{option}--cache <cache> {project / 'records' / 'fetched' / name_of('W1')}" in text
+    assert f"literature-evidence-map import --project {project}{option}--cache <cache> {project / 'records' / 'fetched' / name_of('W1')}" in text
     captured = capsys.readouterr()
     assert ("warning: OPENALEX_API_KEY is not set" in captured.err) is (sent is None)
     for key in (file_key, env_key):

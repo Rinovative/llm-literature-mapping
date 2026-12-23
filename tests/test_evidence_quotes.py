@@ -27,7 +27,7 @@ This module does NOT:
 
 import pytest
 
-from llm_literature_mapping.evidence import evidence_quotes as quotes
+from literature_evidence_map.evidence import evidence_quotes as quotes
 
 PAGES = (
     "Diffusion models map between noise and image spaces and the sampler learns the denoising map",

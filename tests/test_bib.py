@@ -10,7 +10,8 @@ Responsibilities:
     dash written `--`, and that the same works give the same bytes in key order
   - Check the cited keys of a BibTeX and a biblatex `.aux`, a `.tex` with its spaced and unbraced includes and a key
     list, the refusal of a wildcard before anything is written, the subset of `bib-subset` with an unknown key (exit
-    1, the known entry written) and the refusal of an existing subset name
+    1, the known entry written), and that a second subset of the name replaces the first, whose changes by hand are kept
+    under another name
 
 Design principles:
   - Works are validated records built here, the full `.bib` is rendered by the writer under test, and the project of
@@ -27,14 +28,14 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping import cli
-from llm_literature_mapping.common import common_locks as locks
-from llm_literature_mapping.common import common_paths as paths
-from llm_literature_mapping.outputs import outputs_bib as bib
-from llm_literature_mapping.outputs import outputs_bib_subset as bib_subset
-from llm_literature_mapping.outputs import outputs_citations as citations
-from llm_literature_mapping.project import project_keys as keys
-from llm_literature_mapping.project import project_schema as schema
+from literature_evidence_map import cli
+from literature_evidence_map.common import common_locks as locks
+from literature_evidence_map.common import common_paths as paths
+from literature_evidence_map.outputs import outputs_bib as bib
+from literature_evidence_map.outputs import outputs_bib_subset as bib_subset
+from literature_evidence_map.outputs import outputs_citations as citations
+from literature_evidence_map.project import project_keys as keys
+from literature_evidence_map.project import project_schema as schema
 
 KEY, OTHER = "2020_Doe_Flow", "nd_Roe_Haze"
 NOW = dt.datetime(2026, 12, 19, 14, 5, tzinfo=dt.UTC)
@@ -184,18 +185,23 @@ def test_bib_subset_writes_the_known_entries_and_exits_1_on_an_unknown_key(proje
     (project.parent / "paper.txt").write_text(f"{KEY} missing_key {KEY}", encoding="utf-8")
     assert cli.main(["bib-subset", "--project", str(project), str(project.parent / "demo.bib"), str(project.parent / "paper.txt")]) == 1
     (written,) = (project / "outputs").iterdir()
-    assert written.name.startswith("demo-paper-cited_")
+    assert written.name == "demo-paper-cited.bib"
     text = written.read_text(encoding="utf-8")
     assert text == f"{bib.HEADER}\n\n{_text(_work()).split(chr(10) * 2)[1]}"
     assert OTHER not in text
     assert capsys.readouterr().err.endswith("(1): missing_key\n")
 
 
-def test_an_existing_subset_name_refuses_and_keeps_the_file(project: Path) -> None:
-    (project.parent / "paper.txt").write_text(KEY, encoding="utf-8")
-    path, unknown = bib_subset.write_subset(project, project.parent / "demo.bib", project.parent / "paper.txt", now=NOW)
-    assert (path.name, unknown) == ("demo-paper-cited_2026-12-19_1405.bib", ())
-    before = path.read_bytes()
-    with pytest.raises(FileExistsError, match="exists"):
-        bib_subset.write_subset(project, project.parent / "demo.bib", project.parent / "paper.txt", now=NOW)
-    assert path.read_bytes() == before
+def test_a_second_subset_replaces_the_first_and_keeps_one_changed_by_hand(project: Path) -> None:
+    full, cited = project.parent / "demo.bib", project.parent / "paper.txt"
+    cited.write_text(KEY, encoding="utf-8")
+    path, unknown, kept = bib_subset.write_subset(project, full, cited, now=NOW)
+    assert (path.name, unknown, kept) == ("demo-paper-cited.bib", (), None)
+    cited.write_text(OTHER, encoding="utf-8")
+    assert bib_subset.write_subset(project, full, cited, now=NOW) == (path, (), None)
+    assert OTHER in path.read_text(encoding="utf-8")
+    path.write_bytes(b"edited")
+    _, _, kept = bib_subset.write_subset(project, full, cited, now=NOW)
+    assert kept == path.with_name("demo-paper-cited_edited_2026-12-19_1405.bib")
+    assert kept.read_bytes() == b"edited"
+    assert OTHER in path.read_text(encoding="utf-8")

@@ -17,8 +17,8 @@ from typing import Any
 
 import pytest
 
-from llm_literature_mapping.project import project_checks as checks
-from llm_literature_mapping.project import project_schema as schema
+from literature_evidence_map.project import project_checks as checks
+from literature_evidence_map.project import project_schema as schema
 
 
 def _locator(quote: str = "q", ref: str = "x.pdf") -> dict[str, Any]:

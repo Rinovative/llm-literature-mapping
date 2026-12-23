@@ -10,11 +10,15 @@ Responsibilities:
     sub-theme placed in its cluster with its further clusters mapped to their roots, the first sibling sub-theme among
     them as its second sub-theme and none from another cluster
   - Check that an excluded work leaves the projection: its node, items, implementations and chronology place, and every
-    relation, resource link, edge and hierarchy evidence that names it, without a diagnostic
+    relation, resource link, edge and hierarchy evidence that names it, without a diagnostic; and an excluded resource
+    with its links, while an excluded candidate changes nothing
+  - Check that the family of a work's method joins its method tags once, that a matrix colour is written to the JSON and
+    that a keyword group with a menu of its own stands apart from the other keyword groups
   - Check that a tie of summed incidences falls to the taxonomy order whatever the rounding of partial sums
   - Check that a node other than a work takes the sub-theme with the largest support among the works of its cluster,
-    also through the members of a group, a tie going by the taxonomy order and none without a supporting sub-theme,
-    and the runner-up, however weak, as second sub-theme (none with a single supporting sub-theme)
+    also through the members of a group, a tie going by the taxonomy order and none without a supporting sub-theme
+  - Check that its runner-up becomes the second sub-theme from exactly two thirds of the first one's support on, also
+    with decimal weights, while a work keeps its authored second sub-theme without any support
   - Check that shuffled unordered inputs give byte-identical JSON and that node ids round-trip
 
 Design principles:
@@ -25,13 +29,14 @@ This module does NOT:
 """
 
 import dataclasses
+import json
 from typing import Any
 
 import pytest
 
-from llm_literature_mapping.outputs import outputs_graph_data as graph_data
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.outputs import outputs_graph_data as graph_data
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 ALPHA, BETA, GAMMA, DELTA = "2020_Alpha_Net", "2021_Beta_Model", "2022_Gamma_Case", "nd_Delta_Isolated"
 GHOST = "2099_Ghost_Work"
@@ -68,7 +73,7 @@ def _alpha() -> schema.Work:
         "question": "q",
         "task": "t",
         "how": {"text": "how", "locator": _locator(pdf)},
-        "assignments": [{"block": "K1", "task": "t"}],
+        "assignments": [{"block": "K1", "question": "Q1"}],
     }
     relations = [_relation(1, "cites", BETA), _relation(2, "cites", BETA), _relation(3, "extends", ALPHA), _relation(4, "cites", GHOST)]
     work = _work(ALPHA, 2020, "c1", metadata=metadata, relations=relations)
@@ -96,7 +101,7 @@ def _project(*, shuffled: bool = False) -> store.Project:
     data = {"key": "demo-set", "kind": "dataset", "name": "Demo", "description": "d", "work_links": [link], "product": product}
     resource = schema.Resource.model_validate(data)
     weights = schema.EdgeTypeWeights(cites=1, compares=2, uses=2, extends=3, hierarchy=3, block=2, describes=2, refers=1)
-    settings = schema.ProjectSettings(schema_version=2, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights)
+    settings = schema.ProjectSettings(schema_version=3, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights)
     clusters = tuple(schema.TopicCluster(key=key, label=key.upper(), short=key) for key in ("c1", "c2", "c3"))
     questions = (schema.GuidingQuestion(id="Q1", name="Q", task="t", description="d"),)
     groups = (schema.MethodGroup(id="G1", name="G", description="d", guides=["Q1"], members=["K1"]),)
@@ -142,18 +147,20 @@ def test_relations_keep_direction_and_identity_and_memberships_share_an_edge(gra
 
 
 def _repeated(rows: list[schema.HierarchyChild], steps: list[schema.Assignment]) -> store.Project:
-    """Return the fixture project with the hierarchy rows of K1 and the assignments of Alpha's implementation B1 replaced."""
+    """Return the fixture project with a second question, the hierarchy rows of K1 and the assignments of Alpha's implementation B1 replaced."""
     project = _project()
+    questions = (*project.taxonomy.guiding_questions, schema.GuidingQuestion(id="A2", name="Second", task="u", description="d"))
     blocks = tuple(block.model_copy(update={"hierarchy": rows}) if block.id == "K1" else block for block in project.taxonomy.building_blocks)
     alpha = project.works[ALPHA]
     implementations = [item.model_copy(update={"assignments": steps}) if item.legacy_id == "B1" else item for item in alpha.implementations]
     works = dict(project.works) | {ALPHA: alpha.model_copy(update={"implementations": implementations})}
-    return dataclasses.replace(project, taxonomy=dataclasses.replace(project.taxonomy, building_blocks=blocks), works=works)
+    taxonomy = dataclasses.replace(project.taxonomy, guiding_questions=questions, building_blocks=blocks)
+    return dataclasses.replace(project, taxonomy=taxonomy, works=works)
 
 
 def test_repeated_rows_keep_their_own_ids_on_the_shared_edge_in_any_order() -> None:
     rows = [schema.HierarchyChild(child="K2", detail=f"via {name}", evidence=[name]) for name in ("B1", "B2")]
-    steps = [schema.Assignment(block="K1", task=task) for task in ("t", "u")]
+    steps = [schema.Assignment(block="K1", question=question) for question in ("Q1", "A2")]  # numbered by task text, not by id
     graph = graph_data.project_graph(_repeated(rows, steps))
     assert graph_data.to_json(graph_data.project_graph(_repeated(rows[::-1], steps[::-1]))) == graph_data.to_json(graph)
     edges = {(edge.source, edge.target): edge.relations for edge in graph.edges}
@@ -162,7 +169,31 @@ def test_repeated_rows_keep_their_own_ids_on_the_shared_edge_in_any_order() -> N
     assert edges[ALPHA, "block:K1"] == (f"{assigned}#1", f"{assigned}#2", f"{ALPHA}/implementations[B2].assignments[K1]")
     details = {relation.id: (relation.text, relation.evidence) for relation in graph.relations}
     assert details["block:K1/hierarchy[K2]#2"] == ("via B2", (f"{ALPHA}/implementations[B2]",))
-    assert details[f"{assigned}#2"] == ("u", (f"{ALPHA}/implementations[B1]",))
+    assert details[f"{assigned}#2"] == ("u", (f"{ALPHA}/implementations[B1]",))  # the task text of the question it names
+
+
+def test_the_family_of_a_works_method_joins_its_own_method_tags_once() -> None:
+    project = _project()
+    methods = (
+        schema.MethodEntry(name="Sampler", description="d", family="GEN"),
+        schema.MethodEntry(name="Plain", description="d"),
+        schema.MethodEntry(name="Old", description="d", retired=True, family="OLD"),
+    )
+    chosen: dict[str, tuple[str | None, list[str]]] = {
+        ALPHA: ("Sampler", ["X"]),
+        BETA: ("Sampler", ["GEN", "X"]),
+        GAMMA: ("Plain", ["X"]),
+        DELTA: ("Old", []),
+    }
+
+    def classified(work: schema.Work) -> schema.Work:
+        method, tags = chosen[work.key]
+        return work.model_copy(update={"classification": work.classification.model_copy(update={"method": method, "method_tags": tags})})
+
+    works = {key: classified(work) for key, work in project.works.items()}
+    graph = graph_data.project_graph(dataclasses.replace(project, taxonomy=dataclasses.replace(project.taxonomy, methods=methods), works=works))
+    tags = {node.id: node.work.method_tags for node in graph.nodes if node.work is not None}
+    assert tags == {ALPHA: ("X", "GEN"), BETA: ("GEN", "X"), GAMMA: ("X",), DELTA: ("OLD",)}
 
 
 def test_nodes_are_placed_by_their_cluster_or_their_support(graph: graph_data.GraphData) -> None:
@@ -220,7 +251,7 @@ def test_a_tie_of_summed_incidences_falls_to_the_taxonomy_order() -> None:
     one = _work("2020_One_Work", 2020, "c1", relations=[_relation(number, "uses_block", "Ka") for number in range(1, 7)])
     two = _work("2021_Two_Work", 2021, "c2", relations=[_relation(number, "uses_block", "Kb" if number <= 3 else "Kc") for number in range(1, 7)])
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=0.1, describes=1, refers=1)
-    settings = schema.ProjectSettings(schema_version=2, name="t", title="T", language="en", search_allowed=False, edge_type_weights=weights)
+    settings = schema.ProjectSettings(schema_version=3, name="t", title="T", language="en", search_allowed=False, edge_type_weights=weights)
     blocks = tuple(schema.BuildingBlock(id=key, name=key, description="d") for key in ("Ka", "Kb", "Kc"))
     groups = (schema.MethodGroup(id="G1", name="G", description="d", members=["Ka", "Kb", "Kc"]),)
     clusters = tuple(schema.TopicCluster(key=key, label=key, short=key) for key in ("c1", "c2"))
@@ -244,7 +275,7 @@ def test_a_node_takes_the_sub_theme_with_the_largest_support_among_the_works_of_
         work("2020_O_Work", "c2", {"Kd": 3}),
     ]
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=3, refers=1)
-    settings = schema.ProjectSettings(schema_version=2, name="t", title="T", language="en", search_allowed=False, edge_type_weights=weights)
+    settings = schema.ProjectSettings(schema_version=3, name="t", title="T", language="en", search_allowed=False, edge_type_weights=weights)
 
     def resource(key: str, links: list[tuple[str, str, str]]) -> schema.Resource:
         work_links = [{"id": ident, "work": work, "role": role, "reason": "r", "locator": _locator(f"{work}.pdf")} for ident, work, role in links]
@@ -268,7 +299,7 @@ def test_a_node_takes_the_sub_theme_with_the_largest_support_among_the_works_of_
     second = {node.id: (node.also_subtheme_key, node.also_subtheme) for node in graph.nodes}
     assert placed["resource:heavy-set"] == ("c1", "c1a", "Sub A")  # summed weights 3 against 1 + 1, not 1 link against 2
     assert second["resource:heavy-set"] == ("c1b", "Sub B")  # the runner-up, 2 against 3
-    assert second["resource:light-set"] == ("c1b", "Sub B")  # a weak runner-up, 1 against 3, is one too: no threshold
+    assert second["resource:light-set"] == (None, None)  # a weak runner-up, 1 against 3, is none
     assert second["block:Kf"] == (None, None)  # a single supporting sub-theme leaves no runner-up
     assert placed["2020_A_Work"] == ("c1", "c1a", "Sub A")  # a work keeps its own sub-theme
     assert placed["block:Ka"] == ("c1", "c1a", "Sub A")  # support 2 against 1
@@ -279,15 +310,64 @@ def test_a_node_takes_the_sub_theme_with_the_largest_support_among_the_works_of_
     assert placed["block:Kf"] == ("c1", "c1a", "Sub A")
 
 
+@pytest.mark.parametrize(
+    ("first", "runner_up", "second"),
+    [(20, 13, None), (3, 2, "c1b"), (10, 7, "c1b")],
+    ids=["just-below", "exactly-two-thirds", "just-above"],
+)
+def test_a_runner_up_is_second_from_two_thirds_of_the_first_support_on(first: int, runner_up: int, second: str | None) -> None:
+    """Links of weight 0.7 to one block: 3 * 1.4 falls below 2 * 2.1 in floating point, which must not decide the boundary."""
+
+    def work(key: str, links: int, **classification: object) -> schema.Work:
+        relations = [_relation(number, "uses_block", "Ka") for number in range(1, links + 1)]
+        return _work(key, 2020, None, relations=relations, classification={"core": False} | classification)
+
+    works = [work("2020_A_Work", first, cluster="c1a", also_clusters=["c1c"]), work("2020_B_Work", runner_up, cluster="c1b")]
+    weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=0.7, describes=1, refers=1)
+    settings = schema.ProjectSettings(schema_version=3, name="t", title="T", language="en", search_allowed=False, edge_type_weights=weights)
+    subs = tuple(schema.TopicCluster(key=key, label=key, short=key, parent="c1") for key in ("c1a", "c1b", "c1c"))
+    clusters = (schema.TopicCluster(key="c1", label="c1", short="c1"), *subs)
+    taxonomy = store.Taxonomy((), clusters, (), (schema.BuildingBlock(id="Ka", name="a", description="d"),), (), (), ())
+    graph = graph_data.project_graph(store.Project(settings, taxonomy, {item.key: item for item in works}, {}))
+    named = {node.id: (node.subtheme_key, node.also_subtheme_key) for node in graph.nodes}
+    assert named["block:Ka"] == ("c1a", second)
+    assert named["2020_A_Work"] == ("c1a", "c1c")  # authored: no threshold, although no work supports c1c
+
+
 def test_an_excluded_work_leaves_the_projection_with_every_relation_that_touches_it() -> None:
     project = _project()
-    graph = graph_data.project_graph(dataclasses.replace(project, settings=project.settings.model_copy(update={"exclusions": [ALPHA]})))
+    graph = graph_data.project_graph(dataclasses.replace(project, exclusions=(schema.Exclusion(id=ALPHA, reason="off topic"),)))
     assert ALPHA not in {node.id for node in graph.nodes}
     assert not [relation.id for relation in graph.relations if ALPHA in (relation.source, relation.target)]  # Beta's r1 and link l1 gone
     assert not [edge for edge in graph.edges if ALPHA in (edge.source, edge.target)]
     assert not [item.id for item in graph.evidence if item.id.startswith(f"{ALPHA}/") or item.id == "resource:demo-set/work_links[l1]"]
     assert next(relation for relation in graph.relations if relation.id == "block:K1/hierarchy[K2]").evidence == ()  # Alpha's B1 gone
     assert (graph.diagnostics.invalid_references, graph.chronology, graph.implementations) == ((), (BETA, GAMMA, DELTA), ())
+
+
+def test_an_excluded_resource_leaves_the_projection_with_its_links_and_an_excluded_candidate_changes_nothing(graph: graph_data.GraphData) -> None:
+    excluded = [schema.Exclusion(id=name, reason="off topic") for name in ("demo-set", "W77")]
+    shown = graph_data.project_graph(dataclasses.replace(_project(), exclusions=tuple(excluded)))
+    gone = "resource:demo-set"
+    assert {node.id for node in graph.nodes} - {node.id for node in shown.nodes} == {gone}
+    assert not [item.id for item in (*shown.relations, *shown.evidence) if item.id.startswith(gone)]
+    assert not [edge for edge in shown.edges if gone in (edge.source, edge.target)]
+    assert graph_data.project_graph(dataclasses.replace(_project(), exclusions=(excluded[1],))) == graph
+
+
+def test_a_matrix_colour_is_written_as_its_two_values() -> None:
+    project = _project()
+    code = schema.MatrixCode(code="R", meaning="r", colour=schema.Colour(light="#176356", dark="#77d6bd"))
+    settings = project.settings.model_copy(update={"matrices": [schema.MatrixSpec(key="m", label="M", codes=[code])]})
+    document = json.loads(graph_data.to_json(graph_data.project_graph(dataclasses.replace(project, settings=settings))))
+    assert document["vocabulary"]["matrices"][0]["colours"] == [["R", {"light": "#176356", "dark": "#77d6bd"}]]
+
+
+def test_a_keyword_group_with_its_own_menu_leaves_the_keyword_groups() -> None:
+    project = _project()
+    keywords = (schema.KeywordGroup(group="Topics", terms=["cloud"]), schema.KeywordGroup(group="Region", terms=["south", "north"], menu=True))
+    vocabulary = graph_data.project_graph(dataclasses.replace(project, taxonomy=dataclasses.replace(project.taxonomy, keywords=keywords))).vocabulary
+    assert (vocabulary.keyword_groups, vocabulary.keyword_menus) == ((("Topics", ("cloud",)),), (("Region", ("south", "north")),))
 
 
 def test_shuffled_inputs_give_byte_identical_json_and_node_ids_round_trip(graph: graph_data.GraphData) -> None:

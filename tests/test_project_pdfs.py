@@ -21,9 +21,9 @@ from pathlib import Path
 
 import pytest
 
-from llm_literature_mapping.project import project_pdfs as pdfs
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.project import project_pdfs as pdfs
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_store as store
 
 CLUSTERS = (
     schema.TopicCluster(key="noise", label="Rauschen", short="Rauschen"),
@@ -47,7 +47,7 @@ def _project(clusters: tuple[schema.TopicCluster, ...] = CLUSTERS) -> store.Proj
     """Return Alpha in a cluster (core tier), Beta in a sub-theme (tier V), Gamma without cluster and Delta without its file."""
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=1, refers=1)
     settings = schema.ProjectSettings(
-        schema_version=2, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, tiers=TIERS
+        schema_version=3, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, tiers=TIERS
     )
     works = [_work(ALPHA, "noise", "K"), _work(BETA, "flow-a", "V"), _work(GAMMA, None, "K"), _work(DELTA, "noise", "K")]
     return store.Project(settings, store.Taxonomy((), clusters, (), (), (), (), ()), {work.key: work for work in works}, {})

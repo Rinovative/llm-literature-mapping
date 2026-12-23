@@ -19,9 +19,9 @@ from pathlib import PurePosixPath
 
 import pytest
 
-from llm_literature_mapping.project import project_schema as schema
-from llm_literature_mapping.project import project_sorting as sorting
-from llm_literature_mapping.project import project_store as store
+from literature_evidence_map.project import project_schema as schema
+from literature_evidence_map.project import project_sorting as sorting
+from literature_evidence_map.project import project_store as store
 
 CLUSTERS = (  # a sub-theme listed before its cluster still follows it
     schema.TopicCluster(key="flow-a", label="Wirbel", short="Wirbel", parent="flow"),
@@ -38,7 +38,7 @@ TIERS = [
 def _project(*, tiers: bool = True) -> store.Project:
     weights = schema.EdgeTypeWeights(cites=1, compares=1, uses=1, extends=1, hierarchy=1, block=1, describes=1, refers=1)
     settings = schema.ProjectSettings(
-        schema_version=2, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, tiers=TIERS if tiers else []
+        schema_version=3, name="t", title="T", language="de", search_allowed=False, edge_type_weights=weights, tiers=TIERS if tiers else []
     )
     return store.Project(settings, store.Taxonomy((), CLUSTERS, (), (), (), (), ()), {}, {})
 
