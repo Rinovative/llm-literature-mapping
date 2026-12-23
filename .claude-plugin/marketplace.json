@@ -1,12 +1,12 @@
 {
-  "name": "llm-literature-mapping",
-  "description": "Agent-operated literature mapping with the llm-literature-mapping toolbox.",
+  "name": "literature-evidence-map",
+  "description": "Build literature maps you can check quote by quote, with an AI agent and the literature-evidence-map toolbox.",
   "owner": { "name": "Rino M. Albertin" },
   "plugins": [
     {
-      "name": "literature-mapping",
-      "source": "./plugins/literature-mapping",
-      "description": "Agent-operated literature mapping with the llm-literature-mapping toolbox."
+      "name": "literature-evidence-map",
+      "source": "./plugins/literature-evidence-map",
+      "description": "Build literature maps you can check quote by quote, with an AI agent and the literature-evidence-map toolbox."
     }
   ]
 }

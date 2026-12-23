@@ -17,25 +17,25 @@
 <body>
 <main id="main">
   <h1>Page not found</h1>
-  <p><a href="/llm-literature-mapping/demo/diffusion.html">Open the demo</a></p>
+  <p><a href="/literature-evidence-map/demo/diffusion.html">Open the demo</a></p>
 </main>
 <script>
-  // The demo network page links each PDF where a project files it (../pdfs/...); the demo ships no PDFs, because most
+  // The demo page links each PDF where a project files it (../pdfs/...); the demo ships no PDFs, because most
   // of the papers' licences do not allow redistribution. GitHub Pages answers those links with this page; any other
   // missing path keeps the generic text above.
-  const PDFS = "/llm-literature-mapping/pdfs/";
+  const PDFS = "/literature-evidence-map/pdfs/";
   const ARXIV = {
     "01_Foundations/2020_Ho_Jain_etal_Denoising_Diffusion_Probabilistic_Models.pdf": "2006.11239",
-    "01_Foundations/2020_Song_SohlDickstein_etal_Score_Based_Generative_Modeling.pdf": "2011.13456",
-    "01_Foundations/G_Foundations/2015_SohlDickstein_Weiss_etal_Deep_Unsupervised_Learning_using.pdf": "1503.03585",
-    "01_Foundations/G_Foundations/2019_Song_Ermon_Generative_Modeling_by_Estimating_Gradients_of_Data.pdf": "1907.05600",
+    "01_Foundations/2020_Song_SohlDickstein_etal_Score_Based_Generative_Modeling_through_Stochastic_Differential_Equations.pdf": "2011.13456",
+    "01_Foundations/G_Foundations/2015_SohlDickstein_Weiss_etal_Deep_Unsupervised_Learning_using_Nonequilibrium_Thermodynamics.pdf": "1503.03585",
+    "01_Foundations/G_Foundations/2019_Song_Ermon_Generative_Modeling_by_Estimating_Gradients_of_Data_Distribution.pdf": "1907.05600",
     "02_Sampling/2021_Nichol_Dhariwal_Improved_Denoising_Diffusion_Probabilistic_Models.pdf": "2102.09672",
     "02_Sampling/2021_Song_Meng_etal_Denoising_Diffusion_Implicit_Models.pdf": "2010.02502",
-    "02_Sampling/2022_Karras_Aittala_etal_Elucidating_Design_Space_of_Diffusion_Based.pdf": "2206.00364",
+    "02_Sampling/2022_Karras_Aittala_etal_Elucidating_Design_Space_of_Diffusion_Based_Generative_Models.pdf": "2206.00364",
     "02_Sampling/2023_Song_Dhariwal_etal_Consistency_Models.pdf": "2303.01469",
     "03_Guidance/2021_Dhariwal_Nichol_Diffusion_Models_Beat_GANs_on_Image_Synthesis.pdf": "2105.05233",
     "03_Guidance/2022_Ho_Salimans_Classifier_Free_Diffusion_Guidance.pdf": "2207.12598",
-    "04_Architectures/2022_Rombach_Blattmann_etal_High_Resolution_Image_Synthesis_with_Latent.pdf": "2112.10752",
+    "04_Architectures/2022_Rombach_Blattmann_etal_High_Resolution_Image_Synthesis_with_Latent_Diffusion_Models.pdf": "2112.10752",
     "04_Architectures/2023_Peebles_Xie_Scalable_Diffusion_Models_with_Transformers.pdf": "2212.09748",
   };
   const relative = location.pathname.startsWith(PDFS) ? location.pathname.slice(PDFS.length) : "";
@@ -55,7 +55,7 @@
     const href = "https://arxiv.org/pdf/" + id + (page ? "#page=" + page : "");
     read.append(Object.assign(document.createElement("a"), { href, textContent: "arXiv:" + id }));
     const back = add("p");
-    back.append(Object.assign(document.createElement("a"), { href: "/llm-literature-mapping/demo/diffusion.html", textContent: "Back to the demo" }));
+    back.append(Object.assign(document.createElement("a"), { href: "/literature-evidence-map/demo/diffusion.html", textContent: "Back to the demo" }));
   }
 </script>
 </body>

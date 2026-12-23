@@ -1,4 +1,4 @@
-# llm-literature-mapping on the OST ICE cluster
+# literature-evidence-map on the OST ICE cluster
 
 `ice/` and the skill's `sites/ice.md` serve the team at OST that works on its ICE cluster (login node `sricehpc01`, Slurm); everyone else can skip them.
 
@@ -14,17 +14,17 @@ After a change of the dependencies in `pyproject.toml`, add `--lock` to re-resol
 
 ## Where commands run
 
-The project commands (`init`, `status`, `import`, `search`, `fetch`, `store`, `build`, `bib-refresh`, `bib-subset`, `install-vocabulary`) run on the login node: the writers hold the project lock, which does not exclude a writer on a compute node, since compute nodes see the folders over NFS, a file system the writers and `init` refuse. Heavy steps (OCR, environment provisioning) and the test suites run in Slurm. The rules for users of the installed command are in `plugins/literature-mapping/skills/literature-mapping/sites/ice.md`.
+The project commands (`init`, `status`, `collect`, `import`, `search`, `candidates`, `fetch`, `texts`, `store`, `cite-links`, `build`, `bib-refresh`, `bib-subset`, `missing`, `store-key`, `zotero-find`, `install-vocabulary`) run on the login node: the writers hold the project lock, which does not exclude a writer on a compute node, since compute nodes see the folders over NFS, a file system the writers and `init` refuse. Heavy steps (OCR, environment provisioning) and the test suites run in Slurm. The rules for users of the installed command are in `plugins/literature-evidence-map/skills/literature-evidence-map/sites/ice.md`.
 
 ## OCR
 
 Text recovery runs as a short blocking job step:
 
 ```bash
-srun -p standard -c 4 --mem 8G --time 01:00:00 llm-literature-mapping recover-texts --cache <workspace>/.cache/pages PDF ...
+srun -p standard -c 4 --mem 8G --time 01:00:00 literature-evidence-map recover-texts --cache <workspace>/.cache/pages PDF ...
 ```
 
-From a checkout, run `../runtime/venvs/native/bin/python -m llm_literature_mapping recover-texts ...` in the same way.
+From a checkout, run `../runtime/venvs/native/bin/python -m literature_evidence_map recover-texts ...` in the same way.
 
 ## Browser tests
 
